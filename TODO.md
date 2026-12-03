@@ -76,9 +76,11 @@ Deferred until a file needs them (owner's decision, 2026-10-07).
   gave 0.93 s (`--tsv`), 0.58 s vs 0.68 s (`--select POS`) and no change
   (`-n 20M`): no consistent gain. Revisit only for slower storage (S3 /
   HTTP), where a one-group lookahead would need Arrow's own async reads.
-- **TUI long passes:** signal polling, visible read errors and partial/capped
-  scope are implemented. Cancellation is between bounded reads, not inside
-  a blocking HDF5 call.
+- **TUI long passes:** Ctrl-C ends vv at once, also inside a reader call.
+  There is no key that stops a sort / search / statistics pass and keeps
+  the viewer open: that needs a cancel flag through `TabularSource` and
+  the `Store` readers, and the unbounded reads (an AnnData index, a CSC
+  `indptr`, one large HDF5 chunk) split or left to finish.
 - **Remaining reader stages:** an ODS sheet's text is still buffered whole
   for Arrow's type inference (row streaming would change the inferred
   types), and an XLSX sheet likewise. The first read of a position in a

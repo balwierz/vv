@@ -6389,6 +6389,16 @@ if [ -n "$TUI_PTY" ]; then
 else
     echo "  skip  tui_sigint_restores_terminal (python3 not found)"
 fi
+# The same during a read: the signal is delivered inside the reader call (held
+# open here by VV_TUI_READ_DELAY_MS), and the handler leaves the terminal
+# without endwin(). SIGINT, SIGTERM and SIGHUP each end vv within 2 s.
+if [ -n "$TUI_PTY" ]; then
+    if run_with_timeout 120 python3 "$HERE/tui_sigint_read_check.py" "$VV" "$DATA/tiny.parquet"; then
+        PASS=$((PASS+1)); echo "  ok    tui_signal_ends_a_read"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL  tui_signal_ends_a_read"
+    fi
+fi
 
 # A partly-decodable Arrow IPC (footer declares 20 batches, batch 1 corrupt)
 # must not crash when the TUI pages to the bottom — chunk_meta() past the failed

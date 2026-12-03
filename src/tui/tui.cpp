@@ -147,13 +147,77 @@ static std::vector<AnsiRun> ansi_runs(const std::string& in) {
 // delivery (and thus endwin) can only happen while parked in read() — never
 // mid-allocation. getch() is reliably interrupted there, which the
 // set-a-flag-and-poll approach can't guarantee (ncurses restarts on EINTR).
+//
+// A reader call (a chunk read, a sort, an export) can run for seconds inside
+// one library call, and a signal blocked for its span would wait for it. So
+// the signals are deliverable there too (TuiReading), and the handler then
+// leaves the terminal without endwin(): one write() of the bytes that undo
+// the screen modes (g_tui_leave, built from terminfo when the session opens)
+// and a tcsetattr() of the settings saved before ncurses changed them — both
+// async-signal-safe.
 static volatile sig_atomic_t g_tui_active = 0;
+static volatile sig_atomic_t g_tui_reading = 0;
+static struct termios        g_tui_termios;
+static volatile sig_atomic_t g_tui_termios_ok = 0;
+static char                  g_tui_leave[192];
+static volatile sig_atomic_t g_tui_leave_len = 0;
 static void tui_signal_restore(int sig) {
-    if (g_tui_active) { g_tui_active = 0; endwin(); }
+    if (g_tui_active) {
+        g_tui_active = 0;
+        if (g_tui_reading) {
+            if (g_tui_leave_len > 0) {
+                const ssize_t w = write(STDOUT_FILENO, g_tui_leave, (size_t)g_tui_leave_len);
+                (void)w;
+            }
+            if (g_tui_termios_ok) tcsetattr(STDOUT_FILENO, TCSANOW, &g_tui_termios);
+        } else {
+            endwin();
+        }
+    }
     remove_spooled_files();
     signal(sig, SIG_DFL);
     raise(sig);
 }
+
+// The span of a reader call: SIGINT / SIGTERM / SIGHUP are delivered while one
+// of these is alive, and end vv through the handler's signal-safe path.
+// VV_TUI_READ_DELAY_MS holds each span open that long first (the test suite
+// interrupts a read that way).
+class TuiReading {
+    static int& depth() { static int d = 0; return d; }
+    bool on_ = false;
+    static void mask(int how) {
+        sigset_t sigs;
+        sigemptyset(&sigs);
+        sigaddset(&sigs, SIGINT);
+        sigaddset(&sigs, SIGTERM);
+        sigaddset(&sigs, SIGHUP);
+        sigprocmask(how, &sigs, nullptr);
+    }
+public:
+    TuiReading() {
+        if (!g_tui_active) return;
+        on_ = true;
+        if (depth()++ > 0) return;
+        g_tui_reading = 1;
+        mask(SIG_UNBLOCK);
+        static const long delay_ms = [] {
+            const char* e = std::getenv("VV_TUI_READ_DELAY_MS");
+            return e ? std::atol(e) : 0L;
+        }();
+        if (delay_ms > 0) {
+            struct timespec ts{delay_ms / 1000, (delay_ms % 1000) * 1000000L};
+            nanosleep(&ts, nullptr);
+        }
+    }
+    ~TuiReading() {
+        if (!on_ || --depth() > 0) return;
+        mask(SIG_BLOCK);
+        g_tui_reading = 0;
+    }
+    TuiReading(const TuiReading&) = delete;
+    TuiReading& operator=(const TuiReading&) = delete;
+};
 
 // Signals stay blocked inside reader/allocator calls. At a chunk boundary
 // terminal cleanup is safe, and a pending interrupt need not wait for getch().
@@ -228,9 +292,31 @@ public:
         static bool bg_detected = false;
         if (!bg_detected) { detect_term_bg(); bg_detected = true; }   // OSC 11 query, once
         in_ = in ? in : stdin;
+        g_tui_termios_ok = tcgetattr(STDOUT_FILENO, &g_tui_termios) == 0;
         scr_ = newterm(nullptr, stdout, in_);
         if (!scr_) return false;
         set_term(scr_);
+        // What undoes the screen modes without endwin(): mouse reporting off,
+        // attributes reset, cursor shown, the alternate screen and keypad
+        // mode left. terminfo's delay markers ($<5>) are not sent.
+        {
+            auto cap = [](const char* name) {
+                const char* v = tigetstr(const_cast<char*>(name));
+                std::string out = (v && v != (const char*)-1) ? v : "";
+                for (size_t a; (a = out.find("$<")) != std::string::npos;) {
+                    const size_t b = out.find('>', a);
+                    out.erase(a, b == std::string::npos ? std::string::npos : b - a + 1);
+                }
+                return out;
+            };
+            std::string leave = "\033[?1006;1000l" + cap("sgr0") + cap("cnorm");
+            const std::string rmcup = cap("rmcup");
+            leave += rmcup.empty() ? std::string("\r\n") : rmcup;
+            leave += cap("rmkx");
+            const size_t n = std::min(leave.size(), sizeof(g_tui_leave));
+            std::memcpy(g_tui_leave, leave.data(), n);
+            g_tui_leave_len = (sig_atomic_t)n;
+        }
         // Restore the terminal if we're killed while owning it. Handlers stay
         // installed for the whole session; the signals are blocked except
         // around getch() so endwin() only runs from a safe context.
@@ -894,7 +980,10 @@ class TableTUI {
         while (c >= src_->num_chunks()) {
             if (src_->random_access()) return false;
             int n = src_->num_chunks();
-            src_->ensure(n);
+            {
+                TuiReading reading;
+                src_->ensure(n);
+            }
             note_read_status(src_->read_status());
             tui_poll_signals();
             if (src_->num_chunks() <= n) return false;
@@ -915,7 +1004,11 @@ class TableTUI {
     }
 
     bool read_pass_chunk(int c, const std::vector<int>& cols, std::shared_ptr<arrow::Table>* out) {
-        auto status = src_->read_chunk(c, cols, out);
+        arrow::Status status;
+        {
+            TuiReading reading;
+            status = src_->read_chunk(c, cols, out);
+        }
         note_read_status(status);
         note_read_status(src_->read_status());
         tui_poll_signals();
@@ -1253,13 +1346,17 @@ class TableTUI {
         }
         if (need.empty()) return;
 
-        src_->ensure(c);
         std::shared_ptr<arrow::Table> tbl;
-        // Fast path: for chunk 0 we have a slice-read that decodes only the
-        // first N rows of the row group. read_first falls back to read_chunk
-        // for non-Parquet sources, so this is safe regardless of format.
-        auto status = (c == 0 && target < chunk_total) ? src_->read_first(target, need, &tbl)
-                                                       : src_->read_chunk(c, need, &tbl);
+        arrow::Status status;
+        {
+            TuiReading reading;
+            src_->ensure(c);
+            // Fast path: for chunk 0 we have a slice-read that decodes only the
+            // first N rows of the row group. read_first falls back to read_chunk
+            // for non-Parquet sources, so this is safe regardless of format.
+            status = (c == 0 && target < chunk_total) ? src_->read_first(target, need, &tbl)
+                                                      : src_->read_chunk(c, need, &tbl);
+        }
         note_read_status(status);
         note_read_status(src_->read_status());
         tui_poll_signals();
@@ -3155,7 +3252,12 @@ private:
             e.select_cols.clear();
             if (auto err = apply_region_modifiers(e); !err.empty()) { cmd_err_ = err; return false; }
             std::unique_ptr<TabularSource> ns;
-            if (auto err = open_source(e.path, e, &ns); !err.empty() || !ns) {
+            std::string err;
+            {
+                TuiReading reading;
+                err = open_source(e.path, e, &ns);
+            }
+            if (!err.empty() || !ns) {
                 cmd_err_ = shorten_reader_error(err.empty() ? "cannot open the file" : err);
                 return false;
             }
@@ -3213,7 +3315,12 @@ private:
             mvprintw(scr_r_ - 1, 0, " Writing %s… ", out.c_str());
             clrtoeol(); refresh();
             ExportProgress prog;
-            if (auto err = export_view(e, out, fmt, &prog); !err.empty()) {
+            std::string err;
+            {
+                TuiReading reading;
+                err = export_view(e, out, fmt, &prog);
+            }
+            if (!err.empty()) {
                 cmd_err_ = err;
                 return false;
             }
@@ -3443,6 +3550,7 @@ private:
             sort_order_ = std::move(rows_only);
         } else if (num) {
             tui_poll_signals();
+            TuiReading reading;
             std::sort(nk.begin(), nk.end(), [this](const NumK& a, const NumK& b) {
                 if (a.is_null != b.is_null) return !a.is_null;
                 if (a.is_null) return false;
@@ -3452,6 +3560,7 @@ private:
             for (auto& e : nk) sort_order_.push_back(e.row);
         } else {
             tui_poll_signals();
+            TuiReading reading;
             std::sort(sk.begin(), sk.end(), [this](const StrK& a, const StrK& b) {
                 if (a.is_null != b.is_null) return !a.is_null;
                 if (a.is_null) return false;

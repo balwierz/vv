@@ -78,6 +78,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   25.7 s -> 8.9 s, and 16.4 s -> 2.7 s with the windows sorted. One window:
   0.10 s -> 0.01 s with small pages, 0.04 s -> 0.03 s without. A window at
   the end of a 5 M-row chromosome: 0.27 s -> 0.07 s. Output unchanged.
+- Ctrl-C (and SIGTERM / SIGHUP) ends the viewer at once when it is in the
+  middle of a read, a sort or a `:w` export, with the terminal restored. The
+  signals were blocked for the length of the call, so vv ended only when
+  the call returned: 2.8 s after Ctrl-C during the first paint of an HDF5
+  matrix stored as one 1.2 GB gzip chunk, 0.03 s now.
 
 ### Fixed
 - A LociSSD file of format 5 (more than 1,024 chromosomes: the manifest
