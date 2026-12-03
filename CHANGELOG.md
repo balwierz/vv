@@ -40,6 +40,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   slice 1.61 s -> 1.02 s, each step back from it 1.2 s -> 0.02 s, to slice
   31 0.61 s -> 0.01 s; 3 MB more heap, and the archive's pages are mapped
   as they are read.
+- A wide read of an AnnData CSC matrix (a full-width export, `--matrix
+  long`) whose transposed entries exceed 2 GiB no longer holds them all in
+  memory (12 bytes per stored value). The transpose writes them to a
+  temporary file under `$TMPDIR` (16 bytes per stored value, removed when
+  vv exits), grouped into bands of rows of at most 2 GiB, and reads one
+  band back at a time. 4,000,000 x 2,000 CSC with 400 M stored values,
+  `--matrix long --tsv`: 13.0 s / 5.1 GB peak RSS -> 13.5 s / 2.5 GB, and
+  it completes under a 3 GiB memory limit; output unchanged.
 
 ### Fixed
 - A malformed ORC file no longer aborts vv (exit 134) when the ORC library's

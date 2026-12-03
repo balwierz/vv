@@ -2373,11 +2373,40 @@ private:
     mutable arrow::Status status_;
     // Layout::Csc: the matrix as CSR (row pointers, column, value), built by
     // one counting-sort pass over indices / data the first time a chunk is
-    // read — about 12 bytes per stored value plus 8 per row.
+    // read — about 12 bytes per stored value plus 8 per row. csr_col_ /
+    // csr_val_ hold the entries of rows [band_row_[band_], band_row_[band_ + 1]),
+    // entry e of the matrix at e - band_base_: every row when the entries fit
+    // csc_transpose_bytes(), else one band of rows at a time, read back from
+    // the scratch file the transpose wrote (SpillEntry records in band order,
+    // each band's entries in column order).
     bool                 csr_built_ = false;
     std::vector<int64_t> csr_ptr_;
     std::vector<int32_t> csr_col_;
     std::vector<double>  csr_val_;
+    std::vector<int64_t> band_row_;
+    int                  band_ = -1;
+    int64_t              band_base_ = 0;
+    int                  spill_fd_ = -1;
+    std::string          spill_path_;
+    struct SpillEntry {
+        uint32_t row;    // within its band
+        int32_t  col;
+        double   val;
+    };
+    // The transposed entries kept in memory at once: 2 GiB;
+    // VV_CSC_TRANSPOSE_BYTES overrides it (the test suite sends a small
+    // matrix through the scratch file that way).
+    static int64_t csc_transpose_bytes() {
+        static const int64_t bytes = [] () -> int64_t {
+            if (const char* e = std::getenv("VV_CSC_TRANSPOSE_BYTES")) {
+                char*     end = nullptr;
+                long long v   = std::strtoll(e, &end, 10);
+                if (end != e && v > 0) return (int64_t)v;
+            }
+            return (int64_t)2 << 30;
+        }();
+        return bytes;
+    }
 
     // A slice of the group's indptr / indices / data; false with `err` set.
     bool read_slice(const char* name, int64_t off, int64_t len, int64_t* buf, std::string* err) const {
@@ -2425,11 +2454,67 @@ private:
         }
         if (ok) {
             for (int64_t r = 0; r < R; ++r) csr_ptr_[(size_t)r + 1] += csr_ptr_[(size_t)r];
+        }
+        // Row bands of at most `cap` entries (a longer row is a band of its
+        // own): one band, in memory, when everything fits.
+        const int64_t cap = std::max<int64_t>(1, csc_transpose_bytes() / 12);
+        const bool spill = ok && nnz > cap;
+        if (ok) {
+            band_row_.assign(1, 0);
+            if (spill) {
+                if (R > (int64_t)UINT32_MAX) { err = gp + ": too many rows"; ok = false; }
+                for (int64_t r = 0, first = 0; ok && r < R; ++r)
+                    if (r > first && csr_ptr_[(size_t)r + 1] - csr_ptr_[(size_t)first] > cap) {
+                        band_row_.push_back(r);
+                        first = r;
+                    }
+            }
+            band_row_.push_back(R);
+        }
+        if (ok && !spill) {
             csr_col_.resize((size_t)nnz);
             csr_val_.resize((size_t)nnz);
         }
-        std::vector<int64_t> fill;                     // next free slot per row
-        if (ok) fill.assign(csr_ptr_.begin(), csr_ptr_.end() - 1);
+        const size_t nb = ok ? band_row_.size() - 1 : 0;
+        // Spilling: the band of each row, and per band the entries waiting to
+        // be written and the file position (in entries) of the next one.
+        std::vector<int32_t>                 row_band;
+        std::vector<std::vector<SpillEntry>> pending;
+        std::vector<int64_t>                 written;
+        size_t                               flush_at = 0;
+        auto write_out = [&](size_t b) {
+            auto& q = pending[b];
+            if (q.empty()) return true;
+            const size_t bytes = q.size() * sizeof(SpillEntry);
+            if (!write_at(spill_fd_, q.data(), bytes, written[b] * (int64_t)sizeof(SpillEntry))) {
+                err = "cannot write the transposed " + gp + " (" +
+                      std::to_string(nnz * (int64_t)sizeof(SpillEntry)) + " bytes) to " + temp_dir() + ": " +
+                      std::strerror(errno) + " (set TMPDIR)";
+                return false;
+            }
+            written[b] += (int64_t)q.size();
+            q.clear();
+            return true;
+        };
+        if (spill && ok) {
+            spill_fd_ = open_scratch_file(&spill_path_);
+            if (spill_fd_ < 0) {
+                err = "cannot create a temporary file in " + temp_dir() + ": " + std::strerror(errno) +
+                      " (set TMPDIR)";
+                ok = false;
+            }
+            row_band.resize((size_t)R);
+            pending.resize(nb);
+            written.resize(nb);
+            for (size_t b = 0; b < nb; ++b) {
+                written[b] = csr_ptr_[(size_t)band_row_[b]];
+                for (int64_t r = band_row_[b]; r < band_row_[b + 1]; ++r) row_band[(size_t)r] = (int32_t)b;
+            }
+            // 64 MiB of pending entries over all bands, 1 MiB a band at most.
+            flush_at = std::clamp<size_t>((size_t{64} << 20) / sizeof(SpillEntry) / nb, 64, 65536);
+        }
+        std::vector<int64_t> fill;                     // in memory: next free slot per row
+        if (ok && !spill) fill.assign(csr_ptr_.begin(), csr_ptr_.end() - 1);
         int64_t c = 0;
         for (int64_t k0 = 0; ok && k0 < nnz; k0 += kStep) {
             const int64_t len = std::min(kStep, nnz - k0);
@@ -2439,20 +2524,78 @@ private:
             for (int64_t k = 0; ok && k < len; ++k) {
                 const int64_t at = cptr[0] + k0 + k;
                 while (c < C && at >= cptr[(size_t)c + 1]) ++c;
-                const int64_t pos = fill[(size_t)idx[(size_t)k]]++;
-                csr_col_[(size_t)pos] = (int32_t)c;
-                csr_val_[(size_t)pos] = val[(size_t)k];
+                const int64_t r = idx[(size_t)k];
+                // The counts of pass 1 size every slot: a row index that
+                // differs on this read would write outside them.
+                if (r < 0 || r >= R) { err = gp + ": row index out of range"; ok = false; break; }
+                if (!spill) {
+                    const int64_t pos = fill[(size_t)r]++;
+                    if (pos >= csr_ptr_[(size_t)r + 1]) { err = gp + ": indices changed while read"; ok = false; break; }
+                    csr_col_[(size_t)pos] = (int32_t)c;
+                    csr_val_[(size_t)pos] = val[(size_t)k];
+                    continue;
+                }
+                const size_t b = (size_t)row_band[(size_t)r];
+                pending[b].push_back({(uint32_t)(r - band_row_[b]), (int32_t)c, val[(size_t)k]});
+                if (pending[b].size() >= flush_at) ok = write_out(b);
             }
         }
+        for (size_t b = 0; spill && ok && b < nb; ++b) {
+            ok = write_out(b);
+            if (ok && written[b] != csr_ptr_[(size_t)band_row_[b + 1]]) { err = gp + ": indices changed while read"; ok = false; }
+        }
         if (!ok) {
-            csr_ptr_.clear(); csr_col_.clear(); csr_val_.clear();
+            csr_ptr_.clear(); csr_col_.clear(); csr_val_.clear(); band_row_.clear();
+            close_scratch_file(spill_fd_, spill_path_);
+            spill_fd_ = -1;
+            band_ = -1;
             return arrow::Status::IOError(err.empty() ? gp + ": cannot read" : err);
         }
+        band_ = spill ? -1 : 0;
+        band_base_ = 0;
         csr_built_ = true;
         return arrow::Status::OK();
     }
 
+    // Make csr_col_ / csr_val_ hold row r's band: read its entries back from
+    // the scratch file and place each in its row's slots, in the order
+    // written (column order).
+    arrow::Status load_band_of(int64_t r) {
+        if (band_ >= 0 && r >= band_row_[(size_t)band_] && r < band_row_[(size_t)band_ + 1])
+            return arrow::Status::OK();
+        const size_t b = (size_t)(std::upper_bound(band_row_.begin(), band_row_.end(), r) - band_row_.begin()) - 1;
+        const int64_t r0 = band_row_[b], r1 = band_row_[b + 1];
+        const int64_t e0 = csr_ptr_[(size_t)r0], n = csr_ptr_[(size_t)r1] - e0;
+        band_ = -1;
+        csr_col_.assign((size_t)n, 0);
+        csr_val_.assign((size_t)n, 0.0);
+        std::vector<int64_t> fill((size_t)(r1 - r0));
+        for (int64_t i = r0; i < r1; ++i) fill[(size_t)(i - r0)] = csr_ptr_[(size_t)i] - e0;
+        constexpr int64_t kStep = (int64_t)1 << 20;
+        std::vector<SpillEntry> buf;
+        for (int64_t k0 = 0; k0 < n; k0 += kStep) {
+            const int64_t len = std::min(kStep, n - k0);
+            buf.resize((size_t)len);
+            if (!read_at(spill_fd_, buf.data(), (size_t)len * sizeof(SpillEntry),
+                         (e0 + k0) * (int64_t)sizeof(SpillEntry)))
+                return arrow::Status::IOError("cannot read the transposed ", plan_.h5_path, " back from ",
+                                              temp_dir(), ": ", std::strerror(errno));
+            for (const SpillEntry& s : buf) {
+                if ((int64_t)s.row >= r1 - r0) return arrow::Status::IOError("the transposed ", plan_.h5_path, " changed on disk");
+                const int64_t pos = fill[s.row]++;
+                if (pos >= csr_ptr_[(size_t)(r0 + s.row) + 1] - e0)
+                    return arrow::Status::IOError("the transposed ", plan_.h5_path, " changed on disk");
+                csr_col_[(size_t)pos] = s.col;
+                csr_val_[(size_t)pos] = s.val;
+            }
+        }
+        band_ = (int)b;
+        band_base_ = e0;
+        return arrow::Status::OK();
+    }
+
 public:
+    ~H5MatrixStreamSource() override { close_scratch_file(spill_fd_, spill_path_); }
     static std::unique_ptr<TabularSource> from_plan(const StorePtr& file, const std::string& path,
                                                     Plan plan) {
         if (plan.cols <= 0 || plan.rows < 0) return nullptr;
@@ -2523,10 +2666,12 @@ public:
                 if (!st.ok()) return fail(st.message());
             }
             const auto pos = slots();
-            for (int64_t r = 0; r < n; ++r)
-                for (int64_t e = csr_ptr_[(size_t)(r0 + r)]; e < csr_ptr_[(size_t)(r0 + r) + 1]; ++e)
+            for (int64_t r = 0; r < n; ++r) {
+                if (auto st = load_band_of(r0 + r); !st.ok()) return fail(st.message());
+                for (int64_t e = csr_ptr_[(size_t)(r0 + r)] - band_base_; e < csr_ptr_[(size_t)(r0 + r) + 1] - band_base_; ++e)
                     if (const int32_t j = pos[(size_t)csr_col_[(size_t)e]]; j >= 0)
                         dv[(size_t)(r * k + j)] = csr_val_[(size_t)e];
+            }
         } else if (plan_.layout != Layout::Csr) {
             // Dense: each run of adjacent selected columns is one hyperslab.
             // DenseT stores the columns as rows: a run reads stored rows
@@ -2603,11 +2748,13 @@ public:
         if (n <= 0) return arrow::Status::IndexError("chunk ", i, " out of range");
         if (plan_.layout == Layout::Csc) {
             if (!csr_built_) ARROW_RETURN_NOT_OK(build_csr_from_csc());
-            for (int64_t r = r0; r < r0 + n; ++r)
-                for (int64_t k = csr_ptr_[(size_t)r]; k < csr_ptr_[(size_t)r + 1]; ++k) {
+            for (int64_t r = r0; r < r0 + n; ++r) {
+                ARROW_RETURN_NOT_OK(load_band_of(r));
+                for (int64_t k = csr_ptr_[(size_t)r] - band_base_; k < csr_ptr_[(size_t)r + 1] - band_base_; ++k) {
                     e->row.push_back(r); e->col.push_back(csr_col_[(size_t)k]);
                     e->dv.push_back(csr_val_[(size_t)k]);
                 }
+            }
             return arrow::Status::OK();
         }
         if (plan_.layout == Layout::Csr) {

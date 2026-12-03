@@ -54,9 +54,10 @@ def projection_matches(vv, tab, path, head, vals, seed):
     return "" if got.shape == vals[:, cols].shape and np.array_equal(got, vals[:, cols]) else "values differ"
 
 
-def long_matches_wide(vv, tab, path):
+def long_matches_wide(vv, tab, path, env=None):
     head, labels, vals = export(vv, tab, path)
-    r = subprocess.run([vv, "--matrix", "long", "--tab", tab, "--tsv", path], capture_output=True, text=True)
+    r = subprocess.run([vv, "--matrix", "long", "--tab", tab, "--tsv", path], capture_output=True, text=True,
+                       env=dict(os.environ, **(env or {})))
     if r.returncode != 0:
         return "exit %d: %s" % (r.returncode, r.stderr)
     rows = list(csv.reader(io.StringIO(r.stdout), delimiter="\t"))[1:]
@@ -179,6 +180,48 @@ def main():
         bad.append("anndata CSC X with unsorted indices: values differ")
     if why := projection_matches(vv, "X", unsorted, head, vals, 5):
         bad.append("anndata CSC X with unsorted indices, --select: " + why)
+
+    # The transpose through its scratch file: the entries kept in memory are
+    # capped below the matrix's 18,000 (12 bytes each), so rows come back a
+    # band at a time: about 9 bands, then a band per row. The scratch file is
+    # gone afterwards.
+    scratch = os.path.join(tmp, "csc_scratch")
+    os.makedirs(scratch, exist_ok=True)
+    for cap in ("24000", "1"):
+        spill = {"VV_CSC_CACHE_BYTES": "1", "VV_CSC_TRANSPOSE_BYTES": cap, "TMPDIR": scratch}
+        for name, path in (("", h5ad), (" with unsorted indices", unsorted)):
+            head4, labels4, vals4 = export(vv, "X", path, spill)
+            if head4 != head or labels4 != labels or not np.array_equal(vals4, Y.toarray()):
+                bad.append("anndata CSC X%s through the scratch file (%s bytes): values differ" % (name, cap))
+        if why := long_matches_wide(vv, "X", h5ad, spill):
+            bad.append("--matrix long of a CSC X through the scratch file (%s bytes): %s" % (cap, why))
+    if os.listdir(scratch):
+        bad.append("scratch files left behind: %r" % os.listdir(scratch))
+
+    # Two stored entries for one cell: the later one in the column is the
+    # cell's value, through the column cache, the in-memory transpose and the
+    # scratch file.
+    dup = os.path.join(tmp, "csc_dup.h5ad")
+    with h5py.File(dup, "w") as f:
+        f.attrs["encoding-type"] = "anndata"
+        f.attrs["encoding-version"] = "0.1.0"
+        x = f.create_group("X")
+        x.attrs["encoding-type"] = "csc_matrix"
+        x.attrs["encoding-version"] = "0.1.0"
+        x.attrs["shape"] = np.array([6, 3])
+        x["data"] = np.array([1.0, 2.0, 9.0, 4.0, 5.0, 7.0])
+        x["indices"] = np.array([1, 4, 1, 0, 5, 5], dtype=np.int32)
+        x["indptr"] = np.array([0, 3, 4, 6], dtype=np.int64)
+        index_frame(f.create_group("obs"), ["c%d" % i for i in range(6)])
+        index_frame(f.create_group("var"), ["g%d" % i for i in range(3)])
+    want_dup = np.zeros((6, 3))
+    want_dup[1, 0], want_dup[4, 0], want_dup[0, 1], want_dup[5, 2] = 9.0, 2.0, 4.0, 7.0
+    for name, env in (("the column cache", {}), ("the transpose", {"VV_CSC_CACHE_BYTES": "1"}),
+                      ("the scratch file", {"VV_CSC_CACHE_BYTES": "1", "VV_CSC_TRANSPOSE_BYTES": "24",
+                                            "TMPDIR": scratch})):
+        _, _, vals5 = export(vv, "X", dup, env)
+        if not np.array_equal(vals5, want_dup):
+            bad.append("anndata CSC X with a repeated entry through %s: %r" % (name, vals5.tolist()))
 
     # A CSR X holds every gene as a column; a repeated gene name gets
     # " #<index>", so --filter can name each copy.

@@ -111,6 +111,70 @@ int make_temp_file(std::string* tmpl, int suffix_len) {
 #endif
 }
 
+int open_scratch_file(std::string* path) {
+    *path = temp_dir() + "/vv-scratch-XXXXXX";
+    const int fd = make_temp_file(path);
+    if (fd < 0) return fd;
+#ifdef _WIN32
+    spool_register(*path);       // an open file cannot be removed: at close, or at exit
+#else
+    ::unlink(path->c_str());     // the descriptor keeps it; the space returns at close
+    path->clear();
+#endif
+    return fd;
+}
+
+void close_scratch_file(int fd, const std::string& path) {
+    if (fd < 0) return;
+#ifdef _WIN32
+    _close(fd);
+    if (!path.empty()) _unlink(path.c_str());
+#else
+    (void)path;
+    ::close(fd);
+#endif
+}
+
+bool write_at(int fd, const void* buf, size_t n, int64_t off) {
+    const char* p = static_cast<const char*>(buf);
+#ifdef _WIN32
+    if (_lseeki64(fd, off, SEEK_SET) < 0) return false;
+    while (n) {
+        const int w = _write(fd, p, (unsigned)std::min<size_t>(n, size_t{1} << 30));
+        if (w <= 0) { if (w == 0) errno = ENOSPC; return false; }
+        p += w; n -= (size_t)w;
+    }
+#else
+    while (n) {
+        const ssize_t w = ::pwrite(fd, p, n, (off_t)off);
+        if (w < 0) { if (errno == EINTR) continue; return false; }
+        if (w == 0) { errno = ENOSPC; return false; }
+        p += w; n -= (size_t)w; off += w;
+    }
+#endif
+    return true;
+}
+
+bool read_at(int fd, void* buf, size_t n, int64_t off) {
+    char* p = static_cast<char*>(buf);
+#ifdef _WIN32
+    if (_lseeki64(fd, off, SEEK_SET) < 0) return false;
+    while (n) {
+        const int r = _read(fd, p, (unsigned)std::min<size_t>(n, size_t{1} << 30));
+        if (r <= 0) { if (r == 0) errno = EIO; return false; }
+        p += r; n -= (size_t)r;
+    }
+#else
+    while (n) {
+        const ssize_t r = ::pread(fd, p, n, (off_t)off);
+        if (r < 0) { if (errno == EINTR) continue; return false; }
+        if (r == 0) { errno = EIO; return false; }   // the file ends before the range does
+        p += r; n -= (size_t)r; off += r;
+    }
+#endif
+    return true;
+}
+
 std::string temp_dir() {
     const char* d = std::getenv("TMPDIR");
     std::string s = d && *d ? d : "";

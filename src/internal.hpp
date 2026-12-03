@@ -1728,6 +1728,16 @@ bool glob_match(const char* pattern, const char* name);
 int make_temp_file(std::string* tmpl, int suffix_len = 0);
 // The directory for temporary files: $TMPDIR, else the system's.
 std::string temp_dir();
+// A read-write file in temp_dir() for data one process writes and reads
+// back: its descriptor, or -1 with errno set. On POSIX it is unlinked at
+// once (*path ""); on Windows *path names it and it is removed by
+// close_scratch_file, or at exit.
+int open_scratch_file(std::string* path);
+void close_scratch_file(int fd, const std::string& path);
+// Write / read exactly n bytes at byte `off` of the file; false with errno
+// set (ENOSPC for a write that stores nothing, EIO for a read past the end).
+bool write_at(int fd, const void* buf, size_t n, int64_t off);
+bool read_at(int fd, void* buf, size_t n, int64_t off);
 void set_env(const char* name, const char* value, bool overwrite = true);
 // A character device, FIFO or socket (stdin redirected from one, /dev/stdin, a
 // process substitution): read once and spooled, not opened by name.
