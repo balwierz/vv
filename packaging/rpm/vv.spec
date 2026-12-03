@@ -22,7 +22,7 @@
 %global xlsxio_version 0.2.36
 
 Name:           vv
-Version:        1.36.0
+Version:        1.37.0
 Release:        1%{?dist}
 Summary:        Universal data/genomic file viewer (Parquet, Arrow, HDF5, BAM, VCF, BED, …)
 License:        MIT
@@ -137,6 +137,13 @@ XLSXIO_A="$(echo $PWD/xlsxio-local/lib*/libxlsxio_read.a)"
 %{_datadir}/thumbnailers/vv.thumbnailer
 
 %changelog
+* Thu Dec 03 2026 Piotr Balwierz <piotr.balwierz@genomika.ai> - 1.37.0-1
+- Update to 1.37.0: wrapped rows in the viewer (w); region queries read
+  by Parquet page index, LociSSD formats 3 and 5; AnnData CSC matrices
+  show every row, wide transposes spill to a scratch file; .npz inflate
+  checkpoints; -n exports written a block at a time; HDF5 chunk cache
+  sized per dataset; Ctrl-C ends the viewer in the middle of a read;
+  malformed ORC footers reported instead of aborting.
 * Sun Nov 22 2026 Piotr Balwierz <piotr.balwierz@genomika.ai> - 1.36.0-1
 - Update to 1.36.0: vv.* provenance metadata in Parquet / Arrow output;
   --fingerprint, --check and --diff; --types for CSV / TSV columns;

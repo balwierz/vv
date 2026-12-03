@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.37.0] - 2026-12-03
+
 ### Added
 - **Wrapped rows in the viewer.** `w` lays a cell wider than its column
   out on up to 8 lines of the column's width: a list, tuple or map breaks
@@ -39,7 +41,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   matrix: in 1,024 x 1,024 chunks a 20-column pass 2.48 s -> 0.32 s and a
   full `--tsv` 8.01 s -> 2.91 s; in h5py's default 782 x 47 chunks a full
   `--tsv` 6.91 s -> 2.76 s. Output unchanged.
-
 - A deflated `.npz` member (`np.savez_compressed`) is inflated from the
   mapped archive with checkpoints: the inflate state at a deflate block
   boundary, kept every 4 MiB of the member (1/1024 of a member over 4 GiB)
