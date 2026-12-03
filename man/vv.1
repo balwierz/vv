@@ -837,8 +837,9 @@ always taken as the header.
 .B \-\-validate
 Check LociSSD invariants: required columns present with correct
 types; the manifest covers every row exactly once; rows are sorted
-by \fB(Start, End)\fR within each chromosome; \fBMaxEndSoFar[i]\fR
-equals the running \fBmax(End)\fR within each chromosome; and the
+by \fB(Start, End)\fR within each chromosome; in a format-2 file
+\fBMaxEndSoFar[i]\fR equals the running \fBmax(End)\fR within each
+chromosome (formats 3 and 5 must not have the column); and the
 \fBChromosome\fR label at each row matches the manifest. Prints
 \fBPASS\fR / \fBFAIL\fR per check and exits non-zero on any failure
 \(en suitable as a CI gate after a writer change.
@@ -1045,9 +1046,10 @@ start / end; GFF start \- 1 / end; VCF \fBPOS\fR \- 1 plus the
 the reference length of the \fBCIGAR\fR; the PAF target span). A note
 on standard error says so. Unindexed CSV / TSV still need an index;
 .IP \(bu 2
-\fB.lociss\fR (LociSSD Parquet \(en pruning uses the manifest plus
-Parquet row-group statistics on the \fBStart\fR and \fBMaxEndSoFar\fR
-columns, then a per-row predicate inside surviving row groups).
+\fB.lociss\fR (LociSSD Parquet, formats 2, 3 and 5 \(en pruning uses the
+manifest plus Parquet row-group statistics on the \fBStart\fR and \fBEnd\fR
+columns (and a format-2 file's \fBMaxEndSoFar\fR), the page index when
+the file has one, then a per-row predicate on the rows left).
 .IP \(bu 2
 GenBank / EMBL \(en the features tab keeps the features overlapping a window
 on a record (read in full; the record is named by accession.version,

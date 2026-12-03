@@ -6,8 +6,14 @@ out and why, so it is not proposed again.
 
 ## Range / region
 
-- LociSSD `lociSSD_interval_index` consumption (spec §6.5) — helps
-  when the window is much smaller than a row group.
+- Region reads go by page only where the page index is fine: a LociSSD
+  file from the Loci writer on pyarrow 22 has two `Start` / `End` pages per
+  1 M-row group (pages are cut by bytes; Arrow 23 adds a 20,000-row limit),
+  so a window there still decodes its row group, and 1,000 windows in
+  random order go through the 4-entry row-group cache (8.9 s; 1.2 s with
+  16,000-row pages). A list or struct column in the output also reads
+  whole row groups. The format-2 footer index (`lociSSD_interval_index`)
+  is not read; format 3 removed it.
 
 ## Format gaps
 

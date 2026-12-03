@@ -76,14 +76,23 @@ std::string validate_lociss(const std::string& path) {
         std::fflush(stdout);
         return "validation failed: not a LociSSD file";
     }
+    // format_version 2 carries a MaxEndSoFar column; 3 and 5 (3 with the
+    // chromosomes as a chromosome_table) must not.
+    const int version = lociss_format_version(manifest_json);
+    if (!lociss_format_known(version)) {
+        fail("manifest format_version " + std::to_string(version) + " is not one this vv reads (2, 3, 5)");
+        std::fflush(stdout);
+        return "validation failed: unknown format_version";
+    }
+    const bool want_mes = version < 3;
     std::vector<LocissChrom> chroms;
     if (!parse_lociss_chromosomes(manifest_json, &chroms)) {
         fail("lociSSD_manifest is present but malformed");
         std::fflush(stdout);
         return "validation failed: malformed manifest";
     }
-    pass("manifest present and parses (" + std::to_string(chroms.size()) +
-         " chromosomes)");
+    pass("manifest present and parses (" + (version ? "format " + std::to_string(version) + ", " : std::string()) +
+         std::to_string(chroms.size()) + " chromosomes)");
 
     // 2. Schema has required columns with usable types.
     int j_chr = -1, j_st = -1, j_en = -1, j_mes = -1;
@@ -94,10 +103,15 @@ std::string validate_lociss(const std::string& path) {
         else if (n == "End")         j_en  = i;
         else if (n == "MaxEndSoFar") j_mes = i;
     }
-    if (j_chr < 0 || j_st < 0 || j_en < 0 || j_mes < 0) {
-        fail("schema missing one of Chromosome / Start / End / MaxEndSoFar");
+    if (j_chr < 0 || j_st < 0 || j_en < 0 || (want_mes && j_mes < 0)) {
+        fail(want_mes ? "schema missing one of Chromosome / Start / End / MaxEndSoFar"
+                      : "schema missing one of Chromosome / Start / End");
         std::fflush(stdout);
         return "validation failed: schema incomplete";
+    }
+    if (!want_mes) {
+        if (j_mes >= 0) fail("a format-" + std::to_string(version) + " file has a MaxEndSoFar column");
+        else            pass("no MaxEndSoFar column (format " + std::to_string(version) + ")");
     }
     auto is_int_like = [](const arrow::DataType& t) {
         return t.id() == arrow::Type::INT8  || t.id() == arrow::Type::INT16
@@ -122,8 +136,10 @@ std::string validate_lociss(const std::string& path) {
     else                                                pass("Start column is integer");
     if (!is_int_like(*schema->field(j_en)->type()))  { fail("End must be integer");         coords_int = false; }
     else                                                pass("End column is integer");
-    if (!is_int_like(*schema->field(j_mes)->type())) { fail("MaxEndSoFar must be integer"); coords_int = false; }
-    else                                                pass("MaxEndSoFar column is integer");
+    if (j_mes >= 0) {
+        if (!is_int_like(*schema->field(j_mes)->type())) { fail("MaxEndSoFar must be integer"); coords_int = false; }
+        else                                                pass("MaxEndSoFar column is integer");
+    }
 
     // 3. Manifest coverage: row_offsets contiguous from 0, total = file rows.
     int64_t expected = 0;
@@ -161,7 +177,8 @@ std::string validate_lociss(const std::string& path) {
     // Arrow field to its leaves via the schema manifest (Chromosome/Start/End/
     // MaxEndSoFar are flat for any well-formed LociSSD file, so each maps to
     // exactly one leaf, but we go through the manifest for safety).
-    std::vector<int> arrow_cols = {j_chr, j_st, j_en, j_mes};
+    std::vector<int> arrow_cols = {j_chr, j_st, j_en};
+    if (j_mes >= 0) arrow_cols.push_back(j_mes);
     std::vector<int> leaf_cols;
     {
         const auto& m = reader->manifest();
@@ -205,7 +222,7 @@ std::string validate_lociss(const std::string& path) {
         auto chr_col = batch->column(0);
         auto st_col  = batch->column(1);
         auto en_col  = batch->column(2);
-        auto mes_col = batch->column(3);
+        auto mes_col = j_mes >= 0 ? batch->column(3) : nullptr;
         // A null or otherwise unparseable coordinate must be reported, not
         // crash: cell_to_string renders a null as the null symbol, and
         // std::stoll throws on it (and on any non-digit text).
@@ -219,7 +236,7 @@ std::string validate_lociss(const std::string& path) {
             bool coord_ok = true;
             int64_t this_start = read_coord(*st_col,  r, &coord_ok);
             int64_t this_end   = read_coord(*en_col,  r, &coord_ok);
-            int64_t this_mes   = read_coord(*mes_col, r, &coord_ok);
+            int64_t this_mes   = mes_col ? read_coord(*mes_col, r, &coord_ok) : 0;
             if (!coord_ok) {
                 if (coord_failures++ < SHOW_MAX)
                     fail("row " + std::to_string(row) +
@@ -268,7 +285,7 @@ std::string validate_lociss(const std::string& path) {
 
             // MaxEndSoFar
             if (this_end > running_max_end) running_max_end = this_end;
-            if (this_mes != running_max_end) {
+            if (mes_col && this_mes != running_max_end) {
                 if (mes_failures++ < SHOW_MAX)
                     fail("MaxEndSoFar wrong at row " + std::to_string(row) +
                          " on " + cur_chrom.name + ": stored=" +
@@ -286,7 +303,9 @@ std::string validate_lociss(const std::string& path) {
     else if (sort_failures > SHOW_MAX)
         std::printf("        (%d more sort-order violations not shown)\n",
                     (int)(sort_failures - SHOW_MAX));
-    if (mes_failures == 0)
+    if (j_mes < 0)
+        ;
+    else if (mes_failures == 0)
         pass("MaxEndSoFar matches running max(End) within each chromosome");
     else if (mes_failures > SHOW_MAX)
         std::printf("        (%d more MaxEndSoFar violations not shown)\n",
@@ -297,7 +316,8 @@ std::string validate_lociss(const std::string& path) {
         std::printf("        (%d more label/manifest mismatches not shown)\n",
                     (int)(chrom_failures - SHOW_MAX));
     if (coord_failures == 0)
-        pass("every Start / End / MaxEndSoFar is a non-null integer");
+        pass(j_mes >= 0 ? "every Start / End / MaxEndSoFar is a non-null integer"
+                        : "every Start / End is a non-null integer");
     else if (coord_failures > SHOW_MAX)
         std::printf("        (%d more null/non-integer coordinates not shown)\n",
                     (int)(coord_failures - SHOW_MAX));

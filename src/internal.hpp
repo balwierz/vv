@@ -882,8 +882,14 @@ struct LocissChrom {
     int64_t     rows       = 0;
 };
 
+// The manifest's per-chromosome row ranges: `chromosomes` (format 2 / 3) or
+// `chromosome_table` (format 5).
 bool parse_lociss_chromosomes(const std::string& json,
                               std::vector<LocissChrom>* out);
+// The manifest's format_version, 0 when it has none; and whether this vv
+// reads that version's manifest (2, 3, 5, or none stated).
+int  lociss_format_version(const std::string& json);
+bool lociss_format_known(int version);
 
 bool lociss_manifest_value(const std::string& json, const char* key,
                            std::string* out);

@@ -697,15 +697,22 @@ Supported sources:
   whole file`. A CSV / TSV names its coordinate columns only in its header,
   so it still needs a tabix index (or use `--filter`);
 * **BCF**: requires `.csi` / `.tbi` from `bcftools index`;
-* **LociSSD Parquet** (`.lociss`): pruning uses the embedded manifest
-  to locate each chromosome's row range, then Parquet's column
-  statistics on `Start` and `MaxEndSoFar` to skip row groups outside
-  the window, then a per-row predicate inside surviving row groups.
+* **LociSSD Parquet** (`.lociss`, formats 2, 3 and 5): pruning uses the
+  embedded manifest to locate each chromosome's row range, then Parquet's
+  column statistics on `Start` and `End` (and a format-2 file's
+  `MaxEndSoFar`) to skip row groups outside the window, then a per-row
+  predicate on the rows left.
 * **Plain Parquet** with chrom/start/end columns: auto-detected by
   name (see `--region-cols` below). Pruning uses Parquet's
   ByteArray statistics on chrom and Int statistics on Start/End;
   per-row filtering inside surviving row groups handles unsorted
   files correctly too. No `MaxEndSoFar` is needed.
+* Both also use the Parquet **page index** when the file has one (LociSSD
+  format 3 requires it; pyarrow writes it with `write_page_index=True`):
+  pages whose `Start` minimum or `End` maximum puts them outside the
+  window are dropped, and a window that fits in a few pages is decoded
+  from those pages instead of its whole row group (flat columns; a list
+  or struct column in the output reads the row group).
 * **bigBed / bigWig** (`.bb`, `.bigBed`, `.bw`, `.bigWig`): native
   block-level overlap queries via the vendored libBigWig — no
   external index needed.
@@ -1804,15 +1811,18 @@ Validating LociSSD invariants for peaks.lociss
 
 Checks performed:
 
-1. The Parquet file's `lociSSD_manifest` KV footer key exists and parses.
-2. Required columns (`Chromosome`, `Start`, `End`, `MaxEndSoFar`) exist
-   with usable types (string / dict-of-string, integer).
+1. The Parquet file's `lociSSD_manifest` KV footer key exists and parses,
+   with a `format_version` of 2, 3 or 5 (5 lists its chromosomes as a
+   `chromosome_table`).
+2. Required columns (`Chromosome`, `Start`, `End`, and in format 2
+   `MaxEndSoFar`) exist with usable types (string / dict-of-string,
+   integer). A format-3 or format-5 file must not have `MaxEndSoFar`.
 3. Manifest per-chromosome `row_offset` values are contiguous from 0 and
    `sum(rows)` equals the Parquet `num_rows`.
 4. Within each chromosome, rows are sorted lexicographically by
    `(Start, End)`.
-5. `MaxEndSoFar[i] == max(End[chrom_first..i])` (the spec's running
-   max-end invariant; resets at each chromosome boundary).
+5. Format 2: `MaxEndSoFar[i] == max(End[chrom_first..i])` (the spec's
+   running max-end invariant; resets at each chromosome boundary).
 6. The `Chromosome` label at each row matches the manifest's window
    for that row index.
 

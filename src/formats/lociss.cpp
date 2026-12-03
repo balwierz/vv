@@ -116,14 +116,98 @@ std::vector<AutosqlField> parse_autosql(const std::string& sql) {
 }
 
 
+// A version-5 manifest's `chromosome_table`: one object of parallel arrays
+// (name, rows, min_start, ...), entry i of each describing the i-th
+// chromosome in storage order. row_offset is not stored: it is the sum of the
+// rows before.
+static bool parse_lociss_chromosome_table(const std::string& json, std::vector<LocissChrom>* out) {
+    const size_t n = json.size();
+    size_t p = json.find("\"chromosome_table\"");
+    if (p == std::string::npos) return false;
+    p = json.find('{', p);
+    if (p == std::string::npos) return false;
+    ++p;
+    auto ws = [&] { while (p < n && std::isspace((unsigned char)json[p])) ++p; };
+    auto str = [&](std::string* dst) {
+        if (p >= n || json[p] != '"') return false;
+        const size_t a = ++p;
+        while (p < n && json[p] != '"') p += (json[p] == '\\' && p + 1 < n) ? 2 : 1;
+        if (p >= n) return false;
+        dst->assign(json, a, p - a);
+        ++p;
+        return true;
+    };
+    std::vector<std::string> names;
+    std::vector<int64_t>     rows;
+    for (;;) {
+        ws();
+        if (p < n && json[p] == '}') break;
+        std::string key, text;
+        if (!str(&key)) return false;
+        ws();
+        if (p >= n || json[p] != ':') return false;
+        ++p;
+        ws();
+        if (p >= n || json[p] != '[') return false;
+        ++p;
+        for (;;) {
+            ws();
+            if (p >= n) return false;
+            if (json[p] == ']') { ++p; break; }
+            if (json[p] == '"') {
+                if (!str(&text)) return false;
+                if (key == "name") names.push_back(std::move(text));
+            } else {
+                const size_t a = p;
+                while (p < n && json[p] != ',' && json[p] != ']') ++p;
+                if (key == "rows") {
+                    char* end = nullptr;
+                    text.assign(json, a, p - a);
+                    const long long v = std::strtoll(text.c_str(), &end, 10);
+                    if (end == text.c_str() || v < 0) return false;
+                    rows.push_back(v);
+                }
+            }
+            ws();
+            if (p < n && json[p] == ',') ++p;
+        }
+        ws();
+        if (p < n && json[p] == ',') ++p;
+    }
+    if (names.empty() || names.size() != rows.size()) return false;
+    out->clear();
+    out->reserve(names.size());
+    int64_t offset = 0;
+    for (size_t i = 0; i < names.size(); ++i) {
+        LocissChrom c{};
+        c.name       = std::move(names[i]);
+        c.rows       = rows[i];
+        c.row_offset = offset;
+        offset += rows[i];
+        out->push_back(std::move(c));
+    }
+    return true;
+}
+
+int lociss_format_version(const std::string& json) {
+    std::string v;
+    if (!lociss_manifest_value(json, "format_version", &v)) return 0;
+    return std::atoi(v.c_str());
+}
+
+bool lociss_format_known(int version) {
+    return version == 0 || version == 2 || version == 3 || version == 5;
+}
+
 bool parse_lociss_chromosomes(const std::string& json,
                               std::vector<LocissChrom>* out) {
     auto skip_ws = [&](size_t& p) {
         while (p < json.size() && std::isspace((unsigned char)json[p])) ++p;
     };
-    // Locate the chromosomes array start.
+    // Locate the chromosomes array start; a version-5 manifest has a
+    // chromosome_table in its place.
     auto key = json.find("\"chromosomes\"");
-    if (key == std::string::npos) return false;
+    if (key == std::string::npos) return parse_lociss_chromosome_table(json, out);
     size_t p = json.find('[', key);
     if (p == std::string::npos) return false;
     ++p;  // step past '['

@@ -572,6 +572,61 @@ if [ -z "$EMPTY" ]; then
 else
     FAIL=$((FAIL + 1)); echo "  FAIL  lociss_region_empty (expected empty output, got: $EMPTY)"
 fi
+# LociSSD format 3 (no MaxEndSoFar; `chromosomes`) and 5 (`chromosome_table`):
+# a window late in chr1 skips the row groups that end before it and keeps the
+# first, whose (150, 5000) interval reaches it. A format_version vv does not
+# know is read as plain Parquet, with a note; --validate rejects it.
+V3_WANT="chr1	150	5000	p1
+chr1	2000	2100	p4
+chr1	3000	3300	p5"
+for LV in v3 v5 v9; do
+    assert_eq_file_inline "lociss_${LV}_region_late" \
+        "$("$VV" --tsv --no-header -r chr1:2050-3100 "$DATA/tiny.$LV.lociss" 2>/dev/null)" "$V3_WANT"
+    assert_eq_file_inline "lociss_${LV}_region_multi" \
+        "$("$VV" --tsv --no-header -r 'chr1:2050-3100,chr2:0-300' "$DATA/tiny.$LV.lociss" 2>/dev/null)" \
+        "$V3_WANT
+chr2	200	400	p6"
+    assert_eq_file_inline "lociss_${LV}_region_open" \
+        "$("$VV" --count -r chr2: "$DATA/tiny.$LV.lociss" 2>/dev/null)" "3"
+    assert_eq_file_inline "lociss_${LV}_region_none" \
+        "$("$VV" --count -r chr1:5000-6000 "$DATA/tiny.$LV.lociss" 2>/dev/null)" "0"
+done
+for LV in v3 v5; do
+    assert_eq_file_inline "lociss_${LV}_region_no_note" \
+        "$("$VV" --count -r chr1:2050-3100 "$DATA/tiny.$LV.lociss" 2>&1)" "3"
+    LV_VALID=$("$VV" --validate "$DATA/tiny.$LV.lociss" 2>&1)
+    assert_contains "lociss_${LV}_validates" "$LV_VALID" "9 check(s) passed, 0 failed"
+    assert_contains "lociss_${LV}_validate_no_maxend" "$LV_VALID" "no MaxEndSoFar column"
+done
+assert_contains "lociss_v9_region_note" "$("$VV" --count -r chr1:2050-3100 "$DATA/tiny.v9.lociss" 2>&1)" \
+    "format_version 9 is not known to this vv"
+assert_exit_code "lociss_v9_validate_fails" 1 "$VV" --validate "$DATA/tiny.v9.lociss"
+assert_contains "lociss_v9_validate_msg" "$("$VV" --validate "$DATA/tiny.v9.lociss" 2>&1)" \
+    "format_version 9 is not one this vv reads"
+# A file with a page index and many pages per row group: a narrow window is
+# decoded from the pages that hold its rows (VV_REGION_PAGES=trace reports
+# each such read and fails where one cannot be done), with the output of a
+# whole-row-group read (VV_REGION_PAGES=0). chr1 row 5 is (50, 20000).
+PG="$DATA/tiny.paged.lociss"
+PG_TRACE=$(VV_REGION_PAGES=trace "$VV" --tsv --no-header -r chr1:10000-10030 "$PG" 2>&1 >/dev/null)
+assert_contains "lociss_paged_reads_pages" "$PG_TRACE" "rows from pages"
+assert_eq_file_inline "lociss_paged_narrow" \
+    "$(VV_REGION_PAGES=trace "$VV" --tsv --no-header -r chr1:10000-10030 "$PG" 2>/dev/null)" \
+    "chr1	50	20000	n5	0.595
+chr1	9990	10005	n999	0.081
+chr1	10000	10015	n1000	0
+chr1	10010	10025	n1001	0.919
+chr1	10020	10035	n1002	0.838"
+for PG_R in chr1:10000-10030 chr1:25000-25100,chr2:100-200,chr1:19990-20010 chr2:24000- chr1:-120 \
+            chr1: chr1:29999-40000 chr2:500-501 chr3:1-2; do
+    for PG_ARGS in "--tsv" "--select Name,End --tsv" "--count"; do
+        # shellcheck disable=SC2086
+        assert_eq_file_inline "lociss_paged_${PG_R}_${PG_ARGS// /}" \
+            "$(VV_REGION_PAGES=trace "$VV" $PG_ARGS -r "$PG_R" "$PG" 2>/dev/null | cksum)" \
+            "$(VV_REGION_PAGES=0 "$VV" $PG_ARGS -r "$PG_R" "$PG" 2>/dev/null | cksum)"
+    done
+done
+assert_eq_file_inline "lociss_paged_count_long_interval" "$("$VV" --count -r chr1:19990-20010 "$PG")" "4"
 # LociSSD top banner: genome assembly (+ species, derived when the manifest omits
 # it) and the total element count, shown above the table. Plain Parquet has none.
 LOC_BANNER=$("$VV" --no-interactive --color=never "$DATA/tiny.lociss" 2>&1 | head -1)

@@ -9,8 +9,11 @@
 #include <arrow/util/base64.h>
 #include <arrow/util/bit_util.h>
 #include <arrow/util/bitmap_ops.h>
+#include <parquet/column_reader.h>
 #include <parquet/exception.h>
 #include <parquet/file_writer.h>
+#include <parquet/metadata.h>
+#include <parquet/page_index.h>
 
 // ── Generic Parquet coordinate-column detection ──────────────────────────────
 //
@@ -553,6 +556,89 @@ arrow::Result<std::unique_ptr<parquet::arrow::FileWriter>> open_parquet_writer(
 
 // ── Parquet source ────────────────────────────────────────────────────────────
 
+// ── Page-level reads (region queries) ────────────────────────────────────────
+// A region query that the page index narrows to a few pages of a row group
+// reads only those pages. For each flat column, the bytes of its dictionary
+// page and of the data pages holding the wanted rows are read into one
+// buffer (PagePlan), and Arrow's reader decodes that buffer as if it were the
+// whole column chunk. PagedFile is the ParquetFileReader::Contents that
+// reader runs on: for a planned (row group, leaf column) it hands out a page
+// reader over the planned bytes, for any other the file's own.
+// VV_REGION_PAGES: 0 turns page-level reads off (every slice reads its row
+// group whole), `trace` reports each page-level read on stderr and makes a
+// failed one an error instead of a fallback (the test suite uses both).
+// 0 off, 1 on, 2 trace.
+static int region_pages_mode() {
+    static const int mode = [] {
+        const char* e = std::getenv("VV_REGION_PAGES");
+        if (!e) return 1;
+        return !std::strcmp(e, "0") ? 0 : !std::strcmp(e, "trace") ? 2 : 1;
+    }();
+    return mode;
+}
+
+struct PagePlan {
+    struct Pages {
+        std::shared_ptr<arrow::Buffer> bytes;
+        int64_t                        values = 0;   // in the data pages of `bytes`
+    };
+    std::mutex                           mu;
+    std::map<std::pair<int, int>, Pages> pages;
+};
+
+class PagedRowGroup final : public parquet::RowGroupReader::Contents {
+    std::shared_ptr<parquet::RowGroupReader> inner_;
+    int                                      group_;
+    std::shared_ptr<PagePlan>                plan_;
+    const parquet::ReaderProperties*         props_;
+    bool                                     always_compressed_;
+public:
+    PagedRowGroup(std::shared_ptr<parquet::RowGroupReader> inner, int group, std::shared_ptr<PagePlan> plan,
+                  const parquet::ReaderProperties* props, bool always_compressed)
+        : inner_(std::move(inner)), group_(group), plan_(std::move(plan)), props_(props),
+          always_compressed_(always_compressed) {}
+    std::unique_ptr<parquet::PageReader> GetColumnPageReader(int i) override {
+        PagePlan::Pages planned;
+        {
+            std::lock_guard<std::mutex> lock(plan_->mu);
+            if (auto it = plan_->pages.find({group_, i}); it != plan_->pages.end()) planned = it->second;
+        }
+        if (!planned.bytes) return inner_->GetColumnPageReader(i);
+        auto stream = std::make_shared<arrow::io::BufferReader>(planned.bytes);
+        const auto codec = inner_->metadata()->ColumnChunk(i)->compression();
+#if ARROW_VERSION_MAJOR >= 25
+        return parquet::PageReader::Open(std::move(stream), planned.values, codec, *props_,
+                                         *inner_->metadata()->schema()->Column(i), always_compressed_);
+#else
+        return parquet::PageReader::Open(std::move(stream), planned.values, codec, *props_, always_compressed_);
+#endif
+    }
+    const parquet::RowGroupMetaData* metadata() const override { return inner_->metadata(); }
+    const parquet::ReaderProperties* properties() const override { return props_; }
+};
+
+class PagedFile final : public parquet::ParquetFileReader::Contents {
+    parquet::ParquetFileReader* inner_;      // the source's reader, which outlives this one
+    std::shared_ptr<PagePlan>   plan_;
+    parquet::ReaderProperties   props_;
+    bool                        always_compressed_;
+public:
+    PagedFile(parquet::ParquetFileReader* inner, std::shared_ptr<PagePlan> plan)
+        : inner_(inner), plan_(std::move(plan)), props_(arrow::default_memory_pool()),
+          // As Arrow's own page readers: before Arrow 3.0.0 a page header's
+          // is_compressed was false even for compressed pages (ARROW-17100).
+          always_compressed_(inner->metadata()->writer_version().VersionLt(
+              parquet::ApplicationVersion::PARQUET_CPP_10353_FIXED_VERSION())) {}
+    void Close() override {}
+    std::shared_ptr<parquet::RowGroupReader> GetRowGroup(int i) override {
+        return std::make_shared<parquet::RowGroupReader>(
+            std::make_unique<PagedRowGroup>(inner_->RowGroup(i), i, plan_, &props_, always_compressed_));
+    }
+    std::shared_ptr<parquet::FileMetaData> metadata() const override { return inner_->metadata(); }
+    std::shared_ptr<parquet::PageIndexReader> GetPageIndexReader() override { return inner_->GetPageIndexReader(); }
+    parquet::BloomFilterReader& GetBloomFilterReader() override { return inner_->GetBloomFilterReader(); }
+};
+
 class ParquetSource : public TabularSource {
     std::unique_ptr<parquet::arrow::FileReader> reader_;
     int64_t batch_size_ = 0;   // the reader's batch size as opened (-n's)
@@ -580,6 +666,37 @@ class ParquetSource : public TabularSource {
     std::vector<RegionSlice>      slices_;
     std::vector<int64_t>          slice_first_row_;  // cumulative virtual row offsets
     std::vector<int64_t>          slice_count_;      // exact post-filter rows per slice
+    // The runs of matching rows (first, length) inside each slice, kept from
+    // its first read (the count pass in open()) so a later read of the slice
+    // does not test its rows again, and a slice with none is not decoded.
+    // Not kept for a slice of more than kRunsMax runs.
+    std::vector<std::vector<std::pair<int64_t, int64_t>>> slice_runs_;
+    std::vector<char>             slice_runs_known_;
+    static constexpr size_t       kRunsMax = 4096;
+    // The rows of each slice its window can overlap, as ascending ranges
+    // [first, end) of rows of the row group: the whole slice, or what is left
+    // of it after dropping the pages whose Start minimum is at or past the
+    // window's end and those whose End maximum is at or before its start
+    // (the page index). A read of the slice returns these rows, in order.
+    using RowRanges = std::vector<std::pair<int64_t, int64_t>>;
+    std::vector<RowRanges>        slice_ranges_;
+    // Whether the first read of a slice (the count pass: its coordinates over
+    // its candidate rows) goes by page. Decided per row group: by page when
+    // the pages all its slices would decode hold under a quarter of the row
+    // group, else the group's coordinates are decoded once for all of them.
+    std::vector<char>             slice_count_paged_;
+    // Page-level reads of those ranges (see PagedFile). page_layout_: per
+    // (row group, leaf column) the data pages' first rows, file offsets and
+    // sizes from the OffsetIndex; empty when the column has none or cannot
+    // be read by page.
+    struct PageLayout {
+        std::vector<int64_t> first_row, offset, size;
+        int64_t              dict_offset = 0, dict_size = 0;   // the dictionary page, when size > 0
+    };
+    std::shared_ptr<arrow::io::RandomAccessFile>   file_;
+    std::shared_ptr<PagePlan>                      page_plan_;
+    std::unique_ptr<parquet::arrow::FileReader>    paged_reader_;   // declared after reader_: destroyed first
+    std::map<std::pair<int, int>, PageLayout>      page_layout_;
     int64_t                       region_total_rows_ = 0;
     // Column indices we need for filtering (looked up once at open()).
     int                           j_chrom_=-1, j_start_=-1, j_end_=-1, j_mes_=-1;
@@ -628,8 +745,9 @@ public:
         rdr_props.enable_buffered_stream();
         rdr_props.set_buffer_size(4 << 20);  // 4 MiB
 
+        self->file_ = maybe_file.ValueOrDie();
         parquet::arrow::FileReaderBuilder builder;
-        auto st = builder.Open(maybe_file.ValueOrDie(), rdr_props);
+        auto st = builder.Open(self->file_, rdr_props);
         if (!st.ok()) return "Not a valid Parquet file: " + st.ToString();
         builder.memory_pool(arrow::default_memory_pool());
         builder.properties(props);
@@ -749,9 +867,19 @@ public:
                 }
 
             int64_t virt = 0;
-            if (self->is_lociss_) {
+            // A manifest of a format_version this vv does not know is not
+            // interpreted: the file is still Parquet with the coordinate
+            // columns, read by the statistics of every row group.
+            const int  lociss_version = lociss_format_version(lociss_manifest_json);
+            const bool use_manifest   = self->is_lociss_ && lociss_format_known(lociss_version);
+            if (self->is_lociss_ && !use_manifest)
+                std::fprintf(stderr, "vv: %s: LociSSD manifest format_version %d is not known to this vv; "
+                                     "the region is read as from plain Parquet\n",
+                             path.c_str(), lociss_version);
+            if (use_manifest) {
                 // LociSSD path: use the manifest to locate each chromosome's
-                // row range, then prune row groups by Start.min / MaxEndSoFar.max.
+                // row range, then prune row groups by Start.min on the right
+                // and End.max (MaxEndSoFar.max in a format-2 file) on the left.
                 std::vector<LocissChrom> chromosomes;
                 if (!parse_lociss_chromosomes(lociss_manifest_json, &chromosomes))
                     return "Cannot parse LociSSD manifest";
@@ -787,6 +915,12 @@ public:
                             lo >= qe) continue;
                         if (qs != INT64_MIN && self->j_mes_ >= 0 &&
                             col_stats_minmax_int(g, self->j_mes_, &lo, &hi) &&
+                            hi <= qs) continue;
+                        // No row of the group ends after the window's start
+                        // (format 3 has no MaxEndSoFar; the group's rows of
+                        // other chromosomes can only raise the maximum).
+                        if (qs != INT64_MIN &&
+                            col_stats_minmax_int(g, self->j_end_, &lo, &hi) &&
                             hi <= qs) continue;
                         int64_t rg_a = self->chunk_start_[g];
                         int64_t rg_b = rg_a + self->meta_->RowGroup(g)->num_rows();
@@ -849,13 +983,71 @@ public:
             // (single-column projection) to record the exact counts, so
             // total_rows() / chunk_meta() agree with read_chunk and the
             // TUI/table view shows no phantom trailing rows.
+            // Narrow each slice by the page index, and set up the reader that
+            // decodes single pages (PagedFile) for the slices it leaves small.
+            if (region_pages_mode() != 0) {
+                self->page_plan_ = std::make_shared<PagePlan>();
+                try {
+                    auto paged = std::make_unique<parquet::ParquetFileReader>();
+                    paged->Open(std::make_unique<PagedFile>(self->reader_->parquet_reader(), self->page_plan_));
+                    parquet::ArrowReaderProperties paged_props = props;
+                    paged_props.set_pre_buffer(false);    // PreBuffer needs Arrow's own Contents
+                    paged_props.set_use_threads(false);   // one column a read
+                    // The Result-returning Make arrived in Arrow 23.0.0, when
+                    // the Status one was deprecated.
+#if ARROW_VERSION_MAJOR >= 23
+                    auto made = parquet::arrow::FileReader::Make(arrow::default_memory_pool(), std::move(paged),
+                                                                 paged_props);
+                    if (made.ok()) self->paged_reader_ = std::move(*made);
+#else
+                    if (!parquet::arrow::FileReader::Make(arrow::default_memory_pool(), std::move(paged),
+                                                          paged_props, &self->paged_reader_).ok())
+                        self->paged_reader_.reset();
+#endif
+                } catch (const std::exception&) {
+                    self->paged_reader_.reset();
+                }
+                self->slice_ranges_.reserve(self->slices_.size());
+                for (const auto& sl : self->slices_) self->slice_ranges_.push_back(self->candidate_ranges(sl));
+                std::vector<int> coords{self->j_chrom_, self->j_start_, self->j_end_};
+                std::sort(coords.begin(), coords.end());
+                coords.erase(std::unique(coords.begin(), coords.end()), coords.end());
+                std::map<int, int64_t> group_rows;       // row group → rows its slices decode by page, -1: cannot
+                for (size_t i = 0; i < self->slices_.size(); ++i) {
+                    const int g = self->slices_[i].row_group;
+                    const int64_t rows = self->slice_ranges_[i].empty() ? 0
+                                         : self->paged_rows(g, coords, self->slice_ranges_[i]);
+                    auto [it, fresh] = group_rows.try_emplace(g, 0);
+                    if (rows < 0 || it->second < 0) it->second = -1;
+                    else                            it->second += rows;
+                }
+                self->slice_count_paged_.assign(self->slices_.size(), 0);
+                for (size_t i = 0; i < self->slices_.size(); ++i) {
+                    const int g = self->slices_[i].row_group;
+                    const int64_t rows = group_rows[g];
+                    self->slice_count_paged_[i] =
+                        rows >= 0 && rows * 4 <= self->meta_->RowGroup(g)->num_rows() * (int64_t)coords.size();
+                }
+            }
+
+            // The slices are counted in row-group order, whatever the order of
+            // the windows, so each row group's coordinates are decoded once.
             self->slice_count_.assign(self->slices_.size(), 0);
-            int64_t exact = 0;
-            for (size_t i = 0; i < self->slices_.size(); ++i) {
-                self->slice_first_row_[i] = exact;
+            self->slice_runs_.assign(self->slices_.size(), {});
+            self->slice_runs_known_.assign(self->slices_.size(), 0);
+            std::vector<size_t> by_group(self->slices_.size());
+            for (size_t i = 0; i < by_group.size(); ++i) by_group[i] = i;
+            std::stable_sort(by_group.begin(), by_group.end(), [&](size_t a, size_t b) {
+                return self->slices_[a].row_group < self->slices_[b].row_group;
+            });
+            for (size_t i : by_group) {
                 std::shared_ptr<arrow::Table> t;
                 if (self->read_chunk((int)i, {self->j_chrom_}, &t).ok() && t)
                     self->slice_count_[i] = t->num_rows();
+            }
+            int64_t exact = 0;
+            for (size_t i = 0; i < self->slices_.size(); ++i) {
+                self->slice_first_row_[i] = exact;
                 exact += self->slice_count_[i];
             }
             self->region_total_rows_ = exact;
@@ -915,6 +1107,262 @@ public:
     // a single Arrow field may span multiple leaves — passing the wrong index
     // count yields a partial table and crashes later. Walk the manifest to
     // expand Arrow field indices to the full set of leaf column indices.
+    // Field `field`'s leaf column when it is one flat column (no list, no
+    // struct children), so a row is a value in every page; -1 otherwise.
+    int flat_leaf(int field) const {
+        const auto& m = reader_->manifest();
+        if (field < 0 || field >= (int)m.schema_fields.size()) return -1;
+        const auto& sf = m.schema_fields[(size_t)field];
+        if (!sf.is_leaf() || sf.column_index < 0 || sf.column_index >= meta_->num_columns()) return -1;
+        return meta_->schema()->Column(sf.column_index)->max_repetition_level() == 0 ? sf.column_index : -1;
+    }
+    // Where the data pages of a column chunk are (its OffsetIndex), checked
+    // against the row group and the file; empty when there is no index, the
+    // column is encrypted, or the index is not consistent.
+    const PageLayout& page_layout(int g, int leaf) {
+        auto [it, fresh] = page_layout_.try_emplace({g, leaf});
+        if (!fresh) return it->second;
+        PageLayout pl;
+        try {
+            const auto rgm = meta_->RowGroup(g);
+            const auto col = rgm->ColumnChunk(leaf);
+            const int64_t rows = rgm->num_rows();
+            const int64_t file_size = file_ ? file_->GetSize().ValueOr(-1) : -1;
+            auto pir = reader_->parquet_reader()->GetPageIndexReader();
+            auto rgi = pir ? pir->RowGroup(g) : nullptr;
+            auto oi  = rgi ? rgi->GetOffsetIndex(leaf) : nullptr;
+            if (oi && file_size > 0 && !col->crypto_metadata() && !oi->page_locations().empty()) {
+                bool ok = oi->page_locations().front().first_row_index == 0;
+                int64_t prev_row = -1, prev_end = 0;
+                for (const auto& loc : oi->page_locations()) {
+                    ok = ok && loc.first_row_index > prev_row && loc.first_row_index < rows &&
+                         loc.compressed_page_size > 0 && loc.offset >= prev_end &&
+                         loc.offset <= file_size - loc.compressed_page_size;
+                    pl.first_row.push_back(loc.first_row_index);
+                    pl.offset.push_back(loc.offset);
+                    pl.size.push_back(loc.compressed_page_size);
+                    prev_row = loc.first_row_index;
+                    prev_end = loc.offset + loc.compressed_page_size;
+                }
+                // What precedes the first data page in the chunk is its
+                // dictionary page; the chunk starts where Arrow's reader
+                // starts it.
+                int64_t start = col->data_page_offset();
+                if (col->has_dictionary_page() && col->dictionary_page_offset() > 0 &&
+                    start > col->dictionary_page_offset())
+                    start = col->dictionary_page_offset();
+                if (ok && start > 0 && start < pl.offset[0]) {
+                    pl.dict_offset = start;
+                    pl.dict_size   = pl.offset[0] - start;
+                } else if (start != pl.offset[0]) {
+                    ok = false;
+                }
+                if (!ok) pl = PageLayout{};
+            }
+        } catch (const std::exception&) {
+            pl = PageLayout{};
+        }
+        it->second = std::move(pl);
+        return it->second;
+    }
+    // The minimum and maximum of each data page of an integer coordinate
+    // column (its ColumnIndex), for the pages that have no nulls; empty when
+    // the column has no page index or is not a plain integer.
+    struct CoordPages {
+        std::vector<int64_t> first_row, lo, hi;
+        std::vector<char>    known;
+    };
+    std::map<std::pair<int, int>, CoordPages> coord_pages_;
+    const CoordPages& coord_pages(int g, int field) {
+        auto [it, fresh] = coord_pages_.try_emplace({g, field});
+        if (!fresh) return it->second;
+        CoordPages cp;
+        try {
+            const int leaf = flat_leaf(field);
+            const auto id = schema_->field(field)->type()->id();
+            const bool is_signed = id == arrow::Type::INT8 || id == arrow::Type::INT16 ||
+                                   id == arrow::Type::INT32 || id == arrow::Type::INT64;
+            const bool is_small_unsigned = id == arrow::Type::UINT8 || id == arrow::Type::UINT16 ||
+                                           id == arrow::Type::UINT32;
+            const PageLayout* pl = leaf >= 0 && (is_signed || is_small_unsigned) ? &page_layout(g, leaf) : nullptr;
+            if (pl && !pl->first_row.empty()) {
+                const auto physical = meta_->schema()->Column(leaf)->physical_type();
+                const size_t width = physical == parquet::Type::INT32 ? 4 : physical == parquet::Type::INT64 ? 8 : 0;
+                auto rgi = reader_->parquet_reader()->GetPageIndexReader()->RowGroup(g);
+                auto ci  = rgi ? rgi->GetColumnIndex(leaf) : nullptr;
+                const size_t np = pl->first_row.size();
+                if (ci && width && ci->has_null_counts() && ci->null_pages().size() == np &&
+                    ci->encoded_min_values().size() == np && ci->encoded_max_values().size() == np &&
+                    ci->null_counts().size() == np) {
+                    auto value = [&](const std::string& b) -> int64_t {
+                        if (width == 8) { int64_t v; std::memcpy(&v, b.data(), 8); return v; }
+                        int32_t v;
+                        std::memcpy(&v, b.data(), 4);
+                        return is_small_unsigned ? (int64_t)(uint32_t)v : (int64_t)v;
+                    };
+                    cp.first_row = pl->first_row;
+                    cp.lo.assign(np, 0); cp.hi.assign(np, 0); cp.known.assign(np, 0);
+                    for (size_t k = 0; k < np; ++k) {
+                        const std::string& lo = ci->encoded_min_values()[k];
+                        const std::string& hi = ci->encoded_max_values()[k];
+                        if (ci->null_pages()[k] || ci->null_counts()[k] != 0 || lo.size() != width || hi.size() != width)
+                            continue;
+                        cp.lo[k] = value(lo); cp.hi[k] = value(hi); cp.known[k] = 1;
+                    }
+                }
+            }
+        } catch (const std::exception&) {
+            cp = CoordPages{};
+        }
+        it->second = std::move(cp);
+        return it->second;
+    }
+    // The rows of a slice left after dropping the pages its window cannot
+    // overlap (see slice_ranges_). A page with a null coordinate is kept.
+    RowRanges candidate_ranges(const RegionSlice& s) {
+        const int64_t A = s.off_in_rg, B = A + s.len;
+        RowRanges all;
+        if (B > A) all.emplace_back(A, B);
+        const int64_t rg_rows = meta_->RowGroup(s.row_group)->num_rows();
+        auto kept = [&](int field, bool is_start) -> RowRanges {
+            if (is_start ? s.window.end == INT64_MAX : s.window.start == INT64_MIN) return all;
+            const CoordPages& cp = coord_pages(s.row_group, field);
+            const size_t np = cp.first_row.size();
+            if (np == 0) return all;
+            RowRanges v;
+            for (size_t k = 0; k < np; ++k) {
+                const int64_t a = std::max(A, cp.first_row[k]);
+                const int64_t b = std::min(B, k + 1 < np ? cp.first_row[k + 1] : rg_rows);
+                if (b <= a) continue;
+                if (cp.known[k] && (is_start ? cp.lo[k] >= s.window.end : cp.hi[k] <= s.window.start)) continue;
+                if (!v.empty() && v.back().second == a) v.back().second = b;
+                else                                    v.emplace_back(a, b);
+            }
+            return v;
+        };
+        const RowRanges x = kept(j_start_, true), y = kept(j_end_, false);
+        RowRanges out;
+        for (size_t i = 0, j = 0; i < x.size() && j < y.size();) {
+            const int64_t a = std::max(x[i].first, y[j].first), b = std::min(x[i].second, y[j].second);
+            if (b > a) {
+                if (!out.empty() && out.back().second == a) out.back().second = b;
+                else                                        out.emplace_back(a, b);
+            }
+            (x[i].second < y[j].second) ? ++i : ++j;
+        }
+        return out;
+    }
+    // The rows `ranges` of row group g, fields `need`, decoded from only the
+    // pages that hold them. Every field must be flat with a page layout
+    // (paged_rows() >= 0); an error means the caller reads the row group
+    // whole.
+    // The data page that holds a row, and the rows of a page.
+    static size_t page_of(const PageLayout& pl, int64_t row) {
+        return (size_t)(std::upper_bound(pl.first_row.begin(), pl.first_row.end(), row) - pl.first_row.begin()) - 1;
+    }
+    static int64_t page_rows(const PageLayout& pl, size_t k, int64_t rg_rows) {
+        return (k + 1 < pl.first_row.size() ? pl.first_row[k + 1] : rg_rows) - pl.first_row[k];
+    }
+    // The rows a page-level read of `ranges` decodes, summed over the fields
+    // `need` (each decodes whole pages); -1 when a field cannot be read by
+    // page.
+    int64_t paged_rows(int g, const std::vector<int>& need, const RowRanges& ranges) {
+        if (!paged_reader_) return -1;
+        const int64_t rg_rows = meta_->RowGroup(g)->num_rows();
+        int64_t total = 0;
+        for (int f : need) {
+            const int leaf = flat_leaf(f);
+            if (leaf < 0) return -1;
+            const PageLayout& pl = page_layout(g, leaf);
+            if (pl.first_row.empty()) return -1;
+            size_t next = 0;              // pages before it are counted
+            for (const auto& r : ranges)
+                for (size_t k = std::max(next, page_of(pl, r.first)); k <= page_of(pl, r.second - 1); ++k) {
+                    total += page_rows(pl, k, rg_rows);
+                    next = k + 1;
+                }
+        }
+        return total;
+    }
+    arrow::Status read_paged(int g, const std::vector<int>& need, const RowRanges& ranges,
+                             std::shared_ptr<arrow::Table>* out) {
+        const int64_t rg_rows = meta_->RowGroup(g)->num_rows();
+        arrow::ChunkedArrayVector columns;
+        arrow::FieldVector        fields;
+        int64_t                   total = 0;
+        for (const auto& r : ranges) total += r.second - r.first;
+        for (int f : need) {
+            const int leaf = flat_leaf(f);
+            const PageLayout& pl = page_layout(g, leaf);
+            const size_t np = pl.first_row.size();
+            std::vector<char> keep(np, 0);
+            for (const auto& r : ranges)
+                for (size_t k = page_of(pl, r.first); k <= page_of(pl, r.second - 1); ++k) keep[k] = 1;
+            // Rows of kept pages before each page: where a row lands in the
+            // column that comes back.
+            std::vector<int64_t> before(np + 1, 0);
+            int64_t bytes = pl.dict_size;
+            for (size_t k = 0; k < np; ++k) {
+                before[k + 1] = before[k] + (keep[k] ? page_rows(pl, k, rg_rows) : 0);
+                if (keep[k]) bytes += pl.size[k];
+            }
+            if (bytes > (int64_t{256} << 20)) return arrow::Status::CapacityError("pages of ", bytes, " bytes");
+            ARROW_ASSIGN_OR_RAISE(auto buf, arrow::AllocateResizableBuffer(bytes));
+            int64_t at = 0;
+            auto read_run = [&](int64_t off, int64_t len) -> arrow::Status {
+                ARROW_ASSIGN_OR_RAISE(const int64_t got, file_->ReadAt(off, len, buf->mutable_data() + at));
+                if (got != len) return arrow::Status::IOError("short read of a data page");
+                at += len;
+                return arrow::Status::OK();
+            };
+            if (pl.dict_size > 0) ARROW_RETURN_NOT_OK(read_run(pl.dict_offset, pl.dict_size));
+            for (size_t k = 0; k < np;) {
+                if (!keep[k]) { ++k; continue; }
+                size_t e = k;                 // kept pages k..e that are adjacent in the file: one read
+                while (e + 1 < np && keep[e + 1] && pl.offset[e] + pl.size[e] == pl.offset[e + 1]) ++e;
+                ARROW_RETURN_NOT_OK(read_run(pl.offset[k], pl.offset[e] + pl.size[e] - pl.offset[k]));
+                k = e + 1;
+            }
+            {
+                std::lock_guard<std::mutex> lock(page_plan_->mu);
+                page_plan_->pages[{g, leaf}] = PagePlan::Pages{std::shared_ptr<arrow::Buffer>(std::move(buf)), before[np]};
+            }
+            std::shared_ptr<arrow::Table> t;
+            arrow::Status st;
+            try {
+#if ARROW_VERSION_MAJOR >= 24
+                auto res = paged_reader_->ReadRowGroups({g}, {leaf});
+                st = res.status();
+                if (st.ok()) t = *res;
+#else
+                st = paged_reader_->ReadRowGroups({g}, {leaf}, &t);
+#endif
+            } catch (const std::exception& e) {
+                st = arrow::Status::IOError(e.what());
+            }
+            {
+                std::lock_guard<std::mutex> lock(page_plan_->mu);
+                page_plan_->pages.erase({g, leaf});
+            }
+            ARROW_RETURN_NOT_OK(st);
+            if (!t || t->num_columns() != 1 || t->num_rows() != before[np])
+                return arrow::Status::Invalid("pages hold ", t ? t->num_rows() : -1, " rows, the page index says ", before[np]);
+            const auto col = t->column(0);
+            arrow::ArrayVector pieces;
+            for (const auto& r : ranges) {
+                const size_t k = page_of(pl, r.first);
+                const auto part = col->Slice(before[k] + (r.first - pl.first_row[k]), r.second - r.first);
+                pieces.insert(pieces.end(), part->chunks().begin(), part->chunks().end());
+            }
+            columns.push_back(std::make_shared<arrow::ChunkedArray>(std::move(pieces), col->type()));
+            fields.push_back(t->schema()->field(0));
+        }
+        auto table = arrow::Table::Make(arrow::schema(std::move(fields)), std::move(columns), total);
+        ARROW_RETURN_NOT_OK(table->Validate());
+        *out = std::move(table);
+        return arrow::Status::OK();
+    }
+
     std::vector<int> arrow_to_leaf_indices(const std::vector<int>& arrow_cols) const {
         const auto& manifest = reader_->manifest();
         std::vector<int> leaves;
@@ -976,15 +1424,66 @@ public:
         // always read chrom/start/end for the predicate, then return only
         // the projected columns.
         const RegionSlice& s = slices_[i];
+        auto empty_table = [&] {
+            std::vector<std::shared_ptr<arrow::ChunkedArray>> empty_cols;
+            arrow::FieldVector empty_fields;
+            for (int c : cols) {
+                empty_cols.push_back(std::make_shared<arrow::ChunkedArray>(
+                    arrow::ArrayVector{}, schema_->field(c)->type()));
+                empty_fields.push_back(schema_->field(c));
+            }
+            return arrow::Table::Make(arrow::schema(empty_fields), empty_cols, 0);
+        };
+        const bool runs_known = (size_t)i < slice_runs_known_.size() && slice_runs_known_[(size_t)i];
+        if (runs_known && slice_runs_[(size_t)i].empty()) {
+            *out = empty_table();
+            return arrow::Status::OK();
+        }
+        // The rows to read, as ranges of the row group: the rows already
+        // found to match when the slice has been read before, else the
+        // candidates — the slice, or what the page index leaves of it — which
+        // are then tested row by row.
+        const RowRanges whole{{s.off_in_rg, s.off_in_rg + s.len}};
+        const RowRanges& candidate = (size_t)i < slice_ranges_.size() ? slice_ranges_[(size_t)i] : whole;
+        RowRanges matched;
+        if (runs_known) {
+            // A run is a stretch of the candidate rows laid end to end.
+            size_t  c = 0;
+            int64_t before = 0;           // candidate rows in the ranges before c
+            for (auto [first, len] : slice_runs_[(size_t)i]) {
+                while (len > 0 && c < candidate.size()) {
+                    const int64_t size = candidate[c].second - candidate[c].first;
+                    if (first >= before + size) { before += size; ++c; continue; }
+                    const int64_t a = candidate[c].first + (first - before);
+                    const int64_t n = std::min(len, candidate[c].second - a);
+                    if (!matched.empty() && matched.back().second == a) matched.back().second = a + n;
+                    else                                                matched.emplace_back(a, a + n);
+                    first += n;
+                    len   -= n;
+                }
+            }
+        }
+        const RowRanges& ranges = runs_known ? matched : candidate;
+        int64_t n_read = 0;
+        for (const auto& r : ranges) n_read += r.second - r.first;
+        if (n_read <= 0) {
+            if ((size_t)i < slice_runs_known_.size()) slice_runs_known_[(size_t)i] = 1;
+            *out = empty_table();
+            return arrow::Status::OK();
+        }
 
-        // Build the union of (requested cols ∪ {Chromosome, Start, End}).
+        // The columns to read: the requested ones, and Chromosome / Start /
+        // End for the row test when the rows are not known yet.
         std::set<int> need_set(cols.begin(), cols.end());
-        need_set.insert(j_chrom_);
-        need_set.insert(j_start_);
-        need_set.insert(j_end_);
+        if (!runs_known) {
+            need_set.insert(j_chrom_);
+            need_set.insert(j_start_);
+            need_set.insert(j_end_);
+        }
         std::vector<int> need(need_set.begin(), need_set.end());
+        const bool count_read = !runs_known && need.size() <= 3 && cols.size() == 1 && cols[0] == j_chrom_;
 
-        std::shared_ptr<arrow::Table> raw;
+        std::shared_ptr<arrow::Table> raw, paged;
         // Reuse a cached decode when a prior slice needed the same
         // (row_group, columns); move the hit to the front (LRU).
         for (size_t k = 0; k < rg_cache_.size(); ++k) {
@@ -996,7 +1495,31 @@ public:
                 break;
             }
         }
-        if (!raw) {
+        // Otherwise the rows are decoded from their pages alone when that is
+        // the smaller job: for the count pass as decided per row group in
+        // open(), else when the pages hold under an eighth of the row group's
+        // rows. A failed page read falls back to the whole row group.
+        const int64_t rg_rows = meta_->RowGroup(s.row_group)->num_rows();
+        if (!raw && paged_reader_) {
+            bool by_page = false;
+            if (count_read && (size_t)i < slice_count_paged_.size()) {
+                by_page = slice_count_paged_[(size_t)i];
+            } else {
+                const int64_t rows = paged_rows(s.row_group, need, ranges);
+                by_page = rows >= 0 && rows * 8 <= rg_rows * (int64_t)need.size();
+            }
+            if (by_page) {
+                auto pst = read_paged(s.row_group, need, ranges, &paged);
+                if (pst.ok()) pst = check_dictionaries(*paged);
+                if (region_pages_mode() == 2) {
+                    if (!pst.ok()) return pst;
+                    std::fprintf(stderr, "vv: region: row group %d: %lld of %lld rows from pages\n", s.row_group,
+                                 (long long)n_read, (long long)rg_rows);
+                }
+                if (!pst.ok()) paged.reset();
+            }
+        }
+        if (!raw && !paged) {
 #if ARROW_VERSION_MAJOR >= 24
             ARROW_ASSIGN_OR_RAISE(raw, reader_->ReadRowGroups(
                 {s.row_group}, arrow_to_leaf_indices(need)));
@@ -1010,16 +1533,43 @@ public:
                              RgCacheEntry{s.row_group, need, raw});
             if (rg_cache_.size() > kRgCacheMax) rg_cache_.pop_back();
         }
-        // Slice to the chromosome's portion of the row group. (The cached table
-        // is the full row group; Slice returns a view and never mutates it.)
-        raw = raw->Slice(s.off_in_rg, s.len);
-
+        // Slice to the rows to read. (The cached table is the full row group;
+        // Slice returns a view and never mutates it.)
+        if (paged) {
+            raw = std::move(paged);
+        } else if (ranges.size() == 1) {
+            raw = raw->Slice(ranges[0].first, ranges[0].second - ranges[0].first);
+        } else {
+            std::vector<std::shared_ptr<arrow::Table>> parts;
+            for (const auto& r : ranges) parts.push_back(raw->Slice(r.first, r.second - r.first));
+            ARROW_ASSIGN_OR_RAISE(raw, arrow::ConcatenateTables(parts));
+        }
         // Locate the columns *within the projected table*.
         auto col_in_raw = [&](int field_idx) -> int {
             for (size_t k = 0; k < need.size(); ++k)
                 if (need[k] == field_idx) return (int)k;
             return -1;
         };
+        // Project down to just the originally-requested columns.
+        auto project = [&](const std::shared_ptr<arrow::Table>& ft) {
+            std::vector<std::shared_ptr<arrow::ChunkedArray>> out_cols;
+            arrow::FieldVector out_fields;
+            for (int c : cols) {
+                out_cols.push_back(ft->column(col_in_raw(c)));
+                out_fields.push_back(schema_->field(c));
+            }
+            *out = arrow::Table::Make(arrow::schema(out_fields), out_cols, ft->num_rows());
+            return arrow::Status::OK();
+        };
+        // Rows found to match on an earlier read are all there is to return.
+        if (runs_known) return project(raw);
+
+        // The row test below reads each coordinate column as one array.
+        for (int c = 0; c < raw->num_columns(); ++c)
+            if (raw->column(c)->num_chunks() != 1) {
+                ARROW_ASSIGN_OR_RAISE(raw, raw->CombineChunks());
+                break;
+            }
         int p_chrom = col_in_raw(j_chrom_);
         int p_start = col_in_raw(j_start_);
         int p_end   = col_in_raw(j_end_);
@@ -1040,33 +1590,47 @@ public:
         // column, and Slice() shares the chunking. (`raw->Slice` may break
         // multi-chunk inputs but ReadRowGroups produces single-chunk
         // tables.) Defend against the unexpected:
-        auto cell_chrom = [&](int64_t r) -> std::string {
-            if (auto a = std::dynamic_pointer_cast<arrow::StringArray>(chrom_arr))
-                return a->GetString(r);
-            if (auto a = std::dynamic_pointer_cast<arrow::LargeStringArray>(chrom_arr))
-                return a->GetString(r);
-            // Dictionary-encoded strings: common when a Parquet writer
-            // emits the chrom column with dict-encoding turned on.
-            if (auto d = std::dynamic_pointer_cast<arrow::DictionaryArray>(chrom_arr)) {
-                if (d->IsNull(r)) return std::string();
-                int64_t idx = -1;
-                auto ind = d->indices();
-                if (auto a = std::dynamic_pointer_cast<arrow::Int8Array>(ind))  idx = a->Value(r);
-                else if (auto a = std::dynamic_pointer_cast<arrow::Int16Array>(ind)) idx = a->Value(r);
-                else if (auto a = std::dynamic_pointer_cast<arrow::Int32Array>(ind)) idx = a->Value(r);
-                else if (auto a = std::dynamic_pointer_cast<arrow::Int64Array>(ind)) idx = a->Value(r);
-                else if (auto a = std::dynamic_pointer_cast<arrow::UInt8Array>(ind))  idx = a->Value(r);
-                else if (auto a = std::dynamic_pointer_cast<arrow::UInt16Array>(ind)) idx = a->Value(r);
-                else if (auto a = std::dynamic_pointer_cast<arrow::UInt32Array>(ind)) idx = a->Value(r);
-                else if (auto a = std::dynamic_pointer_cast<arrow::UInt64Array>(ind)) idx = (int64_t)a->Value(r);
-                if (idx < 0) return std::string();
-                auto dict = d->dictionary();
-                if (auto a = std::dynamic_pointer_cast<arrow::StringArray>(dict))
-                    return a->GetString(idx);
-                if (auto a = std::dynamic_pointer_cast<arrow::LargeStringArray>(dict))
-                    return a->GetString(idx);
+        // Which rows carry the window's chromosome, decided once per array:
+        // a string column compares views, a dictionary column looks its
+        // index up in a table of the dictionary entries that equal it. A
+        // null (or a column of another type) reads as "".
+        const std::string& want_chrom = s.window.chrom;
+        const arrow::StringArray*      chrom_str   = nullptr;
+        const arrow::LargeStringArray* chrom_large = nullptr;
+        const arrow::DictionaryArray*  chrom_dict  = nullptr;
+        std::vector<uint8_t>           dict_is;
+        switch (chrom_arr->type_id()) {
+            case arrow::Type::STRING:
+                chrom_str = static_cast<const arrow::StringArray*>(chrom_arr.get());
+                break;
+            case arrow::Type::LARGE_STRING:
+                chrom_large = static_cast<const arrow::LargeStringArray*>(chrom_arr.get());
+                break;
+            case arrow::Type::DICTIONARY: {
+                chrom_dict = static_cast<const arrow::DictionaryArray*>(chrom_arr.get());
+                const auto dict = chrom_dict->dictionary();
+                dict_is.assign((size_t)dict->length(), 0);
+                for (int64_t k = 0; k < dict->length(); ++k) {
+                    if (dict->IsNull(k)) continue;
+                    if (dict->type_id() == arrow::Type::STRING)
+                        dict_is[(size_t)k] = static_cast<const arrow::StringArray&>(*dict).GetView(k) == want_chrom;
+                    else if (dict->type_id() == arrow::Type::LARGE_STRING)
+                        dict_is[(size_t)k] = static_cast<const arrow::LargeStringArray&>(*dict).GetView(k) == want_chrom;
+                }
+                break;
             }
-            return std::string();
+            default:
+                break;
+        }
+        auto chrom_is = [&](int64_t r) -> bool {
+            if (chrom_str)   return chrom_str->IsNull(r) ? want_chrom.empty() : chrom_str->GetView(r) == want_chrom;
+            if (chrom_large) return chrom_large->IsNull(r) ? want_chrom.empty() : chrom_large->GetView(r) == want_chrom;
+            if (chrom_dict) {
+                if (chrom_dict->IsNull(r)) return want_chrom.empty();
+                const int64_t k = chrom_dict->GetValueIndex(r);
+                return k >= 0 && k < (int64_t)dict_is.size() && dict_is[(size_t)k];
+            }
+            return want_chrom.empty();
         };
         // Genomic coordinate columns use whatever integer width is most
         // compact (UInt32 is common for positions) and may be dictionary-
@@ -1095,16 +1659,18 @@ public:
             return plain_int(*a, r);
         };
 
-        std::vector<std::shared_ptr<arrow::Table>> runs;
+        // Runs of matching rows, as positions among the rows read (the
+        // candidates laid end to end).
+        std::vector<std::pair<int64_t, int64_t>> found;
         int64_t run_start = -1;
         auto flush = [&](int64_t r_end) {
             if (run_start >= 0) {
-                runs.push_back(raw->Slice(run_start, r_end - run_start));
+                found.emplace_back(run_start, r_end - run_start);
                 run_start = -1;
             }
         };
         for (int64_t r = 0; r < n_rows; ++r) {
-            bool match = (cell_chrom(r) == s.window.chrom);
+            bool match = chrom_is(r);
             if (match) {
                 int64_t st = cell_int(start_arr, r);
                 int64_t en = cell_int(end_arr,   r);
@@ -1115,18 +1681,17 @@ public:
             else       { flush(r); }
         }
         flush(n_rows);
+        if (found.size() <= kRunsMax && (size_t)i < slice_runs_known_.size()) {
+            slice_runs_[(size_t)i] = found;
+            slice_runs_known_[(size_t)i] = 1;
+        }
+        std::vector<std::shared_ptr<arrow::Table>> runs;
+        runs.reserve(found.size());
+        for (const auto& [first, len] : found) runs.push_back(raw->Slice(first, len));
 
         std::shared_ptr<arrow::Table> ft;
         if (runs.empty()) {
-            // Build an empty table with the projected schema.
-            std::vector<std::shared_ptr<arrow::ChunkedArray>> empty_cols;
-            arrow::FieldVector empty_fields;
-            for (int c : cols) {
-                empty_cols.push_back(std::make_shared<arrow::ChunkedArray>(
-                    arrow::ArrayVector{}, schema_->field(c)->type()));
-                empty_fields.push_back(schema_->field(c));
-            }
-            *out = arrow::Table::Make(arrow::schema(empty_fields), empty_cols, 0);
+            *out = empty_table();
             return arrow::Status::OK();
         }
         if (runs.size() == 1) ft = runs[0];
@@ -1136,17 +1701,7 @@ public:
             ft = cr.ValueOrDie();
         }
 
-        // Project down to just the originally-requested columns.
-        std::vector<std::shared_ptr<arrow::ChunkedArray>> out_cols;
-        arrow::FieldVector out_fields;
-        for (int c : cols) {
-            int p = col_in_raw(c);
-            out_cols.push_back(ft->column(p));
-            out_fields.push_back(schema_->field(c));
-        }
-        *out = arrow::Table::Make(arrow::schema(out_fields), out_cols,
-                                  ft->num_rows());
-        return arrow::Status::OK();
+        return project(ft);
     }
     arrow::Status read_first(int64_t rows, const std::vector<int>& cols,
                               std::shared_ptr<arrow::Table>* out) override {

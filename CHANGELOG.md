@@ -48,8 +48,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   band back at a time. 4,000,000 x 2,000 CSC with 400 M stored values,
   `--matrix long --tsv`: 13.0 s / 5.1 GB peak RSS -> 13.5 s / 2.5 GB, and
   it completes under a 3 GiB memory limit; output unchanged.
+- Region queries (`-r`, `--regions-file`) on LociSSD and plain Parquet do
+  less work per window:
+  - the overlap test compares the chromosome without building a string per
+    row, its result is kept from the counting pass (a window with no rows is
+    not decoded again), and windows are counted in row-group order;
+  - a LociSSD file's row groups are also skipped by their `End` maximum, so
+    a format-3 file (no `MaxEndSoFar`) no longer reads a chromosome from
+    its first row group up to the window;
+  - with a Parquet page index, the pages whose `Start` minimum is at or
+    past the window's end or whose `End` maximum is at or before its start
+    are dropped, and rows that fit in a few pages are decoded from those
+    pages alone (flat columns), not from the whole row group.
+
+  10 M intervals in 1 M-row groups, 1,000 windows of 10 kb in random order,
+  `--regions-file w.bed --tsv`: with 16,000-row pages 42.4 s / 362 MB ->
+  1.24 s / 231 MB (34 columns: 23.5 s / 934 MB -> 0.87 s / 172 MB); as the
+  Loci writer on pyarrow 22 stores it (two pages of `Start` per row group)
+  25.7 s -> 8.9 s, and 16.4 s -> 2.7 s with the windows sorted. One window:
+  0.10 s -> 0.01 s with small pages, 0.04 s -> 0.03 s without. A window at
+  the end of a 5 M-row chromosome: 0.27 s -> 0.07 s. Output unchanged.
 
 ### Fixed
+- A LociSSD file of format 5 (more than 1,024 chromosomes: the manifest
+  lists them as a `chromosome_table`) answers `-r`; it stopped with "Cannot
+  parse LociSSD manifest". A manifest of a `format_version` vv does not know
+  is not interpreted: the region is read as from plain Parquet, with a note.
+- `--validate` accepts LociSSD format 3 and 5, which have no `MaxEndSoFar`
+  column; every such file failed with "schema missing one of Chromosome /
+  Start / End / MaxEndSoFar". A `MaxEndSoFar` column in one is reported, and
+  an unknown `format_version` fails the validation.
 - A malformed ORC file no longer aborts vv (exit 134) when the ORC library's
   protobuf keeps its debug checks (Arch's `apache-orc`, so the AUR
   package): a footer or stripe footer whose compressed chunk runs past its

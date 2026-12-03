@@ -623,6 +623,64 @@ loc = loc.replace_schema_metadata({"lociSSD_manifest": manifest})
 # pruning is actually exercised by region-query tests.
 pq.write_table(loc, HERE / "tiny.lociss", compression="zstd", row_group_size=2)
 
+# tiny.v3.lociss / tiny.v5.lociss / tiny.v9.lociss: the format-3 layout (no
+# MaxEndSoFar column) in five row groups of two rows, so a window late in
+# chr1 can skip the row groups that end before it — but not the first, whose
+# (150, 5000) interval reaches every window. v3 lists its chromosomes as
+# `chromosomes`, v5 as a `chromosome_table` (parallel arrays, no row_offset),
+# and v9 states a format_version no reader knows.
+_v3 = pa.table({
+    "Chromosome": pa.array(["chr1"] * 6 + ["chr2"] * 3, pa.string()),
+    "Start":      pa.array([100, 150, 500, 1000, 2000, 3000, 200, 1500, 2500], pa.int32()),
+    "End":        pa.array([200, 5000, 800, 1200, 2100, 3300, 400, 1800, 2600], pa.int32()),
+    "Name":       pa.array(["p%d" % i for i in range(9)], pa.string()),
+})
+_v3_common = {
+    "writer_version": "vv tests/data/generate.py", "created_utc": "2026-12-03T00:00:00+00:00",
+    "row_count": 9, "sort_keys": ["Chromosome", "Start", "End"], "row_group_size": 2,
+    "coord_dtype": "int32", "coord_encoding": "end", "assembly": "hg38",
+}
+_v3_chroms = [
+    {"name": "chr1", "rows": 6, "row_offset": 0, "min_start": 100, "max_start": 3000, "max_end": 5000, "max_length": None},
+    {"name": "chr2", "rows": 3, "row_offset": 6, "min_start": 200, "max_start": 2500, "max_end": 2600, "max_length": None},
+]
+_v5_table = {"name": ["chr1", "chr2"], "rows": [6, 3], "min_start": [100, 200],
+             "max_start": [3000, 2500], "max_end": [5000, 2600]}
+for _name, _extra in (("tiny.v3.lociss", {"format_version": 3, "chromosomes": _v3_chroms}),
+                      ("tiny.v5.lociss", {"format_version": 5, "chromosome_table": _v5_table}),
+                      ("tiny.v9.lociss", {"format_version": 9, "chromosome_runs": [["chr1", 6], ["chr2", 3]]})):
+    _t = _v3.replace_schema_metadata({"lociSSD_manifest": json.dumps({**_extra, **_v3_common})})
+    pq.write_table(_t, HERE / _name, compression="zstd", row_group_size=2, write_page_index=True)
+
+# tiny.paged.lociss: format 3 with a page index and many data pages per row
+# group (two groups of 2,000 rows, a page per 100 rows), so a narrow window is
+# read from single pages. Row 5 of chr1 is a long interval, (50, 20000): the
+# first page stays a candidate for every window before 20000.
+_pg_n1, _pg_n2 = 3000, 1000
+_pg_start = [i * 10 for i in range(_pg_n1)] + [i * 25 for i in range(_pg_n2)]
+_pg_end = [st + 15 for st in _pg_start]
+_pg_end[5] = 20000
+_pg = pa.table({
+    "Chromosome": pa.array(["chr1"] * _pg_n1 + ["chr2"] * _pg_n2, pa.string()),
+    "Start":      pa.array(_pg_start, pa.int32()),
+    "End":        pa.array(_pg_end, pa.int32()),
+    "Name":       pa.array(["n%d" % i for i in range(_pg_n1 + _pg_n2)], pa.string()),
+    "Score":      pa.array([(i * 7919 % 1000) / 1000 for i in range(_pg_n1 + _pg_n2)], pa.float32()),
+})
+_pg_manifest = json.dumps({
+    "format_version": 3, "writer_version": "vv tests/data/generate.py",
+    "created_utc": "2026-12-03T00:00:00+00:00", "row_count": _pg_n1 + _pg_n2,
+    "sort_keys": ["Chromosome", "Start", "End"], "row_group_size": 2000,
+    "coord_dtype": "int32", "coord_encoding": "end", "assembly": "hg38",
+    "chromosomes": [
+        {"name": "chr1", "rows": _pg_n1, "row_offset": 0, "min_start": 0, "max_start": 29990, "max_end": 30005, "max_length": None},
+        {"name": "chr2", "rows": _pg_n2, "row_offset": _pg_n1, "min_start": 0, "max_start": 24975, "max_end": 24990, "max_length": None},
+    ],
+})
+pq.write_table(_pg.replace_schema_metadata({"lociSSD_manifest": _pg_manifest}), HERE / "tiny.paged.lociss",
+               compression="zstd", row_group_size=2000, write_page_index=True, data_page_size=1,
+               write_batch_size=100, use_dictionary=["Chromosome"])
+
 # tiny.badcoord.lociss: a LociSSD file with a NULL in the (nullable) int Start
 # column. --validate's per-row scan read each coordinate via std::stoll on the
 # rendered cell; a null renders as the null symbol, which stoll cannot parse, so
