@@ -195,10 +195,11 @@ The main pieces:
     batches are decoded on demand via `ensure(i)`. Feather v1 stays eager
     (single-table format).
 
-14. **`TableTUI`** (ncurses) — chunk cache, `fit_integer_widths_to_visible()`
+14. **`TableTUI`** (ncurses) — chunk cache, `fit_widths_to_visible()`
     sizes integer columns to the rows currently on screen, two-pass
     `visible_cols()`. Keys: arrows/hjkl, PgUp/PgDn, g/G, `,`/`.` narrow/widen,
-    `/` search, Enter detail pane, q quit.
+    `/` search, `w` wrap long cells (rows of several lines: `row_boxes_`),
+    Enter detail pane, q quit.
 
 15. **`main()`** — sizes Arrow's CPU thread pool, opens the file via
     `open_source()`, dispatches by mode, and for table mode appends the

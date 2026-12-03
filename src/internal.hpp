@@ -499,6 +499,12 @@ uint32_t utf8_decode(const std::string& s, size_t i, int* len);
 int codepoint_width(uint32_t cp);
 
 std::string sub_display(const std::string& s, int start, int width);
+// `s` laid out on lines of at most `width` display columns, at most
+// `max_lines` of them. A collection ([..], (..), {..}) breaks after a
+// top-level ", ", other text after a space, and a stretch longer than a line
+// at the column. When the text needs more lines, the last ends with the
+// truncation marker.
+std::vector<std::string> wrap_cell(const std::string& s, int width, int max_lines);
 
 size_t utf8_prefix_for_width(const std::string& s, int max_cols);
 

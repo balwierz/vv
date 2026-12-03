@@ -1183,6 +1183,14 @@ lexicographically; nulls go last regardless of direction. Repeated
 on a different column re-sorts ascending. \fBu\fR clears the sort.
 Builds an in-memory row permutation; cost is one full-file scan.
 .TP
+.B w
+Wrap cells wider than their column onto up to 8 screen lines: a list,
+tuple or map breaks after an element, other text at a space, and a cell
+that needs more ends in \(lq\[u2026]\(rq. A row is as tall as its tallest
+cell; numbers and a column cut by the screen edge stay on one line.
+\fBPgUp\fR / \fBPgDn\fR move by the rows on screen. \fBw\fR again
+returns to one line a row. Per tab.
+.TP
 .B c
 Open the show/hide columns picker. \fBj\fR / \fBk\fR move the
 cursor, \fBSpace\fR / \fBEnter\fR toggle the column under the

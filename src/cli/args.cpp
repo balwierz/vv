@@ -178,6 +178,7 @@ static void print_usage(const char* prog) {
         "        S:column-stats, F:value counts (Enter filters to one),\n"
         "        s:sort by current column (u clears),\n"
         "        &:live filter, c:show/hide columns, y:copy cell (OSC52),\n"
+        "        w:wrap long cells onto more lines,\n"
         "        T:pick a theme (saved to ~/.config/vv/config),\n"
         "        ::command line (:<N> jump, :q quit, :theme NAME),\n"
         "        Tab / Shift-Tab: switch files (with multiple positionals),\n"

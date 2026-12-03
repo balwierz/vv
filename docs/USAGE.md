@@ -223,6 +223,7 @@ $ vv tests/data/tiny.lociss        # default when stdout is a terminal
 | `u`            | undo / clear the active sort                            |
 | `&`            | live filter: hide non-matching rows (empty input clears)|
 | `c`            | open the show/hide columns picker                       |
+| `w`            | wrap cells wider than their column onto up to 8 lines (a list / map at its elements, text at spaces); a row is as tall as its tallest cell. `w` again: one line a row |
 | `H` / `F1`     | help overlay with every keybinding                      |
 | mouse wheel    | scroll three rows                                       |
 | mouse click    | column header → sort by column; data row → scroll to top|

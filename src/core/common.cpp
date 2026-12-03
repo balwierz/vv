@@ -764,6 +764,61 @@ std::string truncate(const std::string& s, int max_w) {
     return s.substr(0, utf8_prefix_for_width(s, keep)) + g_box->ell;
 }
 
+std::vector<std::string> wrap_cell(const std::string& s, int width, int max_lines) {
+    if (width < 1) width = 1;
+    if (max_lines < 1) max_lines = 1;
+    // Where a new line may start: after a top-level ", " of a collection,
+    // after a space of other text. Each is preceded by a space, which the
+    // line before it drops.
+    std::vector<size_t> starts;
+    const char open = s.empty() ? 0 : s.front();
+    if (open == '[' || open == '(' || open == '{') {
+        int depth = 0;
+        for (size_t i = 0; i < s.size(); ++i) {
+            const char c = s[i];
+            if (c == '[' || c == '(' || c == '{') ++depth;
+            else if (c == ']' || c == ')' || c == '}') --depth;
+            else if (depth == 1 && c == ',' && i + 2 < s.size() && s[i + 1] == ' ') starts.push_back(i + 2);
+        }
+    } else {
+        for (size_t i = 0; i + 1 < s.size(); ++i)
+            if (s[i] == ' ' && s[i + 1] != ' ') starts.push_back(i + 1);
+    }
+    std::vector<std::string> lines;
+    size_t pos = 0, next = 0;
+    while (pos < s.size()) {
+        std::string rest = s.substr(pos);
+        if (display_width(rest) <= width) {
+            lines.push_back(std::move(rest));
+            break;
+        }
+        if ((int)lines.size() == max_lines - 1) {
+            // The last line: what fits, then the truncation marker.
+            const int keep = std::max(0, width - display_width(g_box->ell));
+            lines.push_back(rest.substr(0, utf8_prefix_for_width(rest, keep)) + g_box->ell);
+            break;
+        }
+        size_t fit = utf8_prefix_for_width(rest, width);
+        if (fit == 0) {                      // one character wider than the line
+            fit = 1;
+            while (fit < rest.size() && ((unsigned char)rest[fit] & 0xC0) == 0x80) ++fit;
+        }
+        // The last start whose line (without its trailing space) fits.
+        while (next < starts.size() && starts[next] <= pos) ++next;
+        size_t cut = 0;
+        for (size_t k = next; k < starts.size() && starts[k] - 1 <= pos + fit; ++k) cut = starts[k];
+        if (cut > pos) {
+            lines.push_back(s.substr(pos, cut - 1 - pos));
+            pos = cut;
+        } else {
+            lines.push_back(rest.substr(0, fit));
+            pos += fit;
+        }
+    }
+    if (lines.empty()) lines.emplace_back();
+    return lines;
+}
+
 // See vvcore.hpp. Pure width-planning math shared by the TUI and Qt GUI; it is
 // unit-agnostic (terminal columns or pixels).
 std::vector<int> plan_column_widths(

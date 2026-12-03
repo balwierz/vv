@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Wrapped rows in the viewer.** `w` lays a cell wider than its column
+  out on up to 8 lines of the column's width: a list, tuple or map breaks
+  after an element, other text at a space, and a cell that needs more
+  ends in "…". A row is as tall as its tallest cell; numbers, booleans
+  and a column cut by the screen edge stay on one line. The cursor's row
+  is kept whole on screen, PgUp / PgDn / Ctrl-D / Ctrl-U move by the rows
+  shown, and the status bar counts those rows. `w` again returns to one
+  line a row; the setting is per tab.
+
 ### Changed
 - `-n N` with `--tsv`, `--csv`, `--delimiter` or `--md` writes its rows a
   block at a time once they exceed 4 M cells (rows x columns), instead of

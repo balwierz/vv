@@ -6546,6 +6546,15 @@ if [ -n "$TUI_PTY" ]; then
         FAIL=$((FAIL+1)); echo "  FAIL  tui_long_layouts"
     fi
 fi
+# `w` wraps cells wider than their column: rows of several screen lines, and
+# paging / G / the cursor / a search hit scroll by rows of different heights.
+if [ -n "$TUI_PTY" ]; then
+    if run_with_timeout 180 python3 "$HERE/tui_wrap_check.py" "$VV" "$TMP"; then
+        PASS=$((PASS+1)); echo "  ok    tui_wrapped_rows"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL  tui_wrapped_rows"
+    fi
+fi
 assert_exit_code "samples_bad_value" 2 "$VV" --samples wide "$DATA/tiny.samples.bcf"
 assert_exit_code "matrix_bad_value" 2 "$VV" --matrix tall "$DATA/tiny.h5ad"
 

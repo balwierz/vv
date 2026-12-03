@@ -91,11 +91,10 @@ Deferred until a file needs them (owner's decision, 2026-10-07).
 
 ## Viewer (TUI) and vvg
 
-- Multi-line nested rendering — wrap long `list`/`map` cells across
-  multiple screen rows. Punted as "medium-sized": the current TUI
-  bakes row-height=1 into chunk caching, search highlighting, sort
-  indirection, and scroll math. Inline expansion (this iteration)
-  takes the easy win.
+- Wrapped rows (`w`) are the terminal viewer's; vvg's table has one line a
+  row. In the viewer a wrapped row always starts at the top of a screen
+  line block (no scrolling inside a row taller than the screen), and a
+  column cut by the screen edge is not wrapped.
 
 ## Windows
 

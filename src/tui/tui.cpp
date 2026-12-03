@@ -484,6 +484,7 @@ class TableTUI {
     // The cell / width cap of the active tab: none for a tab that asks for
     // its cells in full (an AnnData summary), unless -w was given.
     int cell_cap() const {
+        if (cap_override_ > 0) return cap_override_;
         return (!w_set_ && src_ && src_->show_cells_in_full()) ? (1 << 20) : tui_cap_;
     }
     std::vector<bool>        right_align_;
@@ -503,6 +504,17 @@ class TableTUI {
     std::unordered_map<int,int> rgb_pair_;   // packed 0xRRGGBB → ncurses pair number
     int                         next_rgb_pair_ = NCP_PLAIN + 1;
     bool                        zebra_enabled_ = false;
+    // Wrapped rows (`w`): a cell wider than its column is laid out on up to
+    // kWrapMaxLines lines of the column's width, and a row is as tall as its
+    // tallest cell. row_boxes_ is the frame's layout: each row drawn, its
+    // first line within the data area and its height. wrap_memo_ holds the
+    // frame's wrapped cells (empty: drawn as one line).
+    bool                        wrap_ = false;
+    static constexpr int        kWrapMaxLines = 8;
+    struct RowBox { int64_t row; int y; int h; };
+    std::vector<RowBox>         row_boxes_;
+    std::unordered_map<int64_t, std::vector<std::string>> wrap_memo_;
+    mutable int                 cap_override_ = 0;   // cell_cap() while a wrapped cell is formatted
 
     // Colour pairs for SGR-coloured text lines. Distinct from get_rgb_pair(),
     // which allocates BACKGROUND swatches for RGB columns; this one sets the
@@ -658,6 +670,7 @@ class TableTUI {
         int64_t                         cur_row = 0;    // cell cursor
         int                             cur_col = 0;
         int                             frozen = 0;
+        bool                            wrap = false;
         // Chunk LRU cache
         std::map<int, CachedRG>         cache;
         std::list<int>                  lru;
@@ -1648,6 +1661,65 @@ class TableTUI {
         }
     }
 
+    // ── Wrapped rows ─────────────────────────────────────────────────────────
+    bool wrap_active() const { return wrap_ && !text_view_; }
+    // The lines of cell (source row, column) in wrap mode; empty when it is
+    // drawn as one line: a number, a boolean, a colour, a clipped column, or
+    // text that fits. The text is the cell's own, up to what the lines hold.
+    const std::vector<std::string>& wrap_lines(int64_t srow, const ColVis& col, const CachedRG& cr,
+                                               int64_t local) {
+        auto [it, fresh] = wrap_memo_.try_emplace(frame_key(srow, col.col));
+        if (!fresh) return it->second;
+        if (col.full_w > 0 || col.w < 4 || right_align_[col.col] || is_bool_[col.col] || is_rgb_[col.col])
+            return it->second;
+        cap_override_ = col.w * kWrapMaxLines;
+        std::string text = cell_at(cr, local, col.col, nullptr, nullptr, local);
+        cap_override_ = 0;
+        if (display_width(text) > col.w) it->second = wrap_cell(text, col.w, kWrapMaxLines);
+        return it->second;
+    }
+    // Screen lines of a row: its tallest cell (1 when its chunk is not loaded).
+    int row_height(int64_t row, const std::vector<ColVis>& vc) {
+        if (!src_ || src_->num_chunks() == 0) return 1;
+        const int64_t srow = source_row(row);
+        auto it = cache_.find(chunk_for_row(srow));
+        if (it == cache_.end() || !it->second.ok) return 1;
+        const int64_t local = srow - it->second.first_row;
+        if (local < 0 || local >= it->second.num_rows) return 1;
+        int h = 1;
+        for (const auto& col : vc) h = std::max(h, (int)wrap_lines(srow, col, it->second, local).size());
+        return h;
+    }
+    // The frame's rows from top_row_ down, until the data area is full (the
+    // last may be cut by its lower edge).
+    void layout_rows(const std::vector<ColVis>& vc) {
+        row_boxes_.clear();
+        const int     dl = data_lines();
+        const int64_t tr = total_rows();
+        int y = 0;
+        for (int64_t row = top_row_; y < dl && (tr < 0 || row < tr); ++row) {
+            const int h = row_height(row, vc);
+            row_boxes_.push_back({row, y, h});
+            y += h;
+        }
+    }
+    // Rows a page step moves: the data lines, or in wrap mode the rows the
+    // last frame showed whole.
+    int page_rows() const {
+        const int dl = data_lines();
+        if (!wrap_active() || row_boxes_.empty()) return dl;
+        int n = 0;
+        for (const auto& b : row_boxes_) n += b.y + b.h <= dl;
+        return std::max(1, n);
+    }
+    // The row drawn on data line `line` (0 = the first below the header).
+    int64_t row_at_line(int line) const {
+        if (!wrap_active()) return top_row_ + line;
+        for (const auto& b : row_boxes_)
+            if (line >= b.y && line < b.y + b.h) return b.row;
+        return row_boxes_.empty() ? top_row_ : row_boxes_.back().row + 1;
+    }
+
     static std::string fit(const std::string& val, int w, bool ra) {
         int dw = display_width(val);
         if (ra) {
@@ -1894,7 +1966,8 @@ class TableTUI {
         }
     }
 
-    void draw_data_row(int sy, int64_t row, const std::vector<ColVis>& vc) {
+    // Line `sub` of a row (0 unless rows are wrapped) on screen line sy.
+    void draw_data_row(int sy, int64_t row, const std::vector<ColVis>& vc, int sub = 0) {
         int64_t tr = total_rows();
         if (tr >= 0 && row >= tr) return;
         // When a sort is active, `row` is a display index — translate to the
@@ -1925,7 +1998,7 @@ class TableTUI {
             // shows. Tables keep vv's 0-based row index, which is the
             // identifier --tsv / --parquet round-trips use.
             int64_t shown = text_view_ ? srow + 1 : srow;
-            std::string idx_s = " " + fit(digits_with_sep(std::to_string(shown)), idx_w_, true) + " ";
+            std::string idx_s = " " + fit(sub ? std::string() : digits_with_sep(std::to_string(shown)), idx_w_, true) + " ";
             if (is_match) nc_str(sy, 0, idx_s,
                                  is_focused ? (attr_t)(A_BOLD | A_REVERSE) : A_NORMAL,
                                  NCP_SEARCH);
@@ -1966,11 +2039,23 @@ class TableTUI {
             // source row, so it hits in the common unsorted case and falls
             // back cleanly under an active sort.
             auto mit = frame_cells_.find(frame_key(srow, col.col));
-            std::string val = (mit != frame_cells_.end())
-                ? mit->second
-                : cell_at(it->second, local, col.col,
-                          &parsed, &parsed_row, local);
+            std::string val;
+            if (const auto* lines = wrap_active() ? &wrap_lines(srow, col, it->second, local) : nullptr;
+                lines && !lines->empty()) {
+                if (sub < (int)lines->size()) val = (*lines)[(size_t)sub];
+            } else if (sub == 0) {
+                val = (mit != frame_cells_.end())
+                    ? mit->second
+                    : cell_at(it->second, local, col.col,
+                              &parsed, &parsed_row, local);
+            }
 
+            // A line of a wrapped row below this cell's last is blank (not the
+            // "…" a clipped column would put there).
+            auto cell_fit = [&](const std::string& v, const ColVis& cv, bool ra) {
+                return sub > 0 && v.empty() ? std::string((size_t)std::max(0, cv.w), ' ')
+                                            : TableTUI::cell_fit(v, cv, ra);
+            };
             if (is_match) {
                 // Whole row rendered with NCP_SEARCH highlight; the n/N
                 // focused row gets reverse video so it stands out among the
@@ -2047,7 +2132,7 @@ class TableTUI {
 
         // ── Normal status bar ────────────────────────────────────────────────
         int64_t tr  = total_rows();
-        int64_t bot = top_row_ + (int64_t)data_lines();
+        int64_t bot = top_row_ + (int64_t)page_rows();
         if (tr >= 0) {
             bot = std::min(bot, tr);
         } else if (src_ && src_->num_chunks() > 0 && !order_materialized_) {
@@ -2839,6 +2924,7 @@ class TableTUI {
         t.top_row        = top_row_;
         t.left_col       = left_col_;
         t.frozen = frozen_;
+        t.wrap = wrap_;
         t.cache          = std::move(cache_);
         t.lru            = std::move(lru_);
         t.search_mode    = search_mode_;
@@ -2881,6 +2967,7 @@ class TableTUI {
         top_row_         = t.top_row;
         left_col_        = t.left_col;
         frozen_ = t.frozen;
+        wrap_ = t.wrap;
         cache_           = std::move(t.cache);
         lru_             = std::move(t.lru);
         search_mode_     = t.search_mode;
@@ -3399,6 +3486,7 @@ private:
             {"s",             "sort by the cursor's column (toggle asc/desc; u to clear)"},
             {"&",             "live filter: hide non-matching rows; empty input clears"},
             {"c",             "show / hide columns (overlay)"},
+            {"w",             "wrap long cells onto up to 8 lines (lists at their elements)"},
             {"y",             "copy the cursor's cell to the clipboard (OSC52)"},
             {"Y",             "copy the vv command that reproduces this view"},
             {"T",             "pick a color theme (saved to ~/.config/vv/config)"},
@@ -3640,27 +3728,62 @@ private:
         // columns at the right edge, and a column that just came into view
         // has to be loaded too, or it paints blank until the next frame —
         // so repeat until the set is stable (narrowing converges fast).
-        for (int pass = 0; pass < 3; ++pass) {
-            std::vector<int> virt;
-            virt.reserve(vc.size());
-            for (auto& c : vc) virt.push_back(c.col);
-            prefetch_visible(virt);
-            frame_cells_.clear();   // per-frame; populated by the fit pass below
-            autosize_string_columns();   // once per tab, when data is available
-            fit_widths_to_visible(virt);
-            auto next = visible_cols();
-            bool same = next.size() == vc.size();
-            for (size_t i = 0; same && i < next.size(); ++i)
-                same = next[i].col == vc[i].col;
-            vc = std::move(next);
-            if (same) break;
+        auto settle = [&] {
+            for (int pass = 0; pass < 3; ++pass) {
+                std::vector<int> virt;
+                virt.reserve(vc.size());
+                for (auto& c : vc) virt.push_back(c.col);
+                prefetch_visible(virt);
+                frame_cells_.clear();   // per-frame; populated by the fit pass below
+                autosize_string_columns();   // once per tab, when data is available
+                fit_widths_to_visible(virt);
+                auto next = visible_cols();
+                bool same = next.size() == vc.size();
+                for (size_t i = 0; same && i < next.size(); ++i)
+                    same = next[i].col == vc[i].col;
+                vc = std::move(next);
+                if (same) break;
+            }
+            wrap_memo_.clear();     // wrapped to the widths just fitted
+        };
+        settle();
+        int dl = data_lines();
+        if (wrap_active()) {
+            // Rows differ in height, so the top row that puts the cursor's
+            // row whole on screen follows from the rows above it: as many as
+            // fit with it. ensure_cursor_visible() has placed it within dl
+            // rows of the top; moving the top changes the rows the widths
+            // are fitted to, hence the second settle.
+            for (int pass = 0; pass < 3; ++pass) {
+                layout_rows(vc);
+                bool whole = cur_row_ < top_row_;
+                for (const auto& b : row_boxes_)
+                    if (b.row == cur_row_) whole = b.y + b.h <= dl || b.row == top_row_;
+                if (whole) break;
+                int64_t top  = cur_row_;
+                int     used = row_height(cur_row_, vc);
+                while (top - 1 > top_row_) {
+                    const int h = row_height(top - 1, vc);
+                    if (used + h > dl) break;
+                    used += h;
+                    --top;
+                }
+                top_row_ = top;
+                settle();
+            }
+            layout_rows(vc);
         }
         draw_banner();
         draw_tabbar();
         if (!text_view_) draw_header(vc);
-        int dl = data_lines();
-        for (int y = 0; y < dl; ++y)
-            draw_data_row(data_top_y() + y, top_row_ + y, vc);
+        if (wrap_active()) {
+            for (const auto& b : row_boxes_)
+                for (int l = 0; l < b.h && b.y + l < dl; ++l)
+                    draw_data_row(data_top_y() + b.y + l, b.row, vc, l);
+        } else {
+            for (int y = 0; y < dl; ++y)
+                draw_data_row(data_top_y() + y, top_row_ + y, vc);
+        }
         draw_status(vc);
         draw_detail_pane();  // overlay if detail_row_ >= 0
         if (stats_open_)      draw_stats_overlay();
@@ -4065,7 +4188,7 @@ public:
                         } else if (me.bstate & BUTTON1_DOUBLE_CLICKED) {
                             // Drill in: open detail pane on the clicked row.
                             if (in_data) {
-                                int64_t r = top_row_ + (me.y - data_y0);
+                                int64_t r = row_at_line(me.y - data_y0);
                                 int64_t tr = total_rows();
                                 if (tr < 0 || r < tr) {
                                     detail_row_    = r;
@@ -4087,7 +4210,7 @@ public:
                             // (It used to scroll that row to the top and set
                             // left_col_, because there was no cursor to move —
                             // the comment here shipped as the workaround.)
-                            int64_t r = top_row_ + (me.y - data_y0);
+                            int64_t r = row_at_line(me.y - data_y0);
                             int64_t tr = total_rows();
                             if (tr < 0 || r < tr) {
                                 cur_row_ = r;
@@ -4297,7 +4420,8 @@ public:
                     cur_row_ = std::max<int64_t>(0, cur_row_ - reps); break;
                 case 4:      // Ctrl-D: half a page down
                 case KEY_NPAGE: case ' ': {
-                    const int64_t step = (ch == 4 ? std::max(1, dl / 2) : dl) * reps;
+                    const int     pg   = page_rows();
+                    const int64_t step = (ch == 4 ? std::max(1, pg / 2) : pg) * reps;
                     cur_row_ = (tr >= 0) ? std::min(cur_row_ + step, tr - 1)
                                          : cur_row_ + step;
                     if (cur_row_ < 0) cur_row_ = 0;
@@ -4305,7 +4429,8 @@ public:
                 }
                 case 21:     // Ctrl-U: half a page up
                 case KEY_PPAGE: case 'b':
-                    cur_row_ = std::max<int64_t>(0, cur_row_ - (ch == 21 ? std::max(1, dl / 2) : dl) * reps);
+                    cur_row_ = std::max<int64_t>(0, cur_row_ - (int64_t)(ch == 21 ? std::max(1, page_rows() / 2)
+                                                                                   : page_rows()) * reps);
                     break;
                 case 'g': case KEY_HOME: cur_row_ = 0; top_row_ = 0; break;
                 case 'G': case KEY_END:
@@ -4395,6 +4520,12 @@ public:
                 case 'z':
                     if (text_view_) { copy_status_ = TEXT_NA("z"); break; }
                     frozen_ = frozen_ > 0 ? 0 : 1; break;
+                case 'w':
+                    // Wrap cells wider than their column onto more lines.
+                    if (text_view_) { copy_status_ = TEXT_NA("w"); break; }
+                    wrap_ = !wrap_;
+                    copy_status_ = wrap_ ? "wrap: on" : "wrap: off";
+                    break;
                 case 'Z':
                     if (text_view_) { copy_status_ = TEXT_NA("Z"); break; }
                     // Freeze the columns through the cursor; on the last
