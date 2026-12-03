@@ -26,7 +26,12 @@ decode_colblock(const uint8_t* buf, size_t blen, int codec_id,
 
 // Parse an untrusted .npy buffer and build its table (the NPY header parser plus
 // slab_to_arrow / build_1d_table / build_2d_table). Compiled only under VV_FUZZ.
-namespace npz { void npy_fuzz_one(const uint8_t* buf, size_t n); }
+namespace npz {
+void npy_fuzz_one(const uint8_t* buf, size_t n);
+// Read `buf` as a deflated .npz member through the checkpointed inflate
+// reader, forward then backward, and compare with a one-pass inflate.
+void deflate_fuzz_one(const uint8_t* buf, size_t n);
+}
 
 // Run the JSON pretty printer, the paths writer and the stdin sniff over an
 // untrusted buffer; aborts when an invariant breaks (error offset beyond the

@@ -82,10 +82,10 @@ Deferred until a file needs them (owner's decision, 2026-10-07).
   a blocking HDF5 call.
 - **Remaining reader stages:** an ODS sheet's text is still buffered whole
   for Arrow's type inference (row streaming would change the inferred
-  types), and an XLSX sheet likewise. A deflated `.npz` member seeks back by
-  inflating again from its start (6.5 s to the last slice of a 1 GB
-  member); inflate checkpoints would bound that. Out-of-core R object
-  parsing is a separate design.
+  types), and an XLSX sheet likewise. The first read of a position in a
+  deflated `.npz` member inflates everything before it (1.0 s to the last
+  slice of a 1 GB member); later reads restart from a checkpoint.
+  Out-of-core R object parsing is a separate design.
 - **Export quirks kept for byte-identical output:** a string cell equal to
   `∅` exports as an empty field, and an unquoted TSV / CSV field ends at its
   first NUL byte (`finish_csv_field`, `src/core/format_fast.cpp`).

@@ -5,6 +5,8 @@
 
 #include "internal.hpp"
 
+#include <zlib.h>
+
 // ── NumPy .npz viewer ────────────────────────────────────────────────────────
 //
 // .npz is a ZIP archive of .npy files. Each .npy carries its own header
@@ -570,7 +572,7 @@ class NpyArraySource final : public TabularSource {
         }
         // A source read in order (a deflated member) fetches whole rows of
         // a C-order chunk, which it keeps, so another set of columns of the
-        // same rows does not inflate the member again from its start.
+        // same rows does not inflate that stretch of the member again.
         if (!bytes_->random() && !(h_.fortran_order && h_.shape.size() >= 2)) {
             lo = base_ + r0 * row_stride_;
             hi = base_ + (r0 + n) * row_stride_ - 1;
@@ -749,25 +751,36 @@ struct Entry {
     bool        stored   = false;     // compression method 0
     int64_t     data_pos = -1;        // stored: file offset of the member's first byte, -1 unknown
     uint64_t    size     = 0;         // declared uncompressed size
+    // A deflated member found in the mapped archive: where its compressed
+    // bytes are. comp_pos -1: read through the zip library.
+    int64_t     comp_pos  = -1;
+    uint64_t    comp_size = 0;
 };
 
 static uint32_t le32(const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint16_t le16(const uint8_t* p) { return (uint16_t)(p[0] | p[1] << 8); }
 static uint64_t le64(const uint8_t* p) { return (uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32; }
 
-// File offset of a member's first data byte, read from its central-directory
-// entry at `cd` and its local header (ZIP64 offsets included); -1 when a
-// signature or the .npy magic there does not match, and the member is then
-// read through the zip library instead.
-static int64_t member_data_pos(const MappedFile& f, uint64_t cd) {
+// Where a member's bytes are, read from its central-directory entry at `cd`
+// and its local header (ZIP64 sizes and offsets included). False when a
+// signature does not match or a field points outside the file; the member
+// is then read through the zip library instead.
+struct MemberLoc {
+    uint64_t data      = 0;   // file offset of the member's first byte
+    uint64_t comp_size = 0;   // bytes it occupies in the archive
+    uint16_t method    = 0;   // 0 stored, 8 deflated
+    uint16_t flags     = 0;   // bit 0: encrypted
+};
+static bool member_location(const MappedFile& f, uint64_t cd, MemberLoc* out) {
     const uint8_t* d = f.data();
     const uint64_t n = f.size();
-    if (cd > n || n - cd < 46 || le32(d + cd) != 0x02014b50) return -1;
+    if (cd > n || n - cd < 46 || le32(d + cd) != 0x02014b50) return false;
     const uint8_t* c = d + cd;
     const uint16_t name_len = le16(c + 28), extra_len = le16(c + 30);
-    if (n - cd < 46u + name_len + extra_len) return -1;
-    uint64_t local = le32(c + 42);
-    if (local == 0xFFFFFFFFu) {
+    if (n - cd < 46u + name_len + extra_len) return false;
+    uint64_t comp = le32(c + 20), local = le32(c + 42);
+    const bool comp64 = comp == 0xFFFFFFFFu, local64 = local == 0xFFFFFFFFu;
+    if (comp64 || local64) {
         // ZIP64 extra field: the 8-byte values present are those whose
         // 32-bit field is 0xFFFFFFFF, in the order uncompressed, compressed,
         // local header offset.
@@ -780,20 +793,39 @@ static int64_t member_data_pos(const MappedFile& f, uint64_t cd) {
             if (id == 0x0001) {
                 size_t at = 0;
                 if (le32(c + 24) == 0xFFFFFFFFu) at += 8;
-                if (le32(c + 20) == 0xFFFFFFFFu) at += 8;
-                if (at + 8 > len) return -1;
-                local = le64(x + 4 + at);
+                if (comp64) {
+                    if (at + 8 > len) return false;
+                    comp = le64(x + 4 + at);
+                    at += 8;
+                }
+                if (local64) {
+                    if (at + 8 > len) return false;
+                    local = le64(x + 4 + at);
+                }
                 found = true;
                 break;
             }
             x += 4 + len;
         }
-        if (!found) return -1;
+        if (!found) return false;
     }
-    if (local > n || n - local < 30 || le32(d + local) != 0x04034b50) return -1;
+    if (local > n || n - local < 30 || le32(d + local) != 0x04034b50) return false;
     const uint64_t data = local + 30 + le16(d + local + 26) + le16(d + local + 28);
-    if (data > n || n - data < 6 || std::memcmp(d + data, "\x93NUMPY", 6) != 0) return -1;
-    return (int64_t)data;
+    if (data > n) return false;
+    out->data      = data;
+    out->comp_size = comp;
+    out->method    = le16(c + 10);
+    out->flags     = le16(c + 8);
+    return true;
+}
+
+// File offset of a stored member's first data byte; -1 when the member is
+// not found (member_location) or the .npy magic is not there.
+static int64_t member_data_pos(const MappedFile& f, uint64_t cd) {
+    MemberLoc loc;
+    if (!member_location(f, cd, &loc)) return -1;
+    if (f.size() - loc.data < 6 || std::memcmp(f.data() + loc.data, "\x93NUMPY", 6) != 0) return -1;
+    return (int64_t)loc.data;
 }
 
 // The first bytes of a member, through the end of its .npy header.
@@ -848,6 +880,11 @@ static std::string load_archive(const std::string& path, const MappedFile* map, 
         // does not depend on the zip library's ZIP64 support (minizip 1.1
         // on LP64 does not read ZIP64 local-header offsets).
         if (e.stored && map) e.data_pos = member_data_pos(*map, e.cd_pos);
+        if (MemberLoc loc; !e.stored && map && member_location(*map, e.cd_pos, &loc) &&
+                           loc.method == 8 && !(loc.flags & 1)) {
+            e.comp_pos  = (int64_t)loc.data;
+            e.comp_size = std::min<uint64_t>(loc.comp_size, map->size() - loc.data);
+        }
         std::vector<uint8_t> head;
         std::string err;
         if (e.data_pos >= 0) {
@@ -898,10 +935,11 @@ static std::string load_archive(const std::string& path, const MappedFile* map, 
     return "";
 }
 
-// A deflated member's data, inflated in order through the zip library:
-// get() reads forward from where the last one stopped, and a range before it
-// inflates the member again from its start. Only the range asked for is
-// kept.
+// A deflated member's data, inflated in order through the zip library (the
+// path for a member DeflateBytes cannot take: no mapping, or not found in
+// it): get() reads forward from where the last one stopped, and a range
+// before it inflates the member again from its start. Only the range asked
+// for is kept.
 class ZipStreamBytes final : public NpyBytes {
     std::string path_, name_;
     uint64_t    cd_pos_, skip_;      // skip_: the .npy header's bytes
@@ -956,6 +994,156 @@ public:
         const uint64_t at = skip_ + (uint64_t)off;
         if (!zf_ || at < pos_)
             if (!reopen(err)) return nullptr;
+        last_off_ = -1;
+        if (!read(nullptr, at - pos_, err)) return nullptr;
+        last_.clear();
+        last_.reserve((size_t)std::min<int64_t>(n, int64_t{64} << 20));
+        if (!read(&last_, (uint64_t)n, err)) return nullptr;
+        last_off_ = off;
+        static const uint8_t kEmpty = 0;
+        return last_.empty() ? &kEmpty : last_.data();
+    }
+};
+
+// Output bytes between two inflate checkpoints of a deflated member:
+// 4 MiB, or 1/1024 of a larger member, so a member keeps at most 1024
+// checkpoints (32 KiB of window each). VV_NPZ_CHECKPOINT_BYTES overrides it
+// (the test suite restores from checkpoints in a small member that way).
+static uint64_t checkpoint_span(uint64_t member_size) {
+    static const uint64_t forced = [] () -> uint64_t {
+        if (const char* e = std::getenv("VV_NPZ_CHECKPOINT_BYTES")) {
+            char*     end = nullptr;
+            long long v   = std::strtoll(e, &end, 10);
+            if (end != e && v > 0) return (uint64_t)v;
+        }
+        return 0;
+    }();
+    if (forced) return forced;
+    return std::max<uint64_t>(uint64_t{4} << 20, member_size / 1024);
+}
+
+// A deflated member's data, inflated from the mapped archive. A range ahead
+// of the stream is read forward; one behind it restarts from the nearest
+// checkpoint, not from the member's start. A checkpoint is the inflate state
+// at a deflate block boundary (input offset, the bits of its last byte still
+// unused, the 32 KiB of output before it), recorded every `span` bytes the
+// first time the stream passes there. Only the range asked for is kept.
+class DeflateBytes final : public NpyBytes {
+    struct Point {
+        uint64_t             out = 0, in = 0;   // member bytes produced / compressed bytes consumed
+        int                  bits = 0;          // unused bits of in[in - 1]
+        std::vector<uint8_t> window;
+    };
+    std::shared_ptr<const void> keep_;
+    const MappedFile*           map_;           // to tell a truncated file, or null
+    std::string                 name_;
+    const uint8_t*              in_;
+    uint64_t                    in_size_, skip_, span_;
+    z_stream                    zs_{};
+    bool                        init_ = false;  // zs_ holds an inflate state
+    bool                        live_ = false;  // ... positioned at pos_
+    uint64_t                    pos_ = 0;       // member bytes produced by zs_
+    uint64_t                    frontier_ = 0;  // member bytes checkpointed through
+    std::vector<Point>          points_;        // ascending; [0] is the member's start
+    // The last range read, kept: a range inside it is served from here.
+    std::vector<uint8_t>        last_;
+    int64_t                     last_off_ = -1;
+
+    bool restore(const Point& p, std::string* err) {
+        live_ = false;
+        const int rc = init_ ? inflateReset2(&zs_, -15) : inflateInit2(&zs_, -15);
+        if (rc != Z_OK) {
+            *err = "cannot inflate '" + name_ + "'";
+            return false;
+        }
+        init_ = true;
+        zs_.next_in  = const_cast<Bytef*>(in_ + p.in);
+        zs_.avail_in = 0;
+        if (p.bits && inflatePrime(&zs_, p.bits, in_[p.in - 1] >> (8 - p.bits)) != Z_OK) {
+            *err = "cannot inflate '" + name_ + "'";
+            return false;
+        }
+        if (!p.window.empty() &&
+            inflateSetDictionary(&zs_, p.window.data(), (uInt)p.window.size()) != Z_OK) {
+            *err = "cannot inflate '" + name_ + "'";
+            return false;
+        }
+        pos_  = p.out;
+        live_ = true;
+        return true;
+    }
+    // Inflate n bytes, appended to *dst (null: discarded). *dst grows with
+    // the bytes inflated, not with n: sizes come from the archive and are
+    // untrusted, so a member that is shorter fails here at its real end.
+    bool read(std::vector<uint8_t>* dst, uint64_t n, std::string* err) {
+        uint8_t chunk[64 * 1024];
+        while (n > 0) {
+            if (map_ && map_->truncated()) {
+                *err = "the file was truncated while it was read";
+                live_ = false;
+                return false;
+            }
+            if (zs_.avail_in == 0) {
+                const uint64_t left = in_size_ - (uint64_t)(zs_.next_in - in_);
+                zs_.avail_in = (uInt)std::min<uint64_t>(left, uint64_t{1} << 30);
+            }
+            const uInt had_in = zs_.avail_in;
+            zs_.next_out  = chunk;
+            zs_.avail_out = (uInt)std::min<uint64_t>(n, sizeof(chunk));
+            const int    rc  = inflate(&zs_, Z_BLOCK);
+            const size_t got = (size_t)(zs_.next_out - chunk);
+            if (dst) dst->insert(dst->end(), chunk, chunk + got);
+            pos_ += got;
+            n    -= got;
+            if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) {
+                *err = "read error in '" + name_ + "'";
+                live_ = false;
+                return false;
+            }
+            if (n > 0 && (rc == Z_STREAM_END || (got == 0 && zs_.avail_in == had_in))) {
+                // The stream ended, or made no progress with all its input.
+                *err = "'" + name_ + "' ends at byte " + std::to_string(pos_) + ", before its data does";
+                live_ = false;
+                return false;
+            }
+            if (pos_ <= frontier_) continue;
+            frontier_ = pos_;
+            // At a block boundary that is not the stream's end, far enough
+            // past the last checkpoint: record one.
+            if (rc == Z_OK && (zs_.data_type & 128) && !(zs_.data_type & 64) &&
+                pos_ - points_.back().out >= span_) {
+                Point p;
+                p.out  = pos_;
+                p.in   = (uint64_t)(zs_.next_in - in_);
+                p.bits = zs_.data_type & 7;
+                p.window.resize(32768);
+                uInt len = 0;
+                if (inflateGetDictionary(&zs_, p.window.data(), &len) != Z_OK) continue;
+                p.window.resize(len);
+                p.window.shrink_to_fit();
+                points_.push_back(std::move(p));
+            }
+        }
+        return true;
+    }
+public:
+    DeflateBytes(std::shared_ptr<const void> keep, const MappedFile* map, std::string name,
+                 const uint8_t* in, uint64_t in_size, uint64_t header_bytes, uint64_t span)
+        : keep_(std::move(keep)), map_(map), name_(std::move(name)), in_(in), in_size_(in_size),
+          skip_(header_bytes), span_(std::max<uint64_t>(span, 1)), points_(1) {}
+    ~DeflateBytes() override { if (init_) inflateEnd(&zs_); }
+    bool random() const override { return false; }
+    const uint8_t* get(int64_t off, int64_t n, std::vector<uint8_t>*, std::string* err) override {
+        if (last_off_ >= 0 && off >= last_off_ && off + n <= last_off_ + (int64_t)last_.size())
+            return last_.data() + (off - last_off_);
+        const uint64_t at = skip_ + (uint64_t)off;
+        // The last checkpoint at or before the range; the stream itself when
+        // it stands between that checkpoint and the range.
+        auto it = std::upper_bound(points_.begin(), points_.end(), at,
+                                   [](uint64_t v, const Point& p) { return v < p.out; });
+        const Point& from = *std::prev(it);
+        if (!(live_ && pos_ <= at && pos_ >= from.out))
+            if (!restore(from, err)) return nullptr;
         last_off_ = -1;
         if (!read(nullptr, at - pos_, err)) return nullptr;
         last_.clear();
@@ -1030,8 +1218,9 @@ static std::shared_ptr<arrow::Table> summary_table(const std::vector<Entry>& a) 
 }
 
 // A member's data as NpyBytes: a stored member found in the mapped
-// archive is read from the mapping; any other is inflated in order (C order
-// or one axis) or whole on first use (Fortran order).
+// archive is read from the mapping; a deflated one is inflated from it with
+// checkpoints (C order or one axis) or whole on first use (Fortran order).
+// A member not found in the mapping is inflated through the zip library.
 static std::shared_ptr<NpyBytes> entry_bytes(const std::string& path, const Entry& e,
                                              const std::shared_ptr<const MappedFile>& map) {
     const NpyHeader& h = e.header;
@@ -1044,6 +1233,9 @@ static std::shared_ptr<NpyBytes> entry_bytes(const std::string& path, const Entr
     }
     if (h.fortran_order && h.shape.size() >= 2)
         return std::make_shared<ZipWholeBytes>(path, e.name, e.cd_pos, h.data_offset, data_size);
+    if (e.comp_pos >= 0 && map)
+        return std::make_shared<DeflateBytes>(map, map.get(), e.name, map->data() + e.comp_pos, e.comp_size,
+                                              h.data_offset, checkpoint_span(e.size));
     return std::make_shared<ZipStreamBytes>(path, e.name, e.cd_pos, h.data_offset);
 }
 
@@ -1066,6 +1258,49 @@ void npy_fuzz_one(const uint8_t* buf, size_t n) {
         (void)src.read_chunk(i, cols, &t);
     }
     if (src.has_slices()) (void)src.change_slice(1, false, 0);
+}
+
+// Fuzz entry: `buf` as a raw deflate stream (a deflated .npz member's bytes)
+// read through DeflateBytes with a 4 KiB checkpoint span: forward in pieces,
+// then the same pieces from the last to the first, each restored from a
+// checkpoint. When zlib inflates the stream in one pass without an error,
+// every piece must equal those bytes.
+void deflate_fuzz_one(const uint8_t* buf, size_t n) {
+    constexpr size_t kCap = size_t{1} << 20;   // inflated bytes compared
+    std::vector<uint8_t> ref;
+    bool valid = false;                        // no error within the first kCap bytes
+    {
+        z_stream zs{};
+        if (inflateInit2(&zs, -15) != Z_OK) return;
+        zs.next_in  = const_cast<Bytef*>(buf);
+        zs.avail_in = (uInt)n;
+        uint8_t chunk[64 * 1024];
+        for (;;) {
+            zs.next_out  = chunk;
+            zs.avail_out = sizeof(chunk);
+            const int rc = inflate(&zs, Z_NO_FLUSH);
+            ref.insert(ref.end(), chunk, zs.next_out);
+            if (rc == Z_STREAM_END || ref.size() >= kCap) { valid = true; break; }
+            if (rc != Z_OK || (zs.next_out == chunk && zs.avail_in == 0)) break;
+        }
+        inflateEnd(&zs);
+        if (ref.size() > kCap) ref.resize(kCap);
+    }
+    if (ref.empty()) return;
+    DeflateBytes bytes(nullptr, nullptr, "fuzz", buf, n, 0, 4096);
+    const size_t piece = 257 + (size_t)buf[0] * 61;
+    std::vector<uint8_t> unused;
+    auto check = [&](size_t off) {
+        const size_t len = std::min(piece, ref.size() - off);
+        std::string err;
+        const uint8_t* p = bytes.get((int64_t)off, (int64_t)len, &unused, &err);
+        if (valid && (!p || std::memcmp(p, ref.data() + off, len) != 0)) std::abort();
+    };
+    for (size_t off = 0; off < ref.size(); off += piece) check(off);
+    for (size_t off = (ref.size() - 1) / piece * piece;; off -= piece) {
+        check(off);
+        if (off == 0) break;
+    }
 }
 #endif
 

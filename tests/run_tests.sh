@@ -5267,6 +5267,19 @@ PYEOF
             "$("$VV" --select 1-2 --tail 3 --tsv --no-header "$TMP/npzpaths_$K.npy" 2>&1)"
     done
 fi
+# A deflated member is inflated with checkpoints: a read behind the stream
+# (a --tail after the |S type scan, a slice visited out of order) restarts
+# from one and must return what the .npy does; a stream that ends early or
+# fails inside a block is an error.
+if python3 -c "import numpy" 2>/dev/null; then
+    NPZ_SEEK_TUI=()
+    [ -n "$TUI_PTY" ] && NPZ_SEEK_TUI=(--tui)
+    if run_with_timeout 300 python3 "$HERE/npz_seek_check.py" "$VV" "$TMP" "${NPZ_SEEK_TUI[@]}"; then
+        PASS=$((PASS+1)); echo "  ok    npz_deflated_checkpoints"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL  npz_deflated_checkpoints"
+    fi
+fi
 # Duplicate member names: a ZIP can carry two members with the same name.
 # numpy's np.load keeps the last (its central-directory dict overwrites earlier
 # keys); vv kept the first, so it showed a different array than numpy and the

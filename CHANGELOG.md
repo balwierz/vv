@@ -30,6 +30,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   full `--tsv` 8.01 s -> 2.91 s; in h5py's default 782 x 47 chunks a full
   `--tsv` 6.91 s -> 2.76 s. Output unchanged.
 
+- A deflated `.npz` member (`np.savez_compressed`) is inflated from the
+  mapped archive with checkpoints: the inflate state at a deflate block
+  boundary, kept every 4 MiB of the member (1/1024 of a member over 4 GiB)
+  the first time the stream passes. A range behind the stream restarts from
+  the nearest one instead of from the member's start, so scrolling up or
+  stepping back a slice no longer inflates the member again. 64 x 2000 x
+  2000 int32 (1.0 GB inflated, 246 MB archive) in the viewer: to the last
+  slice 1.61 s -> 1.02 s, each step back from it 1.2 s -> 0.02 s, to slice
+  31 0.61 s -> 0.01 s; 3 MB more heap, and the archive's pages are mapped
+  as they are read.
+
 ### Fixed
 - A malformed ORC file no longer aborts vv (exit 134) when the ORC library's
   protobuf keeps its debug checks (Arch's `apache-orc`, so the AUR
