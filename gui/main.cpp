@@ -1103,6 +1103,7 @@ private:
                                                                   : SequenceDelegate::Kind::Bases, v);
             sd->setAlignment(lengthCol);
             v->setItemDelegateForColumn(seqCol, sd);
+            m->setFullTextColumn(seqCol);
             if (auto* th = dynamic_cast<TypedHeaderView*>(v->horizontalHeader()))
                 th->setRuler(seqCol, SequenceDelegate::charAdvance(v), SequenceDelegate::inset(v));
             return;
@@ -1120,9 +1121,11 @@ private:
                                    : (name == QLatin1String("REF") || name == QLatin1String("ALT"));
             const bool qual = reads && fmt != "FASTA" &&
                               (name == QLatin1String("QUAL") || name == QLatin1String("qual"));
-            if (seq || qual)
+            if (seq || qual) {
                 v->setItemDelegateForColumn(c, new SequenceDelegate(seq ? SequenceDelegate::Kind::Bases
                                                                         : SequenceDelegate::Kind::Quality, v));
+                m->setFullTextColumn(c);
+            }
         }
     }
 
@@ -3900,6 +3903,46 @@ public:
             .arg(m->data(m->index(0, last), Qt::DisplayRole).toString());
     }
 
+    // A table with long cells (VVG_LONGCELLS=<pattern>): the first column
+    // whose row-0 value is over 1,000 characters, the lengths of its display / copy / tooltip
+    // text, whether a search for `pattern` highlights that cell, and the
+    // time to paint the view and to scroll it across in 40 steps and back.
+    QString longCellsForTest(const QString& pattern) {
+        show();
+        resize(1600, 1000);
+        auto* m = activeModel();
+        auto* v = activeView();
+        if (!m || !v) return QStringLiteral("no table");
+        waitIdleForTest();
+        int col = -1;
+        for (int c = 0; c < m->columnCount() && col < 0; ++c)
+            if (m->data(m->index(0, c), ArrowTableModel::RawTextRole).toString().size() > 1000)
+                col = c;
+        if (col < 0) return QStringLiteral("no long cell");
+        const QModelIndex i0 = m->index(0, col);
+        const QString disp = m->data(i0, Qt::DisplayRole).toString();
+        const int raw = m->data(i0, ArrowTableModel::RawTextRole).toString().size();
+        const int tip = m->data(i0, Qt::ToolTipRole).toString().size();
+        m->setSearch(QRegularExpression(pattern));
+        const bool hit = m->data(i0, Qt::BackgroundRole).isValid();
+        m->clearSearch();
+        QScrollBar* sb = v->horizontalScrollBar();
+        QElapsedTimer t;
+        t.start();
+        v->viewport()->repaint();
+        const qint64 paintMs = t.elapsed();
+        t.restart();
+        const int steps = 40;
+        for (int k = 1; k <= 2 * steps; ++k) {
+            const int at = k <= steps ? k : 2 * steps - k;
+            sb->setValue((int)((int64_t)sb->maximum() * at / steps));
+            v->viewport()->repaint();
+        }
+        return QStringLiteral("col=%1 disp=%2 raw=%3 tip=%4 tail='%5' hit=%6 paint_ms=%7 scroll_ms=%8 steps=%9")
+            .arg(m->columnName(col)).arg(disp.size()).arg(raw).arg(tip).arg(disp.right(2))
+            .arg(hit ? 1 : 0).arg(paintMs).arg(t.elapsed()).arg(2 * steps);
+    }
+
     // vv's view flags on vvg's command line (vvg --filter … --sort … file).
     struct ViewOptions {
         QString filter, select, tab, region, tags, samples, matrix, types;
@@ -5574,6 +5617,8 @@ int main(int argc, char** argv) {
         // Optional column-window check: VVG_HWINDOW=1 (columnWindowForTest).
         if (const char* hw = std::getenv("VVG_HWINDOW"); hw && *hw && *hw != '0')
             std::printf("hwindow %s\n", win.columnWindowForTest().toUtf8().constData());
+        if (const char* lc = std::getenv("VVG_LONGCELLS"); lc && *lc)
+            std::printf("longcells %s\n", win.longCellsForTest(QString::fromUtf8(lc)).toUtf8().constData());
         if (const char* hs = std::getenv("VVG_HSCROLL"); hs && *hs)
             {
                 auto [val, max] = win.hscrollForTest(std::atoi(hs));

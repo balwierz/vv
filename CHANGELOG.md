@@ -13,6 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   1,920-float vector columns: `vv -n 256` 0.58 s -> 0.02 s, and a key in the
   viewer 37 ms -> 1.5 ms (median; slowest 164 ms -> 2.4 ms). Output
   unchanged; `y`, exports and filters still use the whole value.
+- vvg formats a long cell only as far as the table can show it: 512 bytes
+  in the table and the Row dock (a list ends `, …)`), 4,096 in its tooltip.
+  The text of the cells on screen is kept between paints, and a search
+  highlights a cell by its whole value, once. Column widths at open are
+  measured on the first 128 bytes of each sampled cell (the whole cell only
+  when that ends near the 50-character cap), with the same widths as before.
+  The same 256 x 5 x 1,920-float file: open (headless, to widths planned)
+  1.73 s -> 0.08 s; 80 full repaints while scrolling across it 27.5 s ->
+  0.91 s. *Ctrl+C*, filters, *Find* and exports use the whole value; bases,
+  qualities and AnnData summary tabs are shown whole. The KDE thumbnailer
+  formats only the 256 bytes it draws of a cell.
 
 ## [1.37.0] - 2026-12-03
 

@@ -754,6 +754,17 @@ jobs:
           grep -q "^hwindow windowed=1 cols=601 .* unread=0 .* last='599'$" <<<"$out"
           read -r win held < <(sed -n 's/^hwindow .* window=\([0-9]*\) held=\([0-9]*\) .*/\1 \2/p' <<<"$out")
           test "$held" -le $(( 3 * (win > 64 ? win : 64) ))
+          # Long vector cells: a cell of 1,920 floats is formatted only as far
+          # as a view shows (512 bytes), its tooltip to 4,096, its copy whole,
+          # and a search highlights a match past the cut. 80 full repaints
+          # while scrolling across the table: ~27 s locally when every cell
+          # was formatted and laid out in full, ~1 s now.
+          /tmp/vvpy/bin/python -c 'import pyarrow as pa, pyarrow.parquet as pq, sys; v = pa.array([(i % 1920) / 1000 for i in range(256 * 1920)], pa.float32()); pq.write_table(pa.table({"id": list(range(256)), **{"emb%d" % k: pa.FixedSizeListArray.from_arrays(v, 1920) for k in range(5)}}), sys.argv[1])' "$RUNNER_TEMP/vec256.parquet"
+          out=$(VVG_WINTEST=1 VVG_LONGCELLS='(^|, )1\.9,' ./build-gui/gui/vvg "$RUNNER_TEMP/vec256.parquet")
+          echo "$out" | grep '^longcells'
+          grep -q "^longcells col=emb0 .* tail='…)' hit=1 " <<<"$out"
+          read -r disp raw tip ms < <(sed -n 's/^longcells .* disp=\([0-9]*\) raw=\([0-9]*\) tip=\([0-9]*\) .* scroll_ms=\([0-9]*\) .*/\1 \2 \3 \4/p' <<<"$out")
+          test "$disp" -le 600 && test "$raw" -gt 10000 && test "$tip" -le 4200 && test "$ms" -lt 10000
           # Details ▸ File: a Parquet file's storage per column, the Column
           # tab's Storage block and the header tooltip's storage line.
           out=$(VVG_WINTEST=1 VVG_DETAILS=1 ./build-gui/gui/vvg tests/data/tiny.parquet)
@@ -1243,6 +1254,17 @@ jobs:
           /tmp/vvpy/bin/python -c 'import pyarrow as pa, pyarrow.parquet as pq, random; random.seed(1); w = pq.ParquetWriter("/tmp/groups60.parquet", pa.schema([("id", pa.int64()), ("x", pa.float64())])); [w.write_table(pa.table({"id": list(range(g*50, g*50+50)), "x": [random.random() for _ in range(50)]})) for g in range(60)]; w.close()'
           VVG_WINTEST=1 VVG_SORT=x VVG_SETTLE=3000 ./build/gui/vvg /tmp/groups60.parquet \
             | grep -qE '^settle idle=1 late_batches=0 rows=[0-9]+ unread=0$'
+          # Long vector cells: a cell of 1,920 floats is formatted only as far
+          # as a view shows (512 bytes), its tooltip to 4,096, its copy whole,
+          # and a search highlights a match past the cut. 80 full repaints
+          # while scrolling across the table: ~27 s locally when every cell
+          # was formatted and laid out in full, ~1 s now.
+          /tmp/vvpy/bin/python -c 'import pyarrow as pa, pyarrow.parquet as pq, sys; v = pa.array([(i % 1920) / 1000 for i in range(256 * 1920)], pa.float32()); pq.write_table(pa.table({"id": list(range(256)), **{"emb%d" % k: pa.FixedSizeListArray.from_arrays(v, 1920) for k in range(5)}}), sys.argv[1])' "$RUNNER_TEMP/vec256.parquet"
+          out=$(VVG_WINTEST=1 VVG_LONGCELLS='(^|, )1\.9,' ./build/gui/vvg "$RUNNER_TEMP/vec256.parquet")
+          echo "$out" | grep '^longcells'
+          grep -q "^longcells col=emb0 .* tail='…)' hit=1 " <<<"$out"
+          read -r disp raw tip ms < <(sed -n 's/^longcells .* disp=\([0-9]*\) raw=\([0-9]*\) tip=\([0-9]*\) .* scroll_ms=\([0-9]*\) .*/\1 \2 \3 \4/p' <<<"$out")
+          test "$disp" -le 600 && test "$raw" -gt 10000 && test "$tip" -le 4200 && test "$ms" -lt 10000
           # A filter superseded by a sort, then three jobs and the tab closed while
           # they run: each source has one reader thread; the closed tab gets nothing.
           VVG_WINTEST=1 VVG_RACE='Score > 0.5' ./build/gui/vvg tests/data/tiny.parquet \

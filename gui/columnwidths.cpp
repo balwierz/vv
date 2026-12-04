@@ -38,6 +38,7 @@ std::vector<int> planColumnWidths(ArrowTableModel* model, const QFontMetrics& fm
     const int64_t sample = std::min<int64_t>({nrows, (int64_t)std::clamp(40000 / std::max<int>(1, (int)cols.size()), 64, 2000),
                                               model->loadedPrefixRows()});
 
+    const int c_max = full ? (1 << 20) : 50 * ch + pad;   // 50 characters, in pixels
     std::vector<std::vector<int>> samples(cols.size());
     std::vector<int> floors(cols.size());
     for (size_t k = 0; k < cols.size(); ++k) {
@@ -45,15 +46,26 @@ std::vector<int> planColumnWidths(ArrowTableModel* model, const QFontMetrics& fm
         floors[k] = columnHeaderFloor(model, c, fm, typeFm);
         samples[k].reserve((size_t)sample);
         for (int64_t r = 0; r < sample; ++r) {
-            QString t = model->data(model->index((int)r, c), Qt::DisplayRole).toString();
-            if (t.isEmpty() || t == QStringLiteral("\u2026")) continue;   // nulls / blanks / unread don't set width
-            samples[k].push_back(fm.horizontalAdvance(t) + pad);
+            // The first 128 bytes of the cell. When that text was cut and
+            // ends within 8 characters of the cap (its ", \u2026)" may stand for
+            // less), the whole text is measured: the width is then the same
+            // as from the whole text, and a 20,000-character vector is not
+            // formatted and measured for a column of 50.
+            bool cut = false;
+            QString t = model->cellTextUpTo((int)r, c, 128, &cut);
+            if (t.isEmpty()) continue;            // nulls / blanks / unread don't set width
+            int w = fm.horizontalAdvance(t) + pad;
+            if (cut && w < c_max + 8 * ch) {
+                t = model->cellTextUpTo((int)r, c, SIZE_MAX);
+                w = fm.horizontalAdvance(t) + pad;
+            }
+            samples[k].push_back(w);
         }
     }
 
     WidthPlanOptions opt;
     opt.percentile = 95;
-    opt.c_max      = full ? (1 << 20) : 50 * ch + pad;   // 50 characters, in pixels
+    opt.c_max      = c_max;
     opt.slack      = 2 * ch;
     opt.min_floor  = 3 * ch;
     // viewport 0 = no shrink-to-fit: give each column its natural width and

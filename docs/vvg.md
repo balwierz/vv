@@ -129,7 +129,12 @@ Command* goes the other way.
   responsive on slow or network storage. A table of more than 256 columns
   (an expression matrix of every gene) reads only the columns on screen
   and a screen's width on either side; scrolling to others reads them, and
-  the Row dock lists those columns with a line for the rest.
+  the Row dock lists those columns with a line for the rest. A long cell (a
+  vector of thousands of numbers, a long text) shows its first 512 bytes
+  in the table and the Row dock, a list ending `, …)` or `, …]`, and its
+  first 4,096 in the tooltip; *Ctrl+C*, filters, *Find* and exports use the
+  whole value. Bases and qualities, and an AnnData summary tab, are shown
+  whole.
 - **Sort, filter, find** — click a header to sort (by type, not text) and
   put the cursor in that column; a second click sorts descending, a third
   restores the file's order (also *Clear Sort* in the header's right-click

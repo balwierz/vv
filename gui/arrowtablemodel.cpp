@@ -30,6 +30,16 @@ std::string chunked_cell(const arrow::ChunkedArray& ca, int64_t i) {
     return {};
 }
 
+std::string chunked_cell_capped(const arrow::ChunkedArray& ca, int64_t i, size_t max_bytes,
+                                size_t* faithful) {
+    for (const auto& a : ca.chunks()) {
+        if (i < a->length()) return cell_text_capped(*a, i, max_bytes, faithful);
+        i -= a->length();
+    }
+    *faithful = 0;
+    return {};
+}
+
 std::string chunked_cell_raw(const arrow::ChunkedArray& ca, int64_t i) {
     for (const auto& a : ca.chunks()) {
         if (i < a->length()) return cell_to_string(*a, i);   // no digit grouping
@@ -51,10 +61,17 @@ ArrowTableModel::ArrowTableModel(std::unique_ptr<TabularSource> src,
     core_->src = std::move(src);
     mail_->model = this;
     meta_.tabLabel = core_->src->tab_label();   // reads no data: the tab's text now
-    auto forget = [this] { lastCellRow_ = lastCellCol_ = -1; lastCellText_.clear(); };
+    auto forget = [this] { cellCache_.clear(); };
     connect(this, &QAbstractItemModel::modelAboutToBeReset, this, forget);
     connect(this, &QAbstractItemModel::layoutAboutToBeChanged, this, forget);
-    connect(this, &QAbstractItemModel::dataChanged, this, forget);
+    connect(this, &QAbstractItemModel::dataChanged, this,
+            [this](const QModelIndex&, const QModelIndex&, const QList<int>& roles) {
+        if (roles.size() == 1 && roles.front() == Qt::BackgroundRole) {   // a new search
+            for (auto& c : cellCache_) c.match = -1;
+            return;
+        }
+        cellCache_.clear();
+    });
     if (async_) {
         // Schema, hidden columns and the known row count are read on the
         // owner (a workbook sheet parses, a stream reads its first batch);
@@ -619,12 +636,48 @@ QString ArrowTableModel::rawCellText(int viewRow, int dispCol) const {
     return QString::fromStdString(raw);
 }
 
-const QString& ArrowTableModel::displayText(int viewRow, int dispCol) const {
-    if (viewRow != lastCellRow_ || dispCol != lastCellCol_) {
-        lastCellText_ = cellText(viewRow, dispCol);
-        lastCellRow_ = viewRow; lastCellCol_ = dispCol;
+QString ArrowTableModel::cellTextUpTo(int viewRow, int dispCol, size_t maxBytes, bool* cut) const {
+    if (cut) *cut = false;
+    if (meta_.traits.cells_in_full || fullTextCols_.count(displayCols_[(size_t)dispCol]))
+        return cellText(viewRow, dispCol);
+    const LoadedChunk* lc = chunkFor(sourceRow(viewRow), dispCol);
+    if (!lc) return {};
+    int64_t local = sourceRow(viewRow) - lc->first_row;
+    size_t faithful = 0;
+    std::string raw = chunked_cell_capped(*lc->column(dispCol), local, maxBytes, &faithful);
+    if (cut) *cut = faithful < raw.size();
+    raw = core_->src->format_cell(displayCols_[dispCol], std::move(raw));
+    return QString::fromStdString(raw);
+}
+
+void ArrowTableModel::setFullTextColumn(int dispCol) {
+    if (dispCol < 0 || dispCol >= (int)displayCols_.size()) return;
+    if (fullTextCols_.insert(displayCols_[(size_t)dispCol]).second) cellCache_.clear();
+}
+
+ArrowTableModel::CachedCell& ArrowTableModel::cachedCell(int viewRow, int dispCol) const {
+    const quint64 key = (quint64)(quint32)viewRow << 32 | (quint32)dispCol;
+    auto it = cellCache_.find(key);
+    if (it != cellCache_.end()) return *it;
+    // Bounded: a view shows a few thousand cells; a long scroll starts over.
+    if (cellCache_.size() >= 50000) cellCache_.clear();
+    CachedCell c;
+    c.text = cellTextUpTo(viewRow, dispCol, kDisplayBytes);
+    if (c.text.isEmpty()) {             // empty, or not read yet: not kept
+        uncachedCell_ = std::move(c);
+        return uncachedCell_;
     }
-    return lastCellText_;
+    return *cellCache_.insert(key, std::move(c));
+}
+
+bool ArrowTableModel::cellMatches(int viewRow, int dispCol) const {
+    if (const int m = cachedCell(viewRow, dispCol).match; m >= 0) return m > 0;
+    // Matched against the whole text, so a match past the cut shows and the
+    // cut's "…" never matches. (Reading the cell may change the cache: look
+    // the entry up again.)
+    const bool hit = searchRe_.match(cellText(viewRow, dispCol)).hasMatch();
+    cachedCell(viewRow, dispCol).match = hit ? 1 : 0;
+    return hit;
 }
 
 void ArrowTableModel::setMaxViewRows(int64_t n) {
@@ -661,15 +714,17 @@ QVariant ArrowTableModel::data(const QModelIndex& index, int role) const {
             return {};
         }
     }
-    if (role == Qt::DisplayRole || role == Qt::ToolTipRole)
+    if (role == Qt::DisplayRole)
         return displayText(index.row(), index.column());
+    if (role == Qt::ToolTipRole)
+        return cellTextUpTo(index.row(), index.column(), kToolTipBytes);
     if (role == RawTextRole)
         return rawCellText(index.row(), index.column());
     if (role == NumericRole)
         return cellNumber(index.row(), index.column());
     if (role == Qt::BackgroundRole && hasSearch_) {
         if (meta_.traits.matrix_tab && index.column() != 0) return {};   // only labels are searched
-        if (searchRe_.match(displayText(index.row(), index.column())).hasMatch())
+        if (cellMatches(index.row(), index.column()))
             return QBrush(QColor(255, 235, 130));   // soft yellow highlight
     }
     return {};

@@ -13,6 +13,7 @@
 #pragma once
 
 #include <QAbstractTableModel>
+#include <QHash>
 #include <QRegularExpression>
 #include <algorithm>
 #include <atomic>
@@ -48,6 +49,19 @@ public:
     // RawTextRole: the cell without digit grouping. NumericRole: the cell as
     // a double for a column summableDigits() accepts; invalid otherwise.
     enum { RawTextRole = Qt::UserRole + 1, NumericRole = Qt::UserRole + 2 };
+    // A long cell is formatted only as far as a view can show it: its
+    // DisplayRole text is cut at kDisplayBytes, its ToolTipRole text at
+    // kToolTipBytes (a list keeps its leading elements and ends ", …)", text
+    // ends "…"). Copy (RawTextRole), filters, find and exports use the whole
+    // value; a tab that shows its cells in full is not cut.
+    static constexpr size_t kDisplayBytes = 512;
+    static constexpr size_t kToolTipBytes = 4096;
+    // The cell's display text cut at about maxBytes; *cut: something was
+    // left out. Empty for a cell not read yet.
+    QString cellTextUpTo(int viewRow, int dispCol, size_t maxBytes, bool* cut = nullptr) const;
+    // A column drawn by a delegate that needs the whole text (bases /
+    // qualities: SequenceDelegate draws as many as the column is wide).
+    void setFullTextColumn(int dispCol);
     // Significant digits a sum over this display column is shown with: 19
     // for integers (exact), 7 for float32 / float16, 15 for other numbers;
     // 0 when its cells are not summed (text, dates, times, nested types).
@@ -438,12 +452,19 @@ private:
     int64_t                            readBatches_ = 0;
     mutable uint64_t                   gen_ = 0;
     bool                               fetching_ = false;   // async fetchMore in flight
-    // The last cell decoded by data(): a view asks for DisplayRole and then
-    // BackgroundRole (search highlight) of the same cell. Cleared on every
-    // reset / layout / data change.
-    mutable int     lastCellRow_ = -1, lastCellCol_ = -1;
-    mutable QString lastCellText_;
-    const QString& displayText(int viewRow, int dispCol) const;
+    // The cells data() was asked for: the display text (cut at
+    // kDisplayBytes) and, while a search is set, whether the whole text
+    // matches it (-1: not known yet). A view asks for each visible cell on
+    // every paint. Cleared on every reset / layout / data change; a change
+    // of the search alone (BackgroundRole) forgets only the matches.
+    struct CachedCell { QString text; qint8 match = -1; };
+    mutable QHash<quint64, CachedCell> cellCache_;
+    mutable CachedCell                 uncachedCell_;
+    CachedCell& cachedCell(int viewRow, int dispCol) const;
+    QString displayText(int viewRow, int dispCol) const { return cachedCell(viewRow, dispCol).text; }
+    bool    cellMatches(int viewRow, int dispCol) const;
+    // Source columns shown whole (setFullTextColumn).
+    std::set<int> fullTextCols_;
 
     // display row -> source row (unless identity_); shared with the jobs that
     // read it (find), which get the vector of the moment they were posted.

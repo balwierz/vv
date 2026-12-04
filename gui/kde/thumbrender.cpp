@@ -14,8 +14,9 @@
 namespace {
 // A thumbnail cell shows a few dozen characters, but a cell can hold far more
 // (a FASTA record is a whole chromosome). Laying out the full text for
-// elidedText() cost 10 s and 9 GB on a 244 MB sequence, so cut it to a prefix
-// first, at a UTF-8 character boundary.
+// elidedText() cost 10 s and 9 GB on a 244 MB sequence, so only a prefix is
+// formatted (cell_text_capped: a list keeps its leading elements, text is cut
+// at a character boundary).
 constexpr size_t kMaxCellBytes = 256;
 
 QString cell_text(const std::shared_ptr<arrow::Table>& tbl, int col, int64_t row) {
@@ -23,13 +24,7 @@ QString cell_text(const std::shared_ptr<arrow::Table>& tbl, int col, int64_t row
     int64_t i = row;
     for (const auto& a : ca->chunks()) {
         if (i < a->length()) {
-            std::string s = cell_to_display_string(*a, i);
-            if (s.size() > kMaxCellBytes) {
-                size_t cut = kMaxCellBytes;
-                while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) --cut;
-                s.resize(cut);
-            }
-            return QString::fromStdString(s);
+            return QString::fromStdString(cell_text_capped(*a, i, kMaxCellBytes));
         }
         i -= a->length();
     }
