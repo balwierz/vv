@@ -1186,6 +1186,26 @@ echo
 echo "── ASCII table mode ──────────────────────────────────────"
 run_case parquet_table --no-interactive --no-index --color=never -n 5 "$DATA/tiny.parquet"
 run_case bed_table     --no-interactive --no-index --color=never "$DATA/tiny.bed"
+# Nested cells far wider than the column are formatted only as far as the
+# column shows (cell_text_for_width). The goldens were written by vv 1.37.0,
+# which formatted every element and then cut, so they pin the same output.
+run_case vectors_table       --no-interactive --color=never "$DATA/tiny.vectors.arrow"
+run_case vectors_table_w10   --no-interactive --color=never -w 10 "$DATA/tiny.vectors.arrow"
+run_case vectors_table_ascii --no-interactive --color=never --box ascii -w 24 "$DATA/tiny.vectors.arrow"
+COLUMNS=150 "$VV" --vertical --color=never -w 40 "$DATA/tiny.vectors.arrow" \
+    > "$TMP/vectors_vertical.out" 2>&1
+if [ -f "$GOLDEN/vectors_vertical.expected" ]; then
+    assert_eq_file "vectors_vertical" "$TMP/vectors_vertical.out" "$GOLDEN/vectors_vertical.expected"
+else
+    missing_golden "vectors_vertical" "$TMP/vectors_vertical.out"
+fi
+# VV_TRUNCATE_CHECK=1 also truncates the full text and aborts on a difference.
+VEC_BAD=""
+for w in 2 3 4 5 6 8 11 16 23 32 45 64 128; do
+    VV_TRUNCATE_CHECK=1 "$VV" --no-interactive --color=never -w "$w" "$DATA/tiny.vectors.arrow" \
+        > /dev/null 2>"$TMP/vec_check.err" || VEC_BAD="$VEC_BAD w=$w:$(head -c 200 "$TMP/vec_check.err")"
+done
+assert_eq_file_inline "vectors_truncate_check" "$VEC_BAD" ""
 
 echo
 echo "── Vertical-head mode ───────────────────────────────────"
@@ -6563,6 +6583,13 @@ if [ -n "$TUI_PTY" ]; then
         PASS=$((PASS+1)); echo "  ok    tui_wrapped_rows"
     else
         FAIL=$((FAIL+1)); echo "  FAIL  tui_wrapped_rows"
+    fi
+    # A long vector is formatted only as far as its column (or its wrapped
+    # lines) show; `y` still copies the whole value.
+    if run_with_timeout 120 python3 "$HERE/tui_vectors_check.py" "$VV" "$DATA"; then
+        PASS=$((PASS+1)); echo "  ok    tui_long_vectors"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL  tui_long_vectors"
     fi
 fi
 assert_exit_code "samples_bad_value" 2 "$VV" --samples wide "$DATA/tiny.samples.bcf"

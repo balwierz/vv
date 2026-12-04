@@ -3145,4 +3145,44 @@ msa["tiny.aligned.fa"] = afa      # a .fa that is an alignment
 for name, text in msa.items():
     (HERE / name).write_text(text, newline="\n")
 
+# tiny.vectors.arrow: nested cells far wider than a column. The table and
+# the viewer format such a cell only as far as the column shows
+# (cell_text_for_width); the goldens pin that the result is the same as
+# cutting the full text. Columns: long vectors, a long first inner list,
+# struct and map values holding long lists, binary shown as hex, strings of
+# zero-width marks (the full-text fallback), wide CJK text, a JSON array
+# kept as a string, and nulls inside and around lists. Arrow IPC, so the
+# table's footer does not depend on the Parquet writer's compression.
+_vec = [[(r * 300 + i) * 0.125 - 7.5 for i in range(300)] for r in range(4)]
+_vt = pa.table({
+    "id": pa.array([0, 1, 2, 3], pa.int64()),
+    "vec": pa.array(_vec, pa.list_(pa.float32(), 300)),
+    "vlist": pa.array([[], [1.5, None, 2.5], [i / 3 for i in range(200)], None],
+                      pa.list_(pa.float64())),
+    "llist": pa.array([[[i for i in range(150)], [1, 2]], [[1], [2]], None, []],
+                      pa.list_(pa.list_(pa.int32()))),
+    "big": pa.array([list(range(300)), [], [None, 1], list(range(5))],
+                    pa.large_list(pa.int64())),
+    "st": pa.array([{"name": "a", "vals": [i * 0.5 for i in range(200)]},
+                    None,
+                    {"name": None, "vals": [1.0]},
+                    {"name": "z" * 300, "vals": []}],
+                   pa.struct([("name", pa.string()), ("vals", pa.list_(pa.float32()))])),
+    "m": pa.array([[("k1", list(range(100))), ("k2", [1])], [], None,
+                   [("x" * 100, [7]), ("y", list(range(50)))]],
+                  pa.map_(pa.string(), pa.list_(pa.int64()))),
+    "blobs": pa.array([[bytes(range(256)) * 2, b"ok"], [b"\x00\x01"], None, [b"text " * 60]],
+                      pa.list_(pa.binary())),
+    "zw": pa.array([["a" + "́" * 120] * 4, ["b"], None, ["c" + "́" * 3] * 60],
+                   pa.list_(pa.string())),
+    "cjk": pa.array([["漢字テスト" * 12] * 6, ["短"], None, ["字"] * 200],
+                    pa.list_(pa.string())),
+    "json": pa.array(["[" + ", ".join('{"k": %d}' % i for i in range(20)) + "]",
+                      "[1, 2]", None, '{"a": [' + ", ".join(str(i) for i in range(80)) + "]}"],
+                     pa.string()),
+})
+with open(HERE / "tiny.vectors.arrow", "wb") as f:
+    with ipc.new_file(f, _vt.schema) as w:
+        w.write_table(_vt)
+
 print("done; files in", HERE)

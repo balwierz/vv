@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- The table (`-n`, `--vertical`) and the viewer format a list, map or
+  struct cell only as far as its column shows, instead of formatting every
+  element and then cutting the text. A Parquet file of 256 rows with five
+  1,920-float vector columns: `vv -n 256` 0.58 s -> 0.02 s, and a key in the
+  viewer 37 ms -> 1.5 ms (median; slowest 164 ms -> 2.4 ms). Output
+  unchanged; `y`, exports and filters still use the whole value.
+
 ## [1.37.0] - 2026-12-03
 
 ### Added

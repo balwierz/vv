@@ -939,18 +939,21 @@ int nearest_256(int r, int g, int b) {
 // strings as BINARY with no UTF8 annotation) are shown as that text; anything
 // else — control bytes, invalid UTF-8 — as 0x + hex, so raw bytes never reach
 // the terminal and distinct blobs render distinctly.
-void append_binary_text(const uint8_t* p, int64_t n, std::string& out) {
-    bool text = true;
-    for (int64_t i = 0; i < n && text;) {
+static bool binary_is_text(const uint8_t* p, int64_t n) {
+    for (int64_t i = 0; i < n;) {
         const uint8_t c = p[i];
-        if (c < 0x20 || c == 0x7f) { text = false; break; }
+        if (c < 0x20 || c == 0x7f) return false;
         int len = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xe ? 3 : (c >> 3) == 0x1e ? 4 : 0;
-        if (!len || i + len > n) { text = false; break; }
+        if (!len || i + len > n) return false;
         for (int k = 1; k < len; ++k)
-            if ((p[i + k] & 0xc0) != 0x80) { text = false; break; }
+            if ((p[i + k] & 0xc0) != 0x80) return false;
         i += len;
     }
-    if (text) { out.append(reinterpret_cast<const char*>(p), (size_t)n); return; }
+    return true;
+}
+
+void append_binary_text(const uint8_t* p, int64_t n, std::string& out) {
+    if (binary_is_text(p, n)) { out.append(reinterpret_cast<const char*>(p), (size_t)n); return; }
     static const char* hex = "0123456789abcdef";
     out.reserve(out.size() + 2 + 2 * (size_t)n);
     out += "0x";
@@ -1201,6 +1204,218 @@ std::string cell_to_display_string(const arrow::Array& arr, int64_t row) {
             dict_arr.GetValueIndex(row));
     }
     return cell_to_string(arr, row);
+}
+
+namespace {
+
+constexpr const char* kCutMark = "\xE2\x80\xA6";   // …
+
+// Text (UTF-8) appended up to `limit` bytes of out, cut at a character
+// boundary. Returns true when something was left out.
+bool append_text_capped(std::string_view v, size_t limit, std::string& out, size_t& faithful) {
+    if (out.size() + v.size() <= limit) { out.append(v); return false; }
+    size_t keep = limit > out.size() ? limit - out.size() : 0;
+    while (keep > 0 && (static_cast<unsigned char>(v[keep]) & 0xC0) == 0x80) --keep;
+    out.append(v.substr(0, keep));
+    faithful = out.size();
+    out += kCutMark;
+    return true;
+}
+
+bool append_binary_capped(const uint8_t* p, int64_t n, size_t limit, std::string& out, size_t& faithful) {
+    // Text or hex is decided on the whole value, as cell_to_string does.
+    if (binary_is_text(p, n))
+        return append_text_capped(std::string_view(reinterpret_cast<const char*>(p), (size_t)n),
+                                  limit, out, faithful);
+    static const char* hex = "0123456789abcdef";
+    out += "0x";
+    for (int64_t i = 0; i < n; ++i) {
+        if (out.size() + 2 > limit) { faithful = out.size(); out += kCutMark; return true; }
+        out += hex[p[i] >> 4]; out += hex[p[i] & 15];
+    }
+    return false;
+}
+
+// cell_to_string(arr, row) appended to out, stopping once out holds about
+// `limit` bytes: a list, map or struct ends ", …" and its closing bracket
+// when elements are left out, text ends "…". Returns true when something
+// was left out, and then sets `faithful` to the number of leading bytes of
+// out that equal the uncut text.
+bool append_cell_capped(const arrow::Array& arr, int64_t row, size_t limit,
+                        std::string& out, size_t& faithful) {
+    if (arr.IsNull(row)) { out += NULL_SYMBOL; return false; }
+    // A collection's elements, each preceded by `sep` after the first;
+    // `elem(i)` appends element i. Stops before an element once out is full.
+    auto items = [&](int64_t n, char open, char close, auto&& elem) {
+        out += open;
+        bool cut = false;
+        for (int64_t i = 0; i < n; ++i) {
+            if (i) out += ", ";
+            if (out.size() >= limit) {
+                faithful = out.size();
+                out += kCutMark;
+                cut = true;
+                break;
+            }
+            if (elem(i)) {
+                cut = true;
+                if (i + 1 < n) out += ", \xE2\x80\xA6";
+                break;
+            }
+        }
+        out += close;
+        return cut;
+    };
+    switch (arr.type_id()) {
+        case arrow::Type::STRING:
+            return append_text_capped(static_cast<const arrow::StringArray&>(arr).GetView(row),
+                                      limit, out, faithful);
+        case arrow::Type::LARGE_STRING:
+            return append_text_capped(static_cast<const arrow::LargeStringArray&>(arr).GetView(row),
+                                      limit, out, faithful);
+        case arrow::Type::STRING_VIEW:
+            return append_text_capped(static_cast<const arrow::StringViewArray&>(arr).GetView(row),
+                                      limit, out, faithful);
+        case arrow::Type::BINARY: {
+            auto v = static_cast<const arrow::BinaryArray&>(arr).GetView(row);
+            return append_binary_capped(reinterpret_cast<const uint8_t*>(v.data()), (int64_t)v.size(),
+                                        limit, out, faithful);
+        }
+        case arrow::Type::LARGE_BINARY: {
+            auto v = static_cast<const arrow::LargeBinaryArray&>(arr).GetView(row);
+            return append_binary_capped(reinterpret_cast<const uint8_t*>(v.data()), (int64_t)v.size(),
+                                        limit, out, faithful);
+        }
+        case arrow::Type::BINARY_VIEW: {
+            auto v = static_cast<const arrow::BinaryViewArray&>(arr).GetView(row);
+            return append_binary_capped(reinterpret_cast<const uint8_t*>(v.data()), (int64_t)v.size(),
+                                        limit, out, faithful);
+        }
+        case arrow::Type::EXTENSION: {
+            const std::string& name =
+                static_cast<const arrow::ExtensionType&>(*arr.type()).extension_name();
+            if (name == "arrow.uuid" || name == "arrow.bool8") break;   // short: cell_to_string
+            return append_cell_capped(*static_cast<const arrow::ExtensionArray&>(arr).storage(),
+                                      row, limit, out, faithful);
+        }
+        case arrow::Type::LIST: {
+            auto& la = static_cast<const arrow::ListArray&>(arr);
+            const int64_t off = la.value_offset(row);
+            const auto& values = *la.values();
+            return items(la.value_length(row), '[', ']', [&](int64_t i) {
+                return append_cell_capped(values, off + i, limit, out, faithful);
+            });
+        }
+        case arrow::Type::LARGE_LIST: {
+            auto& la = static_cast<const arrow::LargeListArray&>(arr);
+            const int64_t off = la.value_offset(row);
+            const auto& values = *la.values();
+            return items(la.value_length(row), '[', ']', [&](int64_t i) {
+                return append_cell_capped(values, off + i, limit, out, faithful);
+            });
+        }
+        case arrow::Type::FIXED_SIZE_LIST: {
+            auto& la = static_cast<const arrow::FixedSizeListArray&>(arr);
+            const int64_t off = la.value_offset(row);
+            const auto& values = *la.values();
+            return items(la.list_type()->list_size(), '(', ')', [&](int64_t i) {
+                return append_cell_capped(values, off + i, limit, out, faithful);
+            });
+        }
+        case arrow::Type::STRUCT: {
+            auto& sa = static_cast<const arrow::StructArray&>(arr);
+            const auto& st = static_cast<const arrow::StructType&>(*sa.type());
+            std::vector<int> shown;                  // a null field is left out
+            for (int f = 0; f < st.num_fields(); ++f)
+                if (!sa.field(f)->IsNull(row)) shown.push_back(f);
+            return items((int64_t)shown.size(), '{', '}', [&](int64_t i) {
+                const int f = shown[(size_t)i];
+                out += st.field(f)->name();
+                out += ": ";
+                return append_cell_capped(*sa.field(f), row, limit, out, faithful);
+            });
+        }
+        case arrow::Type::MAP: {
+            auto& ma = static_cast<const arrow::MapArray&>(arr);
+            const int64_t off = ma.value_offset(row);
+            const auto& keys = *ma.keys();
+            const auto& vals = *ma.items();
+            return items(ma.value_length(row), '{', '}', [&](int64_t i) {
+                if (append_cell_capped(keys, off + i, limit, out, faithful)) return true;
+                out += ": ";
+                return append_cell_capped(vals, off + i, limit, out, faithful);
+            });
+        }
+        case arrow::Type::DICTIONARY: {
+            auto& da = static_cast<const arrow::DictionaryArray&>(arr);
+            const int64_t idx = da.GetValueIndex(row);
+            if (idx < 0 || idx >= da.dictionary()->length()) { out += NULL_SYMBOL; return false; }
+            return append_cell_capped(*da.dictionary(), idx, limit, out, faithful);
+        }
+        default: break;
+    }
+    out += cell_to_string(arr, row);
+    return false;
+}
+
+}  // namespace
+
+std::string cell_text_capped(const arrow::Array& arr, int64_t row, size_t max_bytes,
+                             size_t* faithful) {
+    // The top level as cell_to_display_string: integers digit-grouped.
+    if (arr.IsNull(row) || is_integer_type(arr.type_id())) {
+        std::string s = cell_to_display_string(arr, row);
+        if (faithful) *faithful = s.size();
+        return s;
+    }
+    if (arr.type_id() == arrow::Type::DICTIONARY) {
+        auto& da = static_cast<const arrow::DictionaryArray&>(arr);
+        const int64_t idx = da.GetValueIndex(row);
+        if (idx >= 0 && idx < da.dictionary()->length())
+            return cell_text_capped(*da.dictionary(), idx, max_bytes, faithful);
+    }
+    std::string out;
+    size_t keep = 0;
+    if (!append_cell_capped(arr, row, max_bytes, out, keep)) keep = out.size();
+    if (faithful) *faithful = keep;
+    return out;
+}
+
+std::string cell_text_for_width(const arrow::Array& arr, int64_t row, int max_w) {
+    // Nested values only: a capped string would lose the closing bracket
+    // truncate() looks for in JSON-like text.
+    switch (arr.type_id()) {
+        case arrow::Type::LIST: case arrow::Type::LARGE_LIST:
+        case arrow::Type::FIXED_SIZE_LIST: case arrow::Type::STRUCT:
+        case arrow::Type::MAP:
+            break;
+        default:
+            return cell_to_display_string(arr, row);
+    }
+    if (max_w <= 0 || max_w >= (1 << 20)) return cell_to_display_string(arr, row);
+    // truncate() keeps the leading elements narrower than max_w, or a prefix
+    // narrower than that: with the bytes kept wider than max_w + 1 (one
+    // column for a ", " at the cut), it never reaches what was left out.
+    size_t faithful = 0;
+    std::string s = cell_text_capped(arr, row, 4 * (size_t)max_w + 16, &faithful);
+    if (faithful < s.size() && display_width(s.substr(0, faithful)) <= max_w + 1)
+        return cell_to_display_string(arr, row);
+    // VV_TRUNCATE_CHECK=1: truncate the full text too and abort on a
+    // difference (a test of the cut, not for normal use).
+    static const bool check = [] {
+        const char* e = std::getenv("VV_TRUNCATE_CHECK");
+        return e && *e == '1';
+    }();
+    if (check) {
+        const std::string full = cell_to_display_string(arr, row);
+        if (truncate(full, max_w) != truncate(s, max_w)) {
+            std::fprintf(stderr, "VV_TRUNCATE_CHECK: %s cell %lld, width %d: \"%s\" != \"%s\"\n",
+                         arr.type()->ToString().c_str(), (long long)row, max_w,
+                         truncate(s, max_w).c_str(), truncate(full, max_w).c_str());
+            std::abort();
+        }
+    }
+    return s;
 }
 
 // Text from a file as valid UTF-8: invalid bytes become U+FFFD. Arrow string

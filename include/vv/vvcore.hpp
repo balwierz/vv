@@ -207,6 +207,13 @@ std::string truncate(const std::string& s, int max_w);
 std::string digits_with_sep(const std::string& s);
 std::string cell_to_string(const arrow::Array& arr, int64_t row);
 std::string cell_to_display_string(const arrow::Array& arr, int64_t row);
+// cell_text_capped: cell_to_display_string's text cut to about max_bytes
+// without formatting the rest. A list, map or struct keeps its leading
+// elements and ends ", …" and its closing bracket; text ends "…".
+// *faithful: the number of leading bytes equal to the full text (the whole
+// size when nothing was cut).
+std::string cell_text_capped(const arrow::Array& arr, int64_t row, size_t max_bytes,
+                             size_t* faithful = nullptr);
 // type_label: a column type as vv shows it — Arrow's name, except that a
 // dictionary (categorical) type reads "category[string]".
 std::string type_label(const arrow::DataType& t);

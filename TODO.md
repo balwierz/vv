@@ -97,6 +97,11 @@ Deferred until a file needs them (owner's decision, 2026-10-07).
   row. In the viewer a wrapped row always starts at the top of a screen
   line block (no scrolling inside a row taller than the screen), and a
   column cut by the screen edge is not wrapped.
+- Long cells still formatted in full where only part is shown: the terminal
+  viewer's search highlight and its detail pane (every frame while open),
+  vvg's Column panel top values and `summarize_columns` (whole values as
+  distinct keys), and plain strings in the table (a capped string would lose
+  the closing bracket `truncate()` looks for in JSON-like text).
 
 ## Windows
 

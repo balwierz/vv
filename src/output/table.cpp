@@ -205,7 +205,8 @@ std::string print_vertical_table(TabularSource& src, const Config& cfg) {
         for (auto& chunk : arr_col->chunks()) {
             for (int64_t r = 0; r < chunk->length(); ++r, ++row) {
                 std::string val = src.format_cell(f_src,
-                    cell_to_display_string(*chunk, r));
+                    field_is_int[f] ? cell_to_display_string(*chunk, r)
+                                    : cell_text_for_width(*chunk, r, max_w));
                 if (!field_is_int[f] && truncate_cuts(val, max_w)) {
                     val = truncate(std::move(val), max_w);
                     rendered_cut[row][f] = true;
@@ -407,7 +408,8 @@ std::string print_table(TabularSource& src, const Config& cfg,
         col.width       = std::max(display_width(col.header), src.min_col_width(ci_src));
         for (auto& chunk : arr_col->chunks())
             for (int64_t r = 0; r < chunk->length(); ++r) {
-                std::string val = src.format_cell(ci_src, cell_to_display_string(*chunk, r));
+                std::string val = src.format_cell(ci_src, is_int ? cell_to_display_string(*chunk, r)
+                                                                 : cell_text_for_width(*chunk, r, max_w));
                 // Integer columns must show every digit — skip max_col_w clipping.
                 const bool cut = !is_int && truncate_cuts(val, max_w);
                 if (cut) val = truncate(std::move(val), max_w);

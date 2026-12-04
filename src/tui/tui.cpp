@@ -1410,7 +1410,8 @@ class TableTUI {
                                 : NULL_SYMBOL;
                     }
                 } else {
-                    val = cell_to_display_string(*chunk, off);
+                    // A list / map / struct only as far as the cap shows.
+                    val = cell_text_for_width(*chunk, off, cell_cap());
                 }
                 std::string formatted = src_->format_cell(sc, std::move(val));
                 // Never truncate integer values — digits must stay readable.

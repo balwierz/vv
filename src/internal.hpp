@@ -509,6 +509,10 @@ std::vector<std::string> wrap_cell(const std::string& s, int width, int max_line
 size_t utf8_prefix_for_width(const std::string& s, int max_cols);
 
 bool truncate_cuts(const std::string& s, int max_w);
+// A cell's text for truncate(·, max_w): a list, map or struct is formatted
+// only as far as truncate() can keep (cell_text_capped), with the same
+// result; any other value in full (cell_to_display_string).
+std::string cell_text_for_width(const arrow::Array& arr, int64_t row, int max_w);
 
 bool parse_rgb(const std::string& s, int* r, int* g, int* b);
 
