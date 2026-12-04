@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.38.0] - 2026-12-04
+
 ### Changed
 - The table (`-n`, `--vertical`) and the viewer format a list, map or
   struct cell only as far as its column shows, instead of formatting every

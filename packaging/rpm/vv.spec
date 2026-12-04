@@ -22,7 +22,7 @@
 %global xlsxio_version 0.2.36
 
 Name:           vv
-Version:        1.37.0
+Version:        1.38.0
 Release:        1%{?dist}
 Summary:        Universal data/genomic file viewer (Parquet, Arrow, HDF5, BAM, VCF, BED, …)
 License:        MIT
@@ -137,6 +137,11 @@ XLSXIO_A="$(echo $PWD/xlsxio-local/lib*/libxlsxio_read.a)"
 %{_datadir}/thumbnailers/vv.thumbnailer
 
 %changelog
+* Fri Dec 04 2026 Piotr Balwierz <piotr.balwierz@genomika.ai> - 1.38.0-1
+- Update to 1.38.0: a long list, map or struct cell is formatted only as
+  far as the table, the viewer or vvg shows it (a Parquet file of 1,920-float
+  vectors opens in vvg in 0.08 s instead of 1.7 s and scrolls without lag);
+  vvg keeps the text of the cells on screen between paints.
 * Thu Dec 03 2026 Piotr Balwierz <piotr.balwierz@genomika.ai> - 1.37.0-1
 - Update to 1.37.0: wrapped rows in the viewer (w); region queries read
   by Parquet page index, LociSSD formats 3 and 5; AnnData CSC matrices
