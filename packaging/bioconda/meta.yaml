@@ -8,7 +8,7 @@ package:
 
 source:
   - url: https://github.com/balwierz/vv/archive/refs/tags/v{{ version }}.tar.gz
-    sha256: 4869708bc035ea7930eb4e9430a640823dbe419c1afe8b31619468e94990805d
+    sha256: 1527718ad9d59e21939e55ba69453ed1bbb78f5631407006c8a94b5cca6d5240
   # xlsxio (.xlsx reading) is on no conda channel: built here as a static
   # library and linked into vv, as the Fedora RPM does.
   - url: https://github.com/brechtsanders/xlsxio/archive/refs/tags/{{ xlsxio_version }}.tar.gz
