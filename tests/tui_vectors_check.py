@@ -23,7 +23,7 @@ def main():
     path = os.path.join(data, "tiny.vectors.arrow")
     ok = True
 
-    text, _, hung = run(vv, [path], [b"q"], cols=160, rows=20)
+    text, _, hung = run(vv, [path], [], cols=160, rows=20)
     if hung:
         print("viewer did not quit"); return 1
     if not re.search(r"\(-7\.5, -7\.375, -7\.25, [^│]*…\)", text):
@@ -32,14 +32,14 @@ def main():
         print("llist cell not shown:\n" + text[-1500:]); ok = False
 
     # Wrapped rows: the cell goes on past what one line shows.
-    text, _, _ = run(vv, ["--select", "id,vec", path], [b"w", b"q"], cols=80, rows=20)
+    text, _, _ = run(vv, ["--select", "id,vec", path], [b"w"], cols=80, rows=20)
     if "-5.875" not in text:      # element 13, past one 50-column line
         print("wrapped vec cell shows no later elements:\n" + text[-1500:]); ok = False
 
     # The copy is the whole value.
     want = subprocess.run([vv, "--tsv", "--no-header", "--select", "vec", "-n", "1", path],
                           capture_output=True, text=True).stdout.rstrip("\n")
-    _, raw, _ = run(vv, ["--select", "id,vec", path], [b"l", b"y", b"q"], cols=120, rows=20)
+    _, raw, _ = run(vv, ["--select", "id,vec", path], [b"l", b"y"], cols=120, rows=20)
     got = [base64.b64decode(v).decode() for v in re.findall(rb"\x1b\]52;c;([A-Za-z0-9+/=]+)", raw)]
     if not got or got[-1] != want:
         print("yanked vec cell is not the whole value: %r ... (%d chars, want %d)"
