@@ -70,6 +70,11 @@ curl -LO https://github.com/balwierz/vv/releases/download/v1.37.0/vv-gui_1.37.0-
 sudo apt install ./vv-gui_1.37.0-1+debianforky_amd64.deb   # use arm64 on ARM
 ```
 
+vv 1.37.0 has no `+debianforky` package, so the command above returns 404
+for it: on the release day Apache Arrow's `libparquet2600` for testing
+depended on `libthrift-0.24.0`, which testing did not carry, and the
+package could not be built.
+
 Testing keeps moving between vv releases, so if apt objects, grab the
 newest release or rebuild locally:
 
