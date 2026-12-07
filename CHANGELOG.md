@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.39.0] - 2026-12-07
+
 ### Added
 - vvg: zoom. *Ctrl++* / *Ctrl+=* and *Ctrl+-* change the text size of the
   tables, their headers, the JSON tree and the Details panel in steps from

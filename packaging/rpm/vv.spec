@@ -22,7 +22,7 @@
 %global xlsxio_version 0.2.36
 
 Name:           vv
-Version:        1.38.0
+Version:        1.39.0
 Release:        1%{?dist}
 Summary:        Universal data/genomic file viewer (Parquet, Arrow, HDF5, BAM, VCF, BED, …)
 License:        MIT
@@ -137,6 +137,11 @@ XLSXIO_A="$(echo $PWD/xlsxio-local/lib*/libxlsxio_read.a)"
 %{_datadir}/thumbnailers/vv.thumbnailer
 
 %changelog
+* Mon Dec 07 2026 Piotr Balwierz <piotr.balwierz@genomika.ai> - 1.39.0-1
+- Update to 1.39.0: vvg zooms its data views (Ctrl++, Ctrl+-, Ctrl+0), has
+  keys for tabs, the previous Find match and the cursor column, and a
+  Settings dialog (Ctrl+,) for the font, row spacing, digit grouping, column
+  widths, changed files and the memory limits.
 * Fri Dec 04 2026 Piotr Balwierz <piotr.balwierz@genomika.ai> - 1.38.0-1
 - Update to 1.38.0: a long list, map or struct cell is formatted only as
   far as the table, the viewer or vvg shows it (a Parquet file of 1,920-float
