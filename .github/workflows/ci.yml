@@ -595,6 +595,16 @@ jobs:
           grep -qx 'shortcut Ctrl+= -> Zoom In' <<<"$out"
           grep -qx 'shortcut Ctrl+- -> Zoom Out' <<<"$out"
           grep -qx 'shortcut Ctrl+0 -> Actual Size' <<<"$out"
+          for k in 'Ctrl+Tab -> Next Tab' 'Ctrl+PgDown -> Next Tab' 'Ctrl+Shift+Tab -> Previous Tab' \
+                   'Ctrl+PgUp -> Previous Tab' 'Alt+1 -> <QShortcut>' 'Alt+9 -> <QShortcut>' \
+                   'Shift+F3 -> Find Previous' 'Esc -> Back to the Table' 'Alt+Up -> Sort Ascending' \
+                   'Alt+Down -> Sort Descending' 'Alt+Shift+Up -> Then Sort Ascending' \
+                   'Alt+Shift+Down -> Then Sort Descending' 'Ctrl+H -> Hide Column' \
+                   'Ctrl+P -> Freeze Columns up to Here' 'Ctrl+I -> Column Statistics' \
+                   'Ctrl+Shift+A -> Fit Column Width' 'Ctrl+Shift+G -> Go to Column…' \
+                   'F11 -> Full Screen' 'F5 -> Reload' 'Ctrl+R -> Reload'; do
+            grep -qxF "shortcut $k" <<<"$out"
+          done
           grep -q '^shortcut Ctrl+C -> Copy$' <<<"$out"
           grep -q '^shortcut Ctrl+G -> Go to Row…$' <<<"$out"
           grep -q '^shortcut F3 -> Find Next$' <<<"$out"
@@ -603,6 +613,30 @@ jobs:
           grep -q '^shortcut F1 -> Field Reference…$' <<<"$out"
           grep -q '^shortcut Ctrl+/ -> Keyboard Shortcuts…$' <<<"$out"
           grep -q '^shortcut Ctrl+Shift+P -> Find Action…$' <<<"$out"
+          # The keyboard commands (VVG_RUN triggers each by its name): tabs with
+          # Ctrl+Tab / Ctrl+Shift+Tab (wrapping) and Alt+<n> (9: the last tab;
+          # a number past the tabs: nothing).
+          out=$(VVG_WINTEST=1 VVG_RUN='Next Tab;Next Tab;Previous Tab;Previous Tab;Previous Tab;tab=9;tab=2;tab=8' ./build-gui/gui/vvg tests/data/tiny.h5ad | grep '^run ')
+          echo "$out"
+          test "$(sed -n 's|^run .*: tab=\([0-9]*\)/7 .*|\1|p' <<<"$out" | paste -sd, -)" = 1,2,3,2,1,7,7,2,2
+          # The cursor column's commands: sort, a further sort key, hide (the
+          # cursor moves on), freeze up to it and unfreeze; Go to Column takes
+          # part of a name and shows a hidden column.
+          out=$(VVG_WINTEST=1 VVG_RUN='col=Score;Sort Descending;col=Chr;Then Sort Ascending;col=Start;Hide Column;col=Score;Freeze Columns up to Here;Freeze Columns up to Here;goto=tag;goto=start;focus=find;Back to the Table;Full Screen;Full Screen' ./build-gui/gui/vvg tests/data/tiny.parquet | grep '^run ')
+          echo "$out"
+          grep -qF 'run Then Sort Ascending: tab=1/1 state={"column":"Chr","label":"tiny.parquet","row":0,"sort":[{"column":"Score","desc":true},{"column":"Chr","desc":false}]}' <<<"$out"
+          grep -qF 'run Hide Column: tab=1/1 state={"column":"End","hidden":["Start"],' <<<"$out"
+          test "$(grep -c '^run Freeze Columns up to Here: .*"frozen":3,' <<<"$out")" -eq 1
+          grep -q '^run goto=tag: tab=1/1 state={"column":"Tags","hidden":\["Start"\],' <<<"$out"
+          grep -q '^run goto=start: tab=1/1 state={"column":"Start","label"' <<<"$out"
+          # Find Previous (Shift+F3) steps back through the matches and wraps.
+          out=$(VVG_WINTEST=1 VVG_RUN='find=chr2;Find Next;Find Previous;Find Previous' ./build-gui/gui/vvg tests/data/tiny.parquet | grep '^run ')
+          echo "$out"
+          test "$(sed -n 's|^run .*"row":\([0-9]*\)} .*|\1|p' <<<"$out" | paste -sd, -)" = 12,13,12,19
+          # Esc in a box gives the keys back to the table; F11 toggles full screen.
+          out=$(VVG_WINTEST=1 VVG_RUN='focus=find;Back to the Table;focus=filter;Back to the Table;Full Screen;Full Screen' ./build-gui/gui/vvg tests/data/tiny.parquet | grep '^run ')
+          echo "$out"
+          test "$(sed -n 's|^run .* fullscreen=\([01]\) focus=\([a-zA-Z]*\)$|\1\2|p' <<<"$out" | sed 1d | paste -sd, -)" = 0find,0table,0filter,0table,1table,0table
           # Sort keys: a click sorts by one column (asc, desc, off); Shift+click
           # adds a key, marked with its rank; the export equals vv's repeated --sort.
           out=$(VVG_WINTEST=1 VVG_HEADERSORT='0,0,+3,+3,+3' ./build-gui/gui/vvg tests/data/tiny.parquet); echo "$out"
@@ -787,6 +821,12 @@ jobs:
           # while scrolling across the table: ~27 s locally when every cell
           # was formatted and laid out in full, ~1 s now.
           /tmp/vvpy/bin/python -c 'import pyarrow as pa, pyarrow.parquet as pq, sys; v = pa.array([(i % 1920) / 1000 for i in range(256 * 1920)], pa.float32()); pq.write_table(pa.table({"id": list(range(256)), **{"emb%d" % k: pa.FixedSizeListArray.from_arrays(v, 1920) for k in range(5)}}), sys.argv[1])' "$RUNNER_TEMP/vec256.parquet"
+          # Fit Column Width (Ctrl+Shift+A) widens a column past the cap of its
+          # first layout; Reset Column Widths gives that layout again.
+          out=$(VVG_WINTEST=1 VVG_RUN='col=emb0;Fit Column Width;Reset Column Widths' ./build-gui/gui/vvg "$RUNNER_TEMP/vec256.parquet" | grep '^run ')
+          echo "$out"
+          read -r w0 w1 w2 < <(sed -n 's/^run .* col_w=\([0-9]*\) .*/\1/p' <<<"$out" | sed 1d | paste -sd' ' -)
+          test "$w1" -gt "$w0" && test "$w2" -eq "$w0"
           out=$(VVG_WINTEST=1 VVG_LONGCELLS='(^|, )1\.9,' ./build-gui/gui/vvg "$RUNNER_TEMP/vec256.parquet")
           echo "$out" | grep '^longcells'
           grep -q "^longcells col=emb0 .* tail='…)' hit=1 " <<<"$out"
@@ -1287,6 +1327,12 @@ jobs:
           # while scrolling across the table: ~27 s locally when every cell
           # was formatted and laid out in full, ~1 s now.
           /tmp/vvpy/bin/python -c 'import pyarrow as pa, pyarrow.parquet as pq, sys; v = pa.array([(i % 1920) / 1000 for i in range(256 * 1920)], pa.float32()); pq.write_table(pa.table({"id": list(range(256)), **{"emb%d" % k: pa.FixedSizeListArray.from_arrays(v, 1920) for k in range(5)}}), sys.argv[1])' "$RUNNER_TEMP/vec256.parquet"
+          # Fit Column Width (Ctrl+Shift+A) widens a column past the cap of its
+          # first layout; Reset Column Widths gives that layout again.
+          out=$(VVG_WINTEST=1 VVG_RUN='col=emb0;Fit Column Width;Reset Column Widths' ./build/gui/vvg "$RUNNER_TEMP/vec256.parquet" | grep '^run ')
+          echo "$out"
+          read -r w0 w1 w2 < <(sed -n 's/^run .* col_w=\([0-9]*\) .*/\1/p' <<<"$out" | sed 1d | paste -sd' ' -)
+          test "$w1" -gt "$w0" && test "$w2" -eq "$w0"
           out=$(VVG_WINTEST=1 VVG_LONGCELLS='(^|, )1\.9,' ./build/gui/vvg "$RUNNER_TEMP/vec256.parquet")
           echo "$out" | grep '^longcells'
           grep -q "^longcells col=emb0 .* tail='…)' hit=1 " <<<"$out"
@@ -1311,6 +1357,26 @@ jobs:
           test "$(zf 7 row_px)" -gt "$(zf 1 row_px)" && test "$(zf 7 frozen_row_px)" -eq "$(zf 7 row_px)"
           test "$(zf 7 ruler)" -gt "$(zf 1 ruler)"
           awk -v a="$(zf 1 widths)" -v b="$(zf 7 widths)" 'BEGIN { split(a, x, ","); split(b, y, ","); exit !(y[1] > 1.8 * x[1] && y[1] < 2.2 * x[1]) }'
+          # The keyboard commands (VVG_RUN triggers each by its name): tabs with
+          # Ctrl+Tab / Ctrl+Shift+Tab (wrapping) and Alt+<n> (9: the last tab;
+          # a number past the tabs: nothing).
+          out=$(VVG_WINTEST=1 VVG_RUN='Next Tab;Next Tab;Previous Tab;Previous Tab;Previous Tab;tab=9;tab=2;tab=8' ./build/gui/vvg tests/data/tiny.h5ad | grep '^run ')
+          echo "$out"
+          test "$(sed -n 's|^run .*: tab=\([0-9]*\)/7 .*|\1|p' <<<"$out" | paste -sd, -)" = 1,2,3,2,1,7,7,2,2
+          # The cursor column's commands: sort, a further sort key, hide (the
+          # cursor moves on), freeze up to it and unfreeze; Go to Column takes
+          # part of a name and shows a hidden column.
+          out=$(VVG_WINTEST=1 VVG_RUN='col=Score;Sort Descending;col=Chr;Then Sort Ascending;col=Start;Hide Column;col=Score;Freeze Columns up to Here;Freeze Columns up to Here;goto=tag;goto=start;focus=find;Back to the Table;Full Screen;Full Screen' ./build/gui/vvg tests/data/tiny.parquet | grep '^run ')
+          echo "$out"
+          grep -qF 'run Then Sort Ascending: tab=1/1 state={"column":"Chr","label":"tiny.parquet","row":0,"sort":[{"column":"Score","desc":true},{"column":"Chr","desc":false}]}' <<<"$out"
+          grep -qF 'run Hide Column: tab=1/1 state={"column":"End","hidden":["Start"],' <<<"$out"
+          test "$(grep -c '^run Freeze Columns up to Here: .*"frozen":3,' <<<"$out")" -eq 1
+          grep -q '^run goto=tag: tab=1/1 state={"column":"Tags","hidden":\["Start"\],' <<<"$out"
+          grep -q '^run goto=start: tab=1/1 state={"column":"Start","label"' <<<"$out"
+          # Find Previous (Shift+F3) steps back through the matches and wraps.
+          out=$(VVG_WINTEST=1 VVG_RUN='find=chr2;Find Next;Find Previous;Find Previous' ./build/gui/vvg tests/data/tiny.parquet | grep '^run ')
+          echo "$out"
+          test "$(sed -n 's|^run .*"row":\([0-9]*\)} .*|\1|p' <<<"$out" | paste -sd, -)" = 12,13,12,19
           # A filter superseded by a sort, then three jobs and the tab closed while
           # they run: each source has one reader thread; the closed tab gets nothing.
           VVG_WINTEST=1 VVG_RACE='Score > 0.5' ./build/gui/vvg tests/data/tiny.parquet \

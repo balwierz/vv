@@ -58,7 +58,10 @@ ShortcutsDialog::ShortcutsDialog(const Commands& commands, QWidget* parent)
     v->addWidget(table_, 1);
     auto* note = new QLabel(tr("Also: click a column header to sort (ascending, descending, off); "
                                "right-click a header, a cell or a tab for its commands; "
-                               "Enter in the Filter, Find and Region boxes applies them. "
+                               "Enter in the Filter, Find and Region boxes applies them "
+                               "(Shift+Enter in Find: the previous match); "
+                               "Alt+1 … Alt+8 show that tab, Alt+9 the last; "
+                               "Ctrl+wheel over a table zooms. "
                                "Help ▸ Field Reference (F1) has the syntax of the boxes."), this);
     note->setWordWrap(true);
     note->setForegroundRole(QPalette::PlaceholderText);

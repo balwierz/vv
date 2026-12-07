@@ -12,6 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   50% to 300%, *Ctrl+0* restores the desktop's size, and *Ctrl*+wheel over a
   table zooms as well. Row heights and column widths follow; menus, toolbar
   and tab bar keep the desktop's font. The level is saved.
+- vvg: keys for tabs (*Ctrl+Tab* / *Ctrl+Shift+Tab*, *Ctrl+PgDown* /
+  *Ctrl+PgUp*, *Alt+1* … *Alt+9*), for the previous Find match (*Shift+F3*,
+  *Shift+Enter* in the box), *Esc* to leave a box for the table, *F11* for
+  full screen and *Ctrl+R* for Reload.
+- vvg: *View ▸ Cursor Column* runs a header's menu commands on the cursor's
+  column from the keyboard: sort (*Alt+Up* / *Alt+Down*, with *Shift* as a
+  further key), *Hide Column* (*Ctrl+H*), *Freeze Columns up to Here*
+  (*Ctrl+P*), *Fit Column Width* (*Ctrl+Shift+A*), *Column Statistics*
+  (*Ctrl+I*). New commands: *Go to Column…* (*Ctrl+Shift+G*), *Show All
+  Columns*, *Reset Column Widths*.
 
 ## [1.38.0] - 2026-12-04
 

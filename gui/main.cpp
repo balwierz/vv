@@ -1273,6 +1273,156 @@ private:
         menu.exec(tabs_->tabBar()->mapToGlobal(pos));
     }
 
+    // ── Keyboard commands: tabs and the cursor's column ─────────────────────
+    // What the tab bar and a column header's menu do with the mouse.
+    void stepTab(int dir) {
+        const int n = tabs_->count();
+        if (n > 1) tabs_->setCurrentIndex((tabs_->currentIndex() + dir + n) % n);
+    }
+    // Alt+1 … Alt+8: that tab; Alt+9: the last one.
+    void goToTabNumber(int n) {
+        if (n == 9) tabs_->setCurrentIndex(tabs_->count() - 1);
+        else if (n <= tabs_->count()) tabs_->setCurrentIndex(n - 1);
+    }
+    // The keys move the table's cursor again (Esc in one of the boxes).
+    void focusData() {
+        if (JsonTab* jt = activeJsonTab()) jt->view->setFocus();
+        else if (auto* v = activeView()) v->setFocus();
+    }
+    // The active table, its model and the cursor's column; false on a tab
+    // that is not a table or has no columns yet.
+    bool cursorColumn(TableView** v, ArrowTableModel** m, int* col) const {
+        *v = qobject_cast<TableView*>(activeView());
+        *m = activeModel();
+        if (!*v || !*m || !(*m)->isReady() || (*m)->displayColumnCount() == 0) return false;
+        *col = std::clamp(currentColumn(*v), 0, (*m)->displayColumnCount() - 1);
+        return true;
+    }
+    void sortCursorColumn(Qt::SortOrder ord, bool add) {
+        TableView* v; ArrowTableModel* m; int col;
+        if (!cursorColumn(&v, &m, &col)) return;
+        keepCol_[m] = col;
+        if (add && !m->sortKeys().empty()) addSortKey(m, v, col, ord);
+        else sortByColumn(m, v, col, ord);
+    }
+    // Hide the cursor's column; the cursor moves to the next column shown
+    // (the previous one at the right edge).
+    void hideCursorColumn() {
+        TableView* v; ArrowTableModel* m; int col;
+        if (!cursorColumn(&v, &m, &col)) return;
+        QHeaderView* h = v->horizontalHeader();
+        int next = -1;
+        for (int vis = h->visualIndex(col) + 1; vis < h->count() && next < 0; ++vis)
+            if (!h->isSectionHidden(h->logicalIndex(vis))) next = h->logicalIndex(vis);
+        for (int vis = h->visualIndex(col) - 1; vis >= 0 && next < 0; --vis)
+            if (!h->isSectionHidden(h->logicalIndex(vis))) next = h->logicalIndex(vis);
+        if (next < 0) {
+            statusBar()->showMessage(tr("The last column shown stays"), 3000);
+            return;
+        }
+        const int row = std::max(0, v->currentIndex().row());
+        v->setColumnHidden(col, true);
+        if (m->rowCount() > 0)
+            v->selectionModel()->setCurrentIndex(m->index(std::min(row, m->rowCount() - 1), next),
+                                                 QItemSelectionModel::ClearAndSelect);
+        else keepCol_[m] = next;
+        refreshColumnsMenu();
+    }
+    void showAllColumns() {
+        auto* v = activeView();
+        if (!v) return;
+        QHeaderView* h = v->horizontalHeader();
+        for (int c = 0; c < h->count(); ++c)
+            if (h->isSectionHidden(c)) v->setColumnHidden(c, false);
+        refreshColumnsMenu();
+    }
+    // Freeze the visible columns up to the cursor's; the same key on the
+    // last frozen column unfreezes.
+    void freezeToCursorColumn() {
+        TableView* v; ArrowTableModel* m; int col;
+        if (!cursorColumn(&v, &m, &col)) return;
+        QHeaderView* h = v->horizontalHeader();
+        int upTo = 0;
+        for (int vis = 0; vis <= h->visualIndex(col); ++vis)
+            upTo += !v->isColumnHidden(h->logicalIndex(vis));
+        setFrozenColumns(v, v->frozenColumns() == upTo ? 0 : upTo);
+    }
+    // The cursor column as wide as the widest of its cells read so far (the
+    // first 2,000 rows at most) and its header, up to the table's width: the
+    // 50-character cap of a tab's first layout does not apply.
+    void fitCursorColumn() {
+        TableView* v; ArrowTableModel* m; int col;
+        if (!cursorColumn(&v, &m, &col)) return;
+        auto* th = dynamic_cast<TypedHeaderView*>(v->horizontalHeader());
+        const QFontMetrics typeFm(th ? th->typeFont() : v->font());
+        int w = columnHeaderFloor(m, col, v->fontMetrics(), th && th->showTypes() ? &typeFm : nullptr);
+        const bool seq = dynamic_cast<SequenceDelegate*>(v->itemDelegateForColumn(col)) != nullptr;
+        const int ch = seq ? SequenceDelegate::charAdvance(v)
+                           : std::max(1, v->fontMetrics().horizontalAdvance(QLatin1Char('0')));
+        const int rows = (int)std::min<int64_t>({m->loadedPrefixRows(), (int64_t)m->rowCount(), 2000});
+        for (int r = 0; r < rows; ++r) {
+            const QString t = m->index(r, col).data(Qt::DisplayRole).toString();
+            if (t.isEmpty()) continue;
+            w = std::max(w, (seq ? (int)t.size() * ch : v->fontMetrics().horizontalAdvance(t)) + 2 * ch);
+        }
+        v->horizontalHeader()->resizeSection(col, std::min(w, std::max(8 * ch, v->viewport()->width())));
+        zoomWidths_[v].remove(col);
+    }
+    // Every column sized again as when the tab opened.
+    void resetColumnWidths() {
+        TableView* v; ArrowTableModel* m; int col;
+        if (!cursorColumn(&v, &m, &col)) return;
+        zoomWidths_.remove(v);
+        autosizeColumns(v, m);
+    }
+    // The column `text` names: its exact name, else the same ignoring case,
+    // else the first name that contains it; -1 for none.
+    static int matchColumn(const QStringList& names, const QString& text) {
+        const QString t = text.trimmed();
+        if (t.isEmpty()) return -1;
+        int at = names.indexOf(t);
+        for (int c = 0; at < 0 && c < names.size(); ++c)
+            if (names[c].compare(t, Qt::CaseInsensitive) == 0) at = c;
+        for (int c = 0; at < 0 && c < names.size(); ++c)
+            if (names[c].contains(t, Qt::CaseInsensitive)) at = c;
+        return at;
+    }
+    // Move the cursor to display column `col`, in its row, and scroll there;
+    // a hidden column is shown first.
+    void goToColumn(int col) {
+        TableView* v; ArrowTableModel* m; int cur;
+        if (!cursorColumn(&v, &m, &cur) || col < 0 || col >= m->displayColumnCount()) return;
+        if (v->isColumnHidden(col)) { v->setColumnHidden(col, false); refreshColumnsMenu(); }
+        if (m->rowCount() > 0) {
+            const int row = v->currentIndex().isValid() ? v->currentIndex().row() : std::max(0, v->rowAt(0));
+            v->selectionModel()->setCurrentIndex(m->index(row, col), QItemSelectionModel::ClearAndSelect);
+        } else {
+            keepCol_[m] = col;
+        }
+        showCursorColumn();
+        v->setFocus();
+    }
+    void gotoColumnDialog() {
+        TableView* v; ArrowTableModel* m; int cur;
+        if (!cursorColumn(&v, &m, &cur)) return;
+        QStringList names;
+        for (int c = 0; c < m->displayColumnCount(); ++c) names << m->columnName(c);
+        QInputDialog dlg(this);
+        dlg.setWindowTitle(tr("Go to column"));
+        dlg.setInputMode(QInputDialog::TextInput);
+        dlg.setLabelText(tr("Column (a name, or part of one; %L1 columns):").arg(names.size()));
+        if (auto* edit = dlg.findChild<QLineEdit*>()) {
+            auto* completer = new QCompleter(names, edit);
+            completer->setCaseSensitivity(Qt::CaseInsensitive);
+            completer->setFilterMode(Qt::MatchContains);
+            edit->setCompleter(completer);
+        }
+        if (dlg.exec() != QDialog::Accepted) return;
+        const int col = matchColumn(names, dlg.textValue());
+        if (col < 0) statusBar()->showMessage(tr("No column named like \"%1\"").arg(dlg.textValue().trimmed()), 4000);
+        else goToColumn(col);
+    }
+
     // ── Zoom: the size of the text in the data views ────────────────────────
     // The tables with their headers, the JSON trees and the Details panel
     // follow it; menus, toolbar, tab bar and status bar keep the desktop's
@@ -1523,8 +1673,66 @@ private:
             tr("Type a regular expression to find in the cells"),
             [this] { findEdit_->setFocus(); findEdit_->selectAll(); });
 
+        QAction* findPrev = makeAction(tr("Find &Previous"), QKeySequence(QStringLiteral("Shift+F3")),
+            tr("The previous match of Find (Shift+Enter in the Find box)"), [this] { doFind(false); });
+        QAction* backToTable = makeAction(tr("&Back to the Table"), QKeySequence(Qt::Key_Escape),
+            tr("Leave the Filter, Find, Region or Tags box: the keys move the table's cursor again"),
+            [this] { focusData(); });
+
         QAction* go = makeAction(tr("&Go to Row…"), QKeySequence(QStringLiteral("Ctrl+G")), {},
                                  [this] { gotoRow(); });
+        QAction* goCol = makeAction(tr("Go to Colu&mn…"), QKeySequence(QStringLiteral("Ctrl+Shift+G")),
+            tr("Move the cursor to a column by its name or part of it; a hidden column is shown"),
+            [this] { gotoColumnDialog(); });
+        // Tabs, with a browser's keys. Alt+1 … Alt+8 show that tab, Alt+9 the
+        // last one (QShortcuts: nine more commands would crowd the lists).
+        QAction* nextTab = makeAction(tr("&Next Tab"), QKeySequence(QStringLiteral("Ctrl+Tab")), {},
+                                      [this] { stepTab(+1); });
+        nextTab->setShortcuts({QKeySequence(QStringLiteral("Ctrl+Tab")), QKeySequence(QStringLiteral("Ctrl+PgDown"))});
+        QAction* prevTab = makeAction(tr("&Previous Tab"), QKeySequence(QStringLiteral("Ctrl+Shift+Tab")), {},
+                                      [this] { stepTab(-1); });
+        prevTab->setShortcuts({QKeySequence(QStringLiteral("Ctrl+Shift+Tab")), QKeySequence(QStringLiteral("Ctrl+PgUp"))});
+        for (int n = 1; n <= 9; ++n)
+            connect(new QShortcut(QKeySequence(QStringLiteral("Alt+%1").arg(n)), this), &QShortcut::activated,
+                    this, [this, n] { goToTabNumber(n); });
+        // The cursor's column: what its header's right-click menu does.
+        columnActs_ = {
+            makeAction(tr("Sort &Ascending"), QKeySequence(QStringLiteral("Alt+Up")),
+                       tr("Sort the table by the cursor's column, smallest first"),
+                       [this] { sortCursorColumn(Qt::AscendingOrder, false); }),
+            makeAction(tr("Sort &Descending"), QKeySequence(QStringLiteral("Alt+Down")),
+                       tr("Sort the table by the cursor's column, largest first"),
+                       [this] { sortCursorColumn(Qt::DescendingOrder, false); }),
+            makeAction(tr("Then Sort A&scending"), QKeySequence(QStringLiteral("Alt+Shift+Up")),
+                       tr("Add the cursor's column as a further sort key (Shift+click on its header)"),
+                       [this] { sortCursorColumn(Qt::AscendingOrder, true); }),
+            makeAction(tr("Then Sort D&escending"), QKeySequence(QStringLiteral("Alt+Shift+Down")),
+                       tr("Add the cursor's column as a further sort key, largest first"),
+                       [this] { sortCursorColumn(Qt::DescendingOrder, true); }),
+            makeAction(tr("&Hide Column"), QKeySequence(QStringLiteral("Ctrl+H")),
+                       tr("Hide the cursor's column (View ▸ Columns shows it again)"),
+                       [this] { hideCursorColumn(); }),
+            makeAction(tr("&Freeze Columns up to Here"), QKeySequence(QStringLiteral("Ctrl+P")),
+                       tr("Keep the columns up to the cursor's at the left while the rest scrolls; "
+                          "again on the last frozen column unfreezes"),
+                       [this] { freezeToCursorColumn(); }),
+            makeAction(tr("Fit Column &Width"), QKeySequence(QStringLiteral("Ctrl+Shift+A")),
+                       tr("Make the cursor's column as wide as its widest cell read so far"),
+                       [this] { fitCursorColumn(); }),
+            makeAction(tr("Column S&tatistics"), QKeySequence(QStringLiteral("Ctrl+I")),
+                       tr("The Details panel's Column page: counts, range, distribution, top values"),
+                       [this] { if (activeModel()) showColumnTab(); }),
+        };
+        QAction* showAllCols = makeAction(tr("Show &All Columns"), {}, tr("Show every hidden column"),
+                                          [this] { showAllColumns(); });
+        QAction* resetWidths = makeAction(tr("&Reset Column Widths"), {},
+            tr("Size every column to its content again, as when the tab opened"),
+            [this] { resetColumnWidths(); });
+        fullScreenAct_ = makeAction(tr("&Full Screen"), QKeySequence(Qt::Key_F11), {});
+        fullScreenAct_->setCheckable(true);
+        connect(fullScreenAct_, &QAction::triggered, this, [this](bool on) {
+            setWindowState(on ? windowState() | Qt::WindowFullScreen : windowState() & ~Qt::WindowFullScreen);
+        });
         QAction* clearSort = makeAction(tr("Clear &Sort"), {},
             tr("Back to the file's row order (a third click on the sorted header does the same)"),
             [this] { if (auto* m = activeModel()) clearSortOf(m, activeView()); });
@@ -1565,6 +1773,7 @@ private:
                 if (const OpenFile* f = activeFile(); f && !reloadFile(f->id) && f->jsonTree)
                     statusBar()->showMessage(tr("A JSON tree is not reloaded; close and open it again"), 4000);
             });
+        reloadAct_->setShortcuts({QKeySequence(Qt::Key_F5), QKeySequence(QStringLiteral("Ctrl+R"))});
         typesAct_ = makeAction(tr("Column &Types"), {},
             tr("Each column's type under its name, in a smaller, dimmer font"));
         typesAct_->setCheckable(true);
@@ -1655,17 +1864,41 @@ private:
         edit->addAction(focusFind);
         edit->addAction(focusRegion);
         edit->addAction(findNext);
+        edit->addAction(findPrev);
+        edit->addAction(backToTable);
 
         auto* view = menuBar()->addMenu(tr("&View"));
         view->setToolTipsVisible(true);
         viewMenu_ = view;
         view->addAction(go);
+        view->addAction(goCol);
+        view->addAction(nextTab);
+        view->addAction(prevTab);
+        view->addSeparator();
         view->addAction(reloadAct_);
         view->addAction(loadMoreAct_);
         view->addAction(limitsAct);
         view->addSeparator();
         columnsMenu_ = view->addMenu(tr("&Columns"));
         refreshColumnsMenu();
+        auto* cursorCol = view->addMenu(tr("C&ursor Column"));
+        cursorCol->setToolTipsVisible(true);
+        for (int i = 0; i < columnActs_.size(); ++i) {
+            if (i == 4 || i == 7) cursorCol->addSeparator();
+            cursorCol->addAction(columnActs_[i]);
+        }
+        // Greyed in the menu on a tab without a table; enabled otherwise, so
+        // the keys always reach their command, which checks the tab itself.
+        connect(cursorCol, &QMenu::aboutToShow, this, [this] {
+            TableView* v; ArrowTableModel* m; int col;
+            const bool on = cursorColumn(&v, &m, &col);
+            for (QAction* a : columnActs_) a->setEnabled(on);
+        });
+        connect(cursorCol, &QMenu::aboutToHide, this, [this] {
+            for (QAction* a : columnActs_) a->setEnabled(true);
+        });
+        view->addAction(showAllCols);
+        view->addAction(resetWidths);
         view->addAction(clearSort);
         view->addSeparator();
         view->addAction(detailsAct_);
@@ -1677,6 +1910,7 @@ private:
         view->addAction(zoomOutAct_);
         view->addAction(zoomResetAct_);
         view->addSeparator();
+        view->addAction(fullScreenAct_);
         view->addAction(showMenuBarAct_);
 
         auto* help = menuBar()->addMenu(tr("&Help"));
@@ -2568,6 +2802,8 @@ protected:
         return QMainWindow::event(e);
     }
     void changeEvent(QEvent* e) override {
+        if (e->type() == QEvent::WindowStateChange && fullScreenAct_)
+            fullScreenAct_->setChecked(isFullScreen());
         if (e->type() == QEvent::PaletteChange || e->type() == QEvent::ApplicationPaletteChange ||
             e->type() == QEvent::FontChange || e->type() == QEvent::ApplicationFontChange ||
             e->type() == QEvent::StyleChange) {
@@ -3230,7 +3466,8 @@ private:
                                  "match, F3; Ctrl+F)"));
         auto* findIcon = findEdit_->addAction(QIcon(), QLineEdit::LeadingPosition);
         setActionIcon(findIcon, "edit-find", Glyph::Find);
-        connect(findEdit_, &QLineEdit::returnPressed, this, [this]{ doFind(true); });
+        connect(findEdit_, &QLineEdit::returnPressed, this,   // Shift+Enter: the previous match
+                [this]{ doFind(!(QGuiApplication::keyboardModifiers() & Qt::ShiftModifier)); });
         connect(findEdit_, &QLineEdit::textChanged, this, [this](const QString& t){
             if (JsonTab* jt = activeJsonTab()) {
                 jt->model->setSearch(t);
@@ -5041,6 +5278,8 @@ private:
     QAction*     openExportDirAct_ = nullptr;
     QAction*     showMenuBarAct_ = nullptr;
     QAction*     showAppMenuAct_ = nullptr;
+    QAction*     fullScreenAct_  = nullptr;
+    QList<QAction*> columnActs_;          // View ▸ Cursor Column
     QAction*     zoomInAct_      = nullptr;
     QAction*     zoomOutAct_     = nullptr;
     QAction*     zoomResetAct_   = nullptr;
@@ -5096,6 +5335,63 @@ public:
         QMetaObject::invokeMethod(settingsCtx_, [] { QThread::currentThread()->quit(); },
                                   Qt::QueuedConnection);
         settingsThread_->wait();
+    }
+    // Self-test (VVG_RUN="Next Tab;col=Score;Hide Column;goto=sco;tab=9;
+    // focus=find"): each step triggers the command of that name, or moves
+    // the cursor to a column (col=<name>), does what Go to Column does with
+    // a text (goto=<text>), presses Alt+<n> (tab=<n>), types a regular
+    // expression into Find and presses Enter (find=<regex>) or puts the focus
+    // in a box (focus=filter|find). After each: the tab, its view state, the
+    // cursor column's width, full screen and where the focus is.
+    void runForTest(const QString& steps) {
+        show();
+        activateWindow();
+        QCoreApplication::processEvents();
+        auto report = [this](const QString& step) {
+            waitIdleForTest();
+            QCoreApplication::processEvents();
+            const int i = tabs_->currentIndex();
+            const TabViewState st = captureViewState(i);
+            int w = -1;
+            TableView* v; ArrowTableModel* m; int col;
+            if (cursorColumn(&v, &m, &col)) w = v->columnWidth(col);
+            const QWidget* fw = QApplication::focusWidget();
+            const QString focus = !fw ? QStringLiteral("none")
+                : fw == filterEdit_ ? QStringLiteral("filter") : fw == findEdit_ ? QStringLiteral("find")
+                : fw == activeView() ? QStringLiteral("table") : QString::fromLatin1(fw->metaObject()->className());
+            std::printf("run %s: tab=%d/%d state=%s col_w=%d fullscreen=%d focus=%s\n",
+                        step.toUtf8().constData(), i + 1, tabs_->count(),
+                        QJsonDocument(st.toJson()).toJson(QJsonDocument::Compact).constData(), w,
+                        isFullScreen() ? 1 : 0, focus.toUtf8().constData());
+        };
+        auto columnNames = [this] {
+            QStringList names;
+            if (auto* m = activeModel())
+                for (int c = 0; c < m->displayColumnCount(); ++c) names << m->columnName(c);
+            return names;
+        };
+        report(QStringLiteral("start"));
+        for (const QString& step : steps.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+            const QString arg = step.section(QLatin1Char('='), 1);
+            if (step.startsWith(QLatin1String("col="))) goToColumn(columnNames().indexOf(arg));
+            else if (step.startsWith(QLatin1String("goto="))) goToColumn(matchColumn(columnNames(), arg));
+            else if (step.startsWith(QLatin1String("tab="))) goToTabNumber(arg.toInt());
+            else if (step.startsWith(QLatin1String("find="))) { findEdit_->setText(arg); doFind(true); }
+            else if (step == QLatin1String("focus=filter")) filterEdit_->setFocus();
+            else if (step == QLatin1String("focus=find")) findEdit_->setFocus();
+            else {
+                QAction* hit = nullptr;
+                for (QAction* a : findChildren<QAction*>()) {
+                    QString name = a->text();
+                    name.remove(QLatin1Char('&'));
+                    if (name.endsWith(QChar(0x2026))) name.chop(1);
+                    if (name == step) { hit = a; break; }
+                }
+                if (hit) hit->trigger();
+                else std::printf("run %s: no such command\n", step.toUtf8().constData());
+            }
+            report(step);
+        }
     }
     // Self-test (VVG_ZOOM="in,out,reset,<percent>"): after each step, the
     // zoom level and what follows it on the active tab — the cells' and the
@@ -5935,6 +6231,9 @@ int main(int argc, char** argv) {
         // Optional tab-label check: VVG_TABLABELS=1 (dumpTabLabelsForTest).
         if (const char* tl = std::getenv("VVG_TABLABELS"); tl && *tl && *tl != '0')
             win.dumpTabLabelsForTest();
+        // Optional command check: VVG_RUN="<command>;col=<name>;…" (runForTest).
+        if (const char* rn = std::getenv("VVG_RUN"); rn && *rn)
+            win.runForTest(QString::fromUtf8(rn));
         // Optional zoom check: VVG_ZOOM="in,in,out,reset" (zoomForTest).
         if (const char* zm = std::getenv("VVG_ZOOM"); zm && *zm)
             win.zoomForTest(QString::fromLocal8Bit(zm));

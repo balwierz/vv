@@ -103,6 +103,20 @@ Command* goes the other way.
   page use the same ones and do not sort or filter above them.
 - **Column types** — each header shows the column's type under its name, in
   a smaller, dimmer italic; *View ▸ Column Types* turns the line off.
+- **Keys for tabs and columns** — *Ctrl+Tab* / *Ctrl+Shift+Tab* (or
+  *Ctrl+PgDown* / *Ctrl+PgUp*) show the next / previous tab, *Alt+1* …
+  *Alt+8* a tab by its number and *Alt+9* the last one. *View ▸ Cursor
+  Column* holds what a header's right-click menu does, for the column the
+  cursor is in: *Sort Ascending* / *Descending* (*Alt+Up* / *Alt+Down*; with
+  *Shift*, as a further sort key), *Hide Column* (*Ctrl+H*), *Freeze Columns
+  up to Here* (*Ctrl+P*; again on the last frozen column unfreezes), *Fit
+  Column Width* (*Ctrl+Shift+A*: as wide as its widest cell read so far) and
+  *Column Statistics* (*Ctrl+I*). *View ▸ Go to Column…* (*Ctrl+Shift+G*)
+  takes a name or part of one and shows the column if it was hidden; *Show
+  All Columns* and *Reset Column Widths* undo hiding and resizing. *Shift+F3*
+  (or *Shift+Enter* in the Find box) is the previous match, *Esc* in a box
+  gives the keys back to the table, *F11* is full screen and *Ctrl+R* reloads
+  like *F5*.
 - **Zoom** — *Ctrl++* (or *Ctrl+=*) and *Ctrl+-* make the text of the
   tables, their headers, the JSON tree and the Details panel larger or
   smaller, in a browser's steps from 50% to 300%; *Ctrl+0* is the desktop's
