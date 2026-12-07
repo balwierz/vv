@@ -33,6 +33,7 @@ add_executable(vvg
     columnpanel.cpp
     contextbar.cpp
     shortcutsdialog.cpp
+    settingsdialog.cpp
     helpdialog.cpp
     actionpalette.cpp
     vvg.qrc

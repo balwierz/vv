@@ -33,7 +33,9 @@
 #include <QCompleter>
 #include <QIcon>
 #include <QClipboard>
+#include <QCheckBox>
 #include <QComboBox>
+#include <QFontComboBox>
 #include <QDockWidget>
 #include <QAction>
 #include <QDragEnterEvent>
@@ -75,6 +77,7 @@
 #include <QShortcut>
 #include <QSpinBox>
 #include <QStatusBar>
+#include <QStyle>
 #include <QTabWidget>
 #include <QTableView>
 #include <QTableWidget>
@@ -122,6 +125,7 @@
 #include "sequencedelegate.h"
 #include "viewstate.h"
 #include "helpdialog.h"
+#include "settingsdialog.h"
 #include "shortcutsdialog.h"
 #include "actionpalette.h"
 #include "vv/vvcore.hpp"
@@ -281,6 +285,21 @@ public:
             showTypes_ = st.value(QStringLiteral("ui/showColumnTypes"), true).toBool();
             smoothScroll_ = st.value(QStringLiteral("smoothScroll"), true).toBool();
             zoom_ = nearestZoom(st.value(QStringLiteral("ui/zoom"), 100).toInt());
+            // The values the Settings dialog writes; one it does not take
+            // (a file edited by hand) leaves the default.
+            UiSettings ui;
+            for (const char* k : {"ui/font", "ui/rowSpacing", "ui/alternatingRows", "cells/digitGrouping",
+                                  "cells/maxColumnChars", "files/reloadChanged"}) {
+                const QString key = QLatin1String(k);
+                if (st.contains(key)) ui.set(key, st.value(key).toString());
+            }
+            fontChoice_ = ui.font;
+            rowSpacing_ = ui.rowSpacing;
+            alternatingRows_ = ui.alternatingRows;
+            digitGrouping_ = ui.digitGrouping;
+            maxColumnChars_ = ui.maxColumnChars;
+            reloadChanged_ = ui.reloadChanged;
+            set_digit_separator(separatorFor(digitGrouping_));
             recent_ = st.value(QStringLiteral("recentFiles")).toStringList();
             openFilter_ = st.value(QStringLiteral("ui/openFilter")).toString();
             restoreSession_ = st.value(QStringLiteral("ui/restoreSession"), true).toBool();
@@ -778,20 +797,13 @@ private:
         header->setHighlightSections(true);
         header->setShowTypes(showTypes_);
         view->setHorizontalHeader(header);
-        // VVG_MIN_ROW_PX: the self-test's stand-in for a style whose header
-        // sections have a larger minimum height (Breeze: 30 px).
-        static const int testMinRowPx = [] {
-            const char* e = std::getenv("VVG_MIN_ROW_PX");
-            return e ? std::max(0, std::atoi(e)) : 0;
-        }();
-        if (testMinRowPx > 0) view->verticalHeader()->setMinimumSectionSize(testMinRowPx);
-        // The fonts at the zoom level, the row height and the row cap.
+        // The font at the zoom level, the row height and the row cap.
         styleTable(view, model, /*rescale=*/false);
         for (QWidget* vp : {view->viewport(), view->frozenView()->viewport()})
             vp->installEventFilter(this);       // Ctrl+wheel zooms
         model->setLoadBudget(loadBudget_);
         view->setModel(model);
-        view->setAlternatingRowColors(true);
+        view->setAlternatingRowColors(alternatingRows_);
         applyScrollMode(view);
         // A stream's rows arrive as the view scrolls down; the last batch
         // before the load budget brings the Load More row.
@@ -802,10 +814,10 @@ private:
         // first chunk the view asks for). Nothing resizes them again, so a
         // later manual drag is preserved for the life of the tab.
         auto sized = std::make_shared<QMetaObject::Connection>();
-        *sized = connect(model, &ArrowTableModel::chunksLoaded, view, [view, model, sized] {
+        *sized = connect(model, &ArrowTableModel::chunksLoaded, view, [this, view, model, sized] {
             if (model->loadedPrefixRows() <= 0) return;
             QObject::disconnect(*sized);
-            autosizeColumns(view, model);
+            autosizeColumns(view, model, maxColumnChars_);
         });
         // The schema and the first rows arrive from the owner thread.
         connect(model, &ArrowTableModel::ready, this, [this, model] {
@@ -1373,7 +1385,7 @@ private:
         TableView* v; ArrowTableModel* m; int col;
         if (!cursorColumn(&v, &m, &col)) return;
         zoomWidths_.remove(v);
-        autosizeColumns(v, m);
+        autosizeColumns(v, m, maxColumnChars_);
     }
     // The column `text` names: its exact name, else the same ignoring case,
     // else the first name that contains it; -1 for none.
@@ -1426,19 +1438,31 @@ private:
     // ── Zoom: the size of the text in the data views ────────────────────────
     // The tables with their headers, the JSON trees and the Details panel
     // follow it; menus, toolbar, tab bar and status bar keep the desktop's
-    // font. One level for every tab, saved as ui/zoom (percent).
-    static constexpr int kZoomSteps[] = {50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300};
+    // font. One level for every tab, saved as ui/zoom (percent; kZoomSteps).
+    // The same views take the font chosen in Settings (ui/font).
     static int nearestZoom(int pct) {
         int best = 100;
         for (int z : kZoomSteps)
             if (std::abs(z - pct) < std::abs(best - pct)) best = z;
         return best;
     }
-    // `w`'s default font at the zoom level; at 100% the font it has unset,
-    // so nothing differs from a window that never zoomed.
+    // Neither a zoom level nor a font of its own: the data views are as the
+    // desktop draws them.
+    bool plainDataFont() const { return zoom_ == 100 && fontChoice_ == QLatin1String("system"); }
+    // `w`'s default font, or the chosen one at that size, at the zoom level.
+    // With neither set it has no font of its own, so nothing differs from a
+    // window that never zoomed.
     void setZoomedFont(QWidget* w) const {
-        if (zoom_ == 100) { w->setFont(QFont()); return; }
+        if (plainDataFont()) { w->setFont(QFont()); return; }
         QFont f = QApplication::font(w);
+        if (fontChoice_ == QLatin1String("fixed")) {
+            QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+            if (f.pointSizeF() > 0) fixed.setPointSizeF(f.pointSizeF());
+            else fixed.setPixelSize(f.pixelSize());
+            f = fixed;
+        } else if (fontChoice_ != QLatin1String("system")) {
+            f.setFamily(fontChoice_);
+        }
         if (f.pointSizeF() > 0) f.setPointSizeF(f.pointSizeF() * zoom_ / 100.0);
         else f.setPixelSize(std::max(1, (int)std::lround(f.pixelSize() * zoom_ / 100.0)));
         w->setFont(f);
@@ -1474,6 +1498,15 @@ private:
         for (int c = 0; c < hh->count(); ++c)
             if (!hh->isSectionHidden(c)) hh->resizeSection(c, scaledWidth(view, c, hh->sectionSize(c), ratio));
     }
+    // VVG_MIN_ROW_PX: the self-test's stand-in for a style whose header
+    // sections have a larger minimum height (Breeze: 30 px).
+    static int testMinRowPx() {
+        static const int px = [] {
+            const char* e = std::getenv("VVG_MIN_ROW_PX");
+            return e ? std::max(0, std::atoi(e)) : 0;
+        }();
+        return px;
+    }
     // A table's fonts, row height and row cap at the zoom level. `rescale`:
     // its columns were sized under the previous font and follow the change.
     void styleTable(TableView* view, ArrowTableModel* model, bool rescale) {
@@ -1484,14 +1517,22 @@ private:
             setZoomedFont(w);
         // Rows are the font's height plus a margin, unless the style sets a
         // taller minimum (Breeze: 30 px), which setDefaultSectionSize does not
-        // go below. The cap keeps rows × that height under Qt's int pixel
+        // go below. Compact rows (ui/rowSpacing) have a smaller margin and
+        // that minimum lowered to them; roomy ones are 1.3 times the normal
+        // height. The cap keeps rows × that height under Qt's int pixel
         // range: lowered before the rows grow, raised after they shrink.
         QHeaderView* vh = view->verticalHeader();
-        const int want = view->fontMetrics().height() + 6;
+        const int fh = view->fontMetrics().height();
+        const bool compact = rowSpacing_ == QLatin1String("compact");
+        const int minPx = compact ? fh + 2 : testMinRowPx() > 0 ? testMinRowPx() : -1;
+        // QHeaderView's own minimum for a header that was given none.
+        const int floor = minPx >= 0 ? minPx
+            : vh->fontMetrics().height() + 2 * vh->style()->pixelMetric(QStyle::PM_HeaderMargin, nullptr, vh);
+        const int want = compact ? fh + 2
+            : rowSpacing_ == QLatin1String("roomy") ? (int)std::lround(1.3 * std::max(fh + 6, floor)) : fh + 6;
         const auto capFor = [](int rowPx) { return (int64_t)std::numeric_limits<int>::max() / rowPx - 1; };
-        if (model)
-            model->setMaxViewRows(std::min(model->maxViewRows(), capFor(std::max(want, vh->minimumSectionSize()))));
-        view->setRowHeight(want);
+        if (model) model->setMaxViewRows(std::min(model->maxViewRows(), capFor(std::max(want, floor))));
+        view->setRowHeight(want, minPx);
         if (model) model->setMaxViewRows(capFor(std::max(vh->defaultSectionSize(), vh->minimumSectionSize())));
         const double after = digitAdvance(view);
         if (rescale && before > 0 && after != before) scaleColumnWidths(view, model, after / before);
@@ -1516,9 +1557,9 @@ private:
         for (QWidget* w : std::initializer_list<QWidget*>{detail_, colPanel_, filePanel_})
             if (w) setZoomedFont(w);
         detail_->verticalHeader()->setDefaultSectionSize(
-            zoom_ == 100 ? detailRowPx_
-                         : std::max((int)std::lround(detailRowPx_ * zoom_ / 100.0),
-                                    detail_->fontMetrics().height() + 6));
+            plainDataFont() ? detailRowPx_
+                            : std::max((int)std::lround(detailRowPx_ * zoom_ / 100.0),
+                                       detail_->fontMetrics().height() + 6));
     }
     void applyDataFont() {
         for (size_t i = 0; i < views_.size(); ++i)
@@ -1739,11 +1780,11 @@ private:
         // Smooth (per-pixel) scrolling in both directions; off = Qt's default
         // per-item stepping, which keeps the leftmost column / top row aligned
         // to the edge. Saved in vvg's settings (key smoothScroll).
-        QAction* smooth = makeAction(tr("&Smooth Scrolling"), {},
+        smoothAct_ = makeAction(tr("&Smooth Scrolling"), {},
             tr("Scroll by pixels; off steps whole columns and rows"));
-        smooth->setCheckable(true);
-        smooth->setChecked(smoothScroll_);
-        connect(smooth, &QAction::toggled, this, [this](bool on) {
+        smoothAct_->setCheckable(true);
+        smoothAct_->setChecked(smoothScroll_);
+        connect(smoothAct_, &QAction::toggled, this, [this](bool on) {
             smoothScroll_ = on;
             saveSetting(QStringLiteral("smoothScroll"), on);
             for (auto* v : views_) if (v) applyScrollMode(v);
@@ -1764,9 +1805,11 @@ private:
             tr("Read the next rows of a large file into memory; vvg stops at a limit so that scrolling cannot fill it"),
             [this] { loadMoreRows(); });
         loadMoreAct_->setEnabled(false);
-        QAction* limitsAct = makeAction(tr("&Memory Limits…"), {},
-            tr("How many rows a large file loads as you scroll, and when a sort, filter or find asks first"),
-            [this] { editMemoryLimits(); });
+        settingsAct_ = makeAction(tr("&Settings…"), QKeySequence(QStringLiteral("Ctrl+,")),
+            tr("The font, zoom and row spacing of the data, how numbers are grouped, column widths, "
+               "changed files and the memory limits"),
+            [this] { openSettings(); });
+        settingsAct_->setMenuRole(QAction::PreferencesRole);
         reloadAct_ = makeAction(tr("&Reload"), QKeySequence(Qt::Key_F5),
             tr("Read the current tab's file again; each tab keeps its filter, sort and columns"),
             [this] {
@@ -1866,6 +1909,8 @@ private:
         edit->addAction(findNext);
         edit->addAction(findPrev);
         edit->addAction(backToTable);
+        edit->addSeparator();
+        edit->addAction(settingsAct_);
 
         auto* view = menuBar()->addMenu(tr("&View"));
         view->setToolTipsVisible(true);
@@ -1877,7 +1922,6 @@ private:
         view->addSeparator();
         view->addAction(reloadAct_);
         view->addAction(loadMoreAct_);
-        view->addAction(limitsAct);
         view->addSeparator();
         columnsMenu_ = view->addMenu(tr("&Columns"));
         refreshColumnsMenu();
@@ -1903,7 +1947,7 @@ private:
         view->addSeparator();
         view->addAction(detailsAct_);
         view->addAction(typesAct_);
-        view->addAction(smooth);
+        view->addAction(smoothAct_);
         view->addAction(restoreSessionAct_);
         view->addSeparator();
         view->addAction(zoomInAct_);
@@ -1944,6 +1988,7 @@ private:
         appMenu_->addSeparator();
         appMenu_->addMenu(edit);
         appMenu_->addMenu(view);
+        appMenu_->addAction(settingsAct_);
         appMenu_->addSeparator();
         appMenu_->addMenu(help);
         appMenu_->addSeparator();
@@ -2278,9 +2323,11 @@ private:
         if (!watcher_->files().contains(f->path) && !watcher_->directories().contains(f->path))
             watcher_->addPath(f->path);
     }
-    // Compare every watched file with its stamp; a changed one gets the bar.
+    // Compare every watched file with its stamp; a changed one gets the bar,
+    // or (files/reloadChanged) is read again.
     void checkChangedFiles() {
         bool any = false;
+        QList<int> reload;
         for (const OpenFile& f : files_) {
             auto it = stamps_.find(f.id);
             if (it == stamps_.end()) continue;
@@ -2290,9 +2337,37 @@ private:
                 !watcher_->directories().contains(f.path))
                 watcher_->addPath(f.path);
             if (now.size == it->size && now.mtime == it->mtime) continue;
+            // Read again once per state of the file: a read that failed (a
+            // file half written) is tried when the file changes once more.
+            const auto tried = reloadTried_.constFind(f.id);
+            if (reloadChanged_ && !f.jsonTree && now.size >= 0 &&
+                (tried == reloadTried_.cend() || tried->size != now.size || tried->mtime != now.mtime)) {
+                reload << f.id;
+                continue;
+            }
             if (!changedFiles_.contains(f.id)) { changedFiles_.insert(f.id); any = true; }
         }
         if (any) syncFileControls();
+        if (!reload.isEmpty()) QTimer::singleShot(0, this, [this, reload] { reloadChangedFiles(reload); });
+    }
+    // Reload each of `ids` that still differs from its stamp. One that cannot
+    // be read gets the bar.
+    void reloadChangedFiles(const QList<int>& ids) {
+        // A dialog may be asking about a tab that a reload replaces: these
+        // files are found again at the next check (the window's activation).
+        if (QApplication::activeModalWidget()) return;
+        bool bar = false;
+        for (int id : ids) {
+            const OpenFile* f = fileById(id);
+            const auto it = stamps_.constFind(id);
+            if (!f || it == stamps_.cend()) continue;
+            const FileStamp now = statFile(f->path);
+            if (now.size == it->size && now.mtime == it->mtime) continue;   // reloaded meanwhile
+            reloadTried_[id] = now;
+            if (reloadFile(id)) reloadTried_.remove(id);
+            else if (!changedFiles_.contains(id)) { changedFiles_.insert(id); bar = true; }
+        }
+        if (bar) syncFileControls();
     }
     // Ignore: no bar until the file changes again.
     void ignoreChange(int id) {
@@ -2936,7 +3011,7 @@ private:
                "memory until the tab is closed, and a large file can take minutes and more memory "
                "than the computer has. To look at a place in an indexed BAM, CRAM or VCF, a region "
                "is faster.\n\nvvg asks above %L1 rows or, while a file's row count is not known, "
-               "above a %2 file (View \u25b8 Memory Limits…).")
+               "above a %2 file (Edit \u25b8 Settings… \u25b8 Memory).")
                 .arg(passRows_)
                 .arg(QLocale().formattedDataSize(passBytes_, 1, QLocale::DataSizeTraditionalFormat)));
         QPushButton* go = box.addButton(tr("Continue"), QMessageBox::AcceptRole);
@@ -2949,45 +3024,8 @@ private:
         return box.clickedButton() == go;
     }
 
-    // View ▸ Memory Limits…: the load budget and the full-pass limits.
-    bool editMemoryLimits() {
-        QDialog dlg(this);
-        dlg.setWindowTitle(tr("Memory Limits"));
-        auto* form = new QFormLayout;
-        const qint64 MiB = 1 << 20;
-        auto* load = new QSpinBox(&dlg);
-        load->setRange(16, 1 << 24);
-        load->setSingleStep(256);
-        load->setSuffix(tr(" MiB"));
-        load->setValue((int)std::min<qint64>(loadBudget_ / MiB, 1 << 24));
-        load->setToolTip(tr("A file read front to back keeps the rows read as the table scrolls; "
-                            "past this much vvg stops and offers Load More"));
-        auto* rows = new QSpinBox(&dlg);
-        rows->setRange(1000, std::numeric_limits<int>::max());
-        rows->setSingleStep(1'000'000);
-        rows->setGroupSeparatorShown(true);
-        rows->setValue((int)std::min<qint64>(passRows_, std::numeric_limits<int>::max()));
-        auto* bytes = new QSpinBox(&dlg);
-        bytes->setRange(1, 1 << 24);
-        bytes->setSingleStep(256);
-        bytes->setSuffix(tr(" MiB"));
-        bytes->setValue((int)std::min<qint64>(std::max<qint64>(passBytes_ / MiB, 1), 1 << 24));
-        form->addRow(tr("Rows read as the table scrolls, up to:"), load);
-        auto* note = new QLabel(tr("A sort, filter or find reads every row. Ask first above:"), &dlg);
-        note->setWordWrap(true);
-        form->addRow(note);
-        form->addRow(tr("Rows:"), rows);
-        form->addRow(tr("File size, while its rows are not counted:"), bytes);
-        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
-        connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-        connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-        auto* lay = new QVBoxLayout(&dlg);
-        lay->addLayout(form);
-        lay->addWidget(buttons);
-        if (dlg.exec() != QDialog::Accepted) return false;
-        setMemoryLimits(load->value() * MiB, rows->value(), bytes->value() * MiB);
-        return true;
-    }
+    // Settings ▸ Memory, opened at the first limit. True: a limit changed.
+    bool editMemoryLimits() { return openSettings(/*atMemory=*/true); }
     void setMemoryLimits(qint64 load, qint64 rows, qint64 bytes) {
         loadBudget_ = load;
         passRows_ = statsAutoRows_ = rows;
@@ -2997,6 +3035,99 @@ private:
         saveSetting(QStringLiteral("limits/passBytes"), bytes);
         for (auto* m : models_) if (m) m->setLoadBudget(std::max<qint64>(load, m->loadedBytes()));
         syncFileControls();
+    }
+
+    // ── Settings (Edit ▸ Settings…, Ctrl+,) ─────────────────────────────────
+    // What the dialog shows: the window's state, each value under the key it
+    // is saved with (UiSettings).
+    UiSettings currentSettings() const {
+        UiSettings s;
+        s.font = fontChoice_;
+        s.zoom = zoom_;
+        s.rowSpacing = rowSpacing_;
+        s.alternatingRows = alternatingRows_;
+        s.columnTypes = showTypes_;
+        s.menuBar = showMenuBarAct_->isChecked();
+        s.smoothScroll = smoothScroll_;
+        s.digitGrouping = digitGrouping_;
+        s.maxColumnChars = maxColumnChars_;
+        s.restoreSession = restoreSession_;
+        s.reloadChanged = reloadChanged_;
+        s.loadBytes = loadBudget_;
+        s.passRows = passRows_;
+        s.passBytes = passBytes_;
+        return s;
+    }
+    static UiSettings defaultSettings() {
+        UiSettings s;
+        s.loadBytes = ArrowTableModel::kDefaultLoadBudget;
+        s.passRows = ArrowTableModel::kDefaultPassRows;
+        s.passBytes = ArrowTableModel::kDefaultPassBytes;
+        return s;
+    }
+    static char separatorFor(const QString& grouping) {
+        return grouping == QLatin1String("comma") ? ',' : grouping == QLatin1String("none") ? '\0' : '_';
+    }
+    // Apply and save what differs from the window's state. The toggles that
+    // are commands too (View ▸ Column Types, …) go through their actions.
+    void applySettings(const UiSettings& s) {
+        const UiSettings was = currentSettings();
+        const bool restyle = s.font != was.font || s.rowSpacing != was.rowSpacing;
+        if (s.font != was.font) {
+            fontChoice_ = s.font;
+            saveSetting(QStringLiteral("ui/font"), s.font);
+        }
+        if (s.rowSpacing != was.rowSpacing) {
+            rowSpacing_ = s.rowSpacing;
+            saveSetting(QStringLiteral("ui/rowSpacing"), s.rowSpacing);
+        }
+        if (s.zoom != was.zoom) setZoom(s.zoom);       // restyles every view
+        else if (restyle) applyDataFont();
+        if (s.alternatingRows != was.alternatingRows) {
+            alternatingRows_ = s.alternatingRows;
+            saveSetting(QStringLiteral("ui/alternatingRows"), s.alternatingRows);
+            for (QTableView* v : views_) {
+                if (!v) continue;
+                v->setAlternatingRowColors(alternatingRows_);
+                if (auto* tv = qobject_cast<TableView*>(v)) tv->frozenView()->setAlternatingRowColors(alternatingRows_);
+            }
+            for (auto& [page, jt] : jsonTabs_) jt->view->setAlternatingRowColors(alternatingRows_);
+        }
+        if (s.columnTypes != was.columnTypes) typesAct_->setChecked(s.columnTypes);
+        if (s.menuBar != was.menuBar && showMenuBarAct_->isEnabled()) showMenuBarAct_->setChecked(s.menuBar);
+        if (s.smoothScroll != was.smoothScroll) smoothAct_->setChecked(s.smoothScroll);
+        if (s.restoreSession != was.restoreSession) restoreSessionAct_->setChecked(s.restoreSession);
+        if (s.digitGrouping != was.digitGrouping) {
+            digitGrouping_ = s.digitGrouping;
+            saveSetting(QStringLiteral("cells/digitGrouping"), s.digitGrouping);
+            set_digit_separator(separatorFor(digitGrouping_));
+            for (auto* m : models_) if (m) m->refreshText();
+            detailRow_ = -1;                           // the Row page shows the cells' text
+            if (auto* v = activeView()) updateDetail(v->selectionModel()->currentIndex());
+        }
+        if (s.maxColumnChars != was.maxColumnChars) {
+            maxColumnChars_ = s.maxColumnChars;
+            saveSetting(QStringLiteral("cells/maxColumnChars"), s.maxColumnChars);
+        }
+        if (s.reloadChanged != was.reloadChanged) {
+            reloadChanged_ = s.reloadChanged;
+            saveSetting(QStringLiteral("files/reloadChanged"), s.reloadChanged);
+            reloadTried_.clear();
+        }
+        if (s.loadBytes != was.loadBytes || s.passRows != was.passRows || s.passBytes != was.passBytes)
+            setMemoryLimits(s.loadBytes, s.passRows, s.passBytes);
+    }
+    // The dialog, modal; each change is applied as it is made. True: a
+    // memory limit changed while it was open.
+    bool openSettings(bool atMemory = false) {
+        const UiSettings before = currentSettings();
+        SettingsDialog dlg(before, defaultSettings(), menuBar()->isNativeMenuBar(), this);
+        connect(&dlg, &SettingsDialog::changed, this, [this](const UiSettings& s) { applySettings(s); });
+        if (atMemory) dlg.focusMemory();
+        dlg.exec();
+        const UiSettings now = currentSettings();
+        return now.loadBytes != before.loadBytes || now.passRows != before.passRows ||
+               now.passBytes != before.passBytes;
     }
 
     // The cursor column; while a job has the model blank, the column the
@@ -4981,7 +5112,7 @@ private:
         jt->model->setParent(view);
         view->setModel(jt->model);
         view->setUniformRowHeights(true);
-        view->setAlternatingRowColors(true);
+        view->setAlternatingRowColors(alternatingRows_);
         view->setEditTriggers(QAbstractItemView::NoEditTriggers);
         view->setContextMenuPolicy(Qt::CustomContextMenu);
         view->header()->setStretchLastSection(false);
@@ -5285,6 +5416,16 @@ private:
     QAction*     zoomResetAct_   = nullptr;
     int          zoom_           = 100;   // percent, one of kZoomSteps
     int          wheelZoom_      = 0;     // Ctrl+wheel angle not yet a whole notch
+    // Edit ▸ Settings… (UiSettings names the keys and the values).
+    QString      fontChoice_     = QStringLiteral("system");
+    QString      rowSpacing_     = QStringLiteral("normal");
+    bool         alternatingRows_ = true;
+    QString      digitGrouping_  = QStringLiteral("underscore");
+    int          maxColumnChars_ = 50;
+    bool         reloadChanged_  = false;
+    QHash<int, FileStamp> reloadTried_;   // file id → its state at a reload that failed
+    QAction*     smoothAct_      = nullptr;
+    QAction*     settingsAct_    = nullptr;
     int          detailRowPx_    = 30;    // the Row page's row height at 100%
     // view -> column (-1: the default width) -> (width given, its exact value)
     QHash<QObject*, QHash<int, QPair<int, double>>> zoomWidths_;
@@ -5439,6 +5580,123 @@ public:
                                Qt::ControlModifier, Qt::NoScrollPhase, false);
                 if (auto* v = activeView()) QCoreApplication::sendEvent(v->viewport(), &we);
             } else setZoom(step.toInt());
+            report(step);
+        }
+    }
+    // Self-test (VVG_SETTINGS="ui/rowSpacing=compact;cell=Start;dialog;…"):
+    // each step is one of
+    //   <key>=<value>          a setting, through applySettings()
+    //   cell=<column>          the column whose second cell the lines report
+    //   dialog                 build the Settings dialog and print its controls
+    //   dialog:<control>=<v>   change one of its controls (its object name)
+    //   reset                  the dialog's Restore Defaults button
+    //   widths                 View ▸ Reset Column Widths
+    //   write=<file>=<source>  write <source>'s bytes over <file>, then look
+    //                          for changed files
+    //   show                   nothing
+    // After each: what follows the settings on the active tab.
+    void settingsForTest(const QString& steps) {
+        QString cellCol;
+        auto report = [this, &cellCol](const QString& step) {
+            waitIdleForTest();
+            QString line = QStringLiteral("settings %1:").arg(step);
+            auto* v = qobject_cast<TableView*>(activeView());
+            auto* m = activeModel();
+            if (v && m) {
+                const double ch = std::max(1, v->fontMetrics().horizontalAdvance(QLatin1Char('0')));
+                QStringList w;
+                for (int c = 0; c < m->columnCount() && c < 12; ++c)
+                    w << QString::number(v->horizontalHeader()->sectionSize(c) / ch, 'f', 0);
+                const bool fixed = v->font().family() ==
+                                   QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
+                line += QStringLiteral(" row_px=%1 frozen_row_px=%2 font_h=%3 own_font=%4 fixed_family=%5 "
+                                       "family=%6 alt=%7 rows=%8")
+                    .arg(v->verticalHeader()->defaultSectionSize())
+                    .arg(v->frozenView()->verticalHeader()->defaultSectionSize())
+                    .arg(v->fontMetrics().height())
+                    .arg(v->testAttribute(Qt::WA_SetFont) && v->font() != QApplication::font(v) ? 1 : 0)
+                    .arg(fixed ? 1 : 0).arg(v->font().family())
+                    .arg(v->alternatingRowColors() ? 1 : 0)
+                    .arg(m->rowCount());
+                line += QStringLiteral(" widths=%1").arg(w.join(QLatin1Char(',')));
+                int col = -1;
+                for (int c = 0; c < m->displayColumnCount(); ++c)
+                    if (m->columnName(c) == cellCol) col = c;
+                if (col >= 0 && m->rowCount() > 1) {
+                    const QModelIndex idx = m->index(1, col);
+                    line += QStringLiteral(" cell='%1' raw='%2'")
+                        .arg(idx.data(Qt::DisplayRole).toString(),
+                             idx.data(ArrowTableModel::RawTextRole).toString());
+                    v->selectionModel()->setCurrentIndex(idx, QItemSelectionModel::ClearAndSelect);
+                    QCoreApplication::processEvents();
+                    for (int r = 0; r < detail_->rowCount(); ++r)
+                        if (detail_->item(r, 0) && detail_->item(r, 0)->text() == cellCol && detail_->item(r, 1))
+                            line += QStringLiteral(" row_page='%1'").arg(detail_->item(r, 1)->text());
+                }
+            } else if (JsonTab* jt = activeJsonTab()) {
+                line += QStringLiteral(" tree_alt=%1 tree_family=%2")
+                    .arg(jt->view->alternatingRowColors() ? 1 : 0).arg(jt->view->font().family());
+            }
+            const OpenFile* f = activeFile();
+            line += QStringLiteral(" bar=%1 smooth=%2 types=%3 menubar=%4 load=%5 pass_rows=%6 sep=%7")
+                .arg(f && changedFiles_.contains(f->id) ? 1 : 0).arg(smoothScroll_ ? 1 : 0)
+                .arg(showTypes_ ? 1 : 0).arg(menuBar()->isVisibleTo(this) ? 1 : 0)
+                .arg(loadBudget_).arg(passRows_)
+                .arg(digit_separator() ? QString(QLatin1Char(digit_separator())) : QStringLiteral("none"));
+            std::printf("%s\n", line.toUtf8().constData());
+        };
+        // One control of the dialog set as a user would: a combo box by its
+        // item's value, a check box by true / false, a number box by a number.
+        auto setControl = [](SettingsDialog& dlg, const QString& name, const QString& value) {
+            QWidget* w = dlg.findChild<QWidget*>(name);
+            if (auto* cb = qobject_cast<QFontComboBox*>(w)) cb->setCurrentFont(QFont(value));
+            else if (auto* cb = qobject_cast<QComboBox*>(w)) {
+                int at = cb->findData(value);
+                if (at < 0) at = cb->findData(value.toInt());
+                if (at < 0) return false;
+                cb->setCurrentIndex(at);
+            } else if (auto* ck = qobject_cast<QCheckBox*>(w)) ck->setChecked(value == QLatin1String("true"));
+            else if (auto* sp = qobject_cast<QSpinBox*>(w)) sp->setValue(value.toInt());
+            else return false;
+            return true;
+        };
+        report(QStringLiteral("start"));
+        for (const QString& step : steps.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+            const QString key = step.section(QLatin1Char('='), 0, 0);
+            const QString value = step.section(QLatin1Char('='), 1);
+            if (key == QLatin1String("cell")) cellCol = value;
+            else if (step == QLatin1String("show")) {}
+            else if (step == QLatin1String("widths")) resetColumnWidths();
+            else if (key == QLatin1String("write")) {
+                QFile src(value.section(QLatin1Char('='), 1)), dst(value.section(QLatin1Char('='), 0, 0));
+                if (src.open(QIODevice::ReadOnly) && dst.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    dst.write(src.readAll());
+                    dst.close();
+                }
+                checkChangedFiles();
+                QCoreApplication::processEvents();
+            } else if (step == QLatin1String("dialog") || step == QLatin1String("reset") ||
+                       step.startsWith(QLatin1String("dialog:"))) {
+                SettingsDialog dlg(currentSettings(), defaultSettings(), menuBar()->isNativeMenuBar(), this);
+                int changes = 0;
+                connect(&dlg, &SettingsDialog::changed, this, [this, &changes](const UiSettings& s) {
+                    ++changes;
+                    applySettings(s);
+                });
+                bool found = true;
+                if (step == QLatin1String("reset")) {
+                    if (auto* bb = dlg.findChild<QDialogButtonBox*>())
+                        bb->button(QDialogButtonBox::RestoreDefaults)->click();
+                } else if (step != QLatin1String("dialog")) {
+                    found = setControl(dlg, key.mid(7), value);
+                }
+                std::printf("settings dialog: found=%d changes=%d same=%d %s\n", found ? 1 : 0, changes,
+                            dlg.shown() == currentSettings() ? 1 : 0, dlg.shown().toText().toUtf8().constData());
+            } else {
+                UiSettings s = currentSettings();
+                if (s.set(key, value)) applySettings(s);
+                else std::printf("settings %s: not a setting\n", step.toUtf8().constData());
+            }
             report(step);
         }
     }
@@ -6237,6 +6495,10 @@ int main(int argc, char** argv) {
         // Optional zoom check: VVG_ZOOM="in,in,out,reset" (zoomForTest).
         if (const char* zm = std::getenv("VVG_ZOOM"); zm && *zm)
             win.zoomForTest(QString::fromLocal8Bit(zm));
+        // Optional settings check: VVG_SETTINGS="<key>=<value>;dialog;…"
+        // (settingsForTest).
+        if (const char* se = std::getenv("VVG_SETTINGS"); se && *se)
+            win.settingsForTest(QString::fromUtf8(se));
         // Optional width check: VVG_COLWIDTHS=1 (the active tab's columns).
         if (const char* cw = std::getenv("VVG_COLWIDTHS"); cw && *cw && *cw != '0')
             std::printf("colwidths %s\n", win.colWidthsForTest().toUtf8().constData());

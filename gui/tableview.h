@@ -23,9 +23,10 @@ public:
     // its header's clicks and menus.
     QTableView* frozenView() const { return overlay_; }
     QList<int>  frozenLogical() const { return cols_; }   // the frozen columns
-    // Every row `px` high (or the style's minimum), in this view and over
-    // the frozen columns; the row at the top stays there.
-    void setRowHeight(int px);
+    // Every row `px` high, in this view and over the frozen columns; the row
+    // at the top stays there. No row is lower than `minPx`; -1 leaves that
+    // minimum to the style (Breeze: 30 px), which follows the font.
+    void setRowHeight(int px, int minPx = -1);
     // The width of every column not sized on its own (the header's default
     // section size), without one signal per column.
     void setDefaultColumnWidth(int px);

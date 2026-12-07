@@ -585,6 +585,56 @@ jobs:
           grep -qx 'zoom=150' "$zc/vv/vvg.conf"
           XDG_CONFIG_HOME="$zc" VVG_WINTEST=1 VVG_ZOOM=reset ./build-gui/gui/vvg tests/data/tiny.sto \
             | grep -q '^zoom step=start level=150 cell_pt='
+          # Edit ▸ Settings… (Ctrl+,): a value is applied as it is set and saved
+          # under its key. Row spacing (compact < normal < roomy; the frozen
+          # columns' rows the same), the digit group separator in the cells
+          # and on the Row page but not in the text Copy takes, the font of
+          # the data views, the row shading.
+          sc="$RUNNER_TEMP/vvgcfg-settings"; rm -rf "$sc"
+          out=$(XDG_CONFIG_HOME="$sc" VVG_WINTEST=1 VVG_SETTINGS='cell=Start;ui/rowSpacing=compact;ui/rowSpacing=roomy;ui/rowSpacing=normal;cells/digitGrouping=comma;cells/digitGrouping=none;ui/font=fixed;ui/alternatingRows=false' ./build-gui/gui/vvg tests/data/tiny.parquet | grep '^settings ')
+          echo "$out"
+          sf() { sed -n "$1p" <<<"$out" | tr ' ' '\n' | sed -n "s/^$2=//p"; }
+          test "$(sf 3 row_px)" -lt "$(sf 2 row_px)" && test "$(sf 4 row_px)" -gt "$(sf 2 row_px)"
+          test "$(sf 5 row_px)" -eq "$(sf 2 row_px)" && test "$(sf 3 frozen_row_px)" -eq "$(sf 3 row_px)"
+          grep -q "^settings cell=Start: .* own_font=0 fixed_family=0 .* alt=1 .* cell='1_100' raw='1100' row_page='1_100' .* sep=_$" <<<"$out"
+          grep -q "^settings cells/digitGrouping=comma: .* cell='1,100' raw='1100' row_page='1,100' .* sep=,$" <<<"$out"
+          grep -q "^settings cells/digitGrouping=none: .* cell='1100' raw='1100' row_page='1100' .* sep=none$" <<<"$out"
+          grep -q "^settings ui/font=fixed: .* own_font=1 fixed_family=1 .* alt=1 " <<<"$out"
+          grep -q "^settings ui/alternatingRows=false: .* alt=0 " <<<"$out"
+          # Saved, and read at the next start. The dialog shows the window's
+          # settings; a control changed in it is applied at once, and Restore
+          # Defaults gives the defaults back.
+          for kv in 'rowSpacing=normal' 'alternatingRows=false' 'font=fixed' 'digitGrouping=none'; do
+            grep -qx "$kv" "$sc/vv/vvg.conf"
+          done
+          out=$(XDG_CONFIG_HOME="$sc" VVG_WINTEST=1 VVG_SETTINGS='cell=Start;dialog;dialog:rowSpacing=compact;dialog:loadBytes=64;dialog:zoom=125;reset' ./build-gui/gui/vvg tests/data/tiny.parquet | grep '^settings ')
+          echo "$out"
+          grep -q "^settings cell=Start: .* fixed_family=1 .* alt=0 .* cell='1100' .* sep=none$" <<<"$out"
+          grep -qx 'settings dialog: found=1 changes=0 same=1 ui/font=fixed;ui/zoom=100;ui/rowSpacing=normal;ui/alternatingRows=false;ui/showColumnTypes=true;ui/showMenuBar=false;smoothScroll=true;cells/digitGrouping=none;cells/maxColumnChars=50;ui/restoreSession=true;files/reloadChanged=false;limits/loadBytes=1073741824;limits/passRows=10000000;limits/passBytes=1073741824' <<<"$out"
+          grep -q '^settings dialog: found=1 changes=1 same=1 .*;ui/zoom=100;ui/rowSpacing=compact;' <<<"$out"
+          grep -q '^settings dialog:loadBytes=64: .* load=67108864 ' <<<"$out"
+          grep -q '^settings dialog: found=1 changes=1 same=1 .*;ui/zoom=125;.*;limits/loadBytes=67108864;' <<<"$out"
+          grep -qx 'settings dialog: found=1 changes=1 same=1 ui/font=system;ui/zoom=100;ui/rowSpacing=normal;ui/alternatingRows=true;ui/showColumnTypes=true;ui/showMenuBar=false;smoothScroll=true;cells/digitGrouping=underscore;cells/maxColumnChars=50;ui/restoreSession=true;files/reloadChanged=false;limits/loadBytes=1073741824;limits/passRows=10000000;limits/passBytes=1073741824' <<<"$out"
+          grep -q "^settings reset: .* own_font=0 fixed_family=0 .* alt=1 .* cell='1_100' .* load=1073741824 .* sep=_$" <<<"$out"
+          # cells/maxColumnChars: the widest a column is made when its tab
+          # opens (50 characters, with the cell's margins) and by View ▸ Reset
+          # Column Widths.
+          { printf 'id\ttext\n'; for i in 1 2 3 4 5 6; do printf '%s\t%s\n' "$i" "$(printf 'lorem ipsum dolor sit amet %.0s' 1 2 3 4 5 6)"; done; } > "$RUNNER_TEMP/longtext.tsv"
+          out=$(XDG_CONFIG_HOME="$sc" VVG_WINTEST=1 VVG_SETTINGS='cells/maxColumnChars=20;widths' ./build-gui/gui/vvg "$RUNNER_TEMP/longtext.tsv" | grep '^settings ')
+          echo "$out"
+          sw() { sed -n "$1p" <<<"$out" | sed -n 's/.* widths=[0-9]*,\([0-9]*\) .*/\1/p'; }
+          test "$(sw 1)" -ge 51 && test "$(sw 1)" -le 53 && test "$(sw 2)" -eq "$(sw 1)"
+          test "$(sw 3)" -ge 21 && test "$(sw 3)" -le 23
+          out=$(XDG_CONFIG_HOME="$sc" VVG_WINTEST=1 VVG_SETTINGS=show ./build-gui/gui/vvg "$RUNNER_TEMP/longtext.tsv" | grep '^settings ')
+          test "$(sw 1)" -ge 21 && test "$(sw 1)" -le 23
+          # files/reloadChanged: a file that changes on disk is read again by
+          # itself; without it the bar offers Reload and the rows stay.
+          cp "$RUNNER_TEMP/longtext.tsv" "$RUNNER_TEMP/watched.tsv"
+          { cat "$RUNNER_TEMP/longtext.tsv"; printf '7\tmore\n'; } > "$RUNNER_TEMP/longtext7.tsv"
+          { cat "$RUNNER_TEMP/longtext7.tsv"; printf '8\tmore\n'; } > "$RUNNER_TEMP/longtext8.tsv"
+          out=$(XDG_CONFIG_HOME="$sc" VVG_WINTEST=1 VVG_SETTINGS="write=$RUNNER_TEMP/watched.tsv=$RUNNER_TEMP/longtext8.tsv;files/reloadChanged=true;write=$RUNNER_TEMP/watched.tsv=$RUNNER_TEMP/longtext7.tsv;write=$RUNNER_TEMP/watched.tsv=$RUNNER_TEMP/longtext8.tsv" ./build-gui/gui/vvg "$RUNNER_TEMP/watched.tsv" | grep '^settings ')
+          echo "$out"
+          test "$(sed -n 's/^settings .* rows=\([0-9]*\) .* bar=\([01]\) .*/\1:\2/p' <<<"$out" | paste -sd, -)" = 6:0,6:1,6:1,7:0,8:0
           # No key is bound to two window shortcuts: Qt treats such a key as
           # ambiguous and runs neither (Ctrl+C was bound to both Edit ▸ Copy and
           # a QShortcut, so it copied nothing).
@@ -602,7 +652,7 @@ jobs:
                    'Alt+Shift+Down -> Then Sort Descending' 'Ctrl+H -> Hide Column' \
                    'Ctrl+P -> Freeze Columns up to Here' 'Ctrl+I -> Column Statistics' \
                    'Ctrl+Shift+A -> Fit Column Width' 'Ctrl+Shift+G -> Go to Column…' \
-                   'F11 -> Full Screen' 'F5 -> Reload' 'Ctrl+R -> Reload'; do
+                   'F11 -> Full Screen' 'F5 -> Reload' 'Ctrl+R -> Reload' 'Ctrl+, -> Settings…'; do
             grep -qxF "shortcut $k" <<<"$out"
           done
           grep -q '^shortcut Ctrl+C -> Copy$' <<<"$out"
@@ -705,7 +755,7 @@ jobs:
             | grep -qx 'stream rows=60000 partial=0 bar=0 blank=0'
           VV_STREAM_BATCH_CAP=1 VVG_WINTEST=1 VVG_STREAM_TEST=1 VVG_STREAM_BUDGET=1 ./build-gui/gui/vvg "$RUNNER_TEMP/r60k.fq" 2>/dev/null \
             | grep -qx 'stream rows=8192 partial=1 bar=1 blank=0 more=4096'
-          # A sort, filter or find over the Memory Limits asks first: "no"
+          # A sort, filter or find over the memory limits asks first: "no"
           # leaves the view, "yes" runs it; a view state (session, Reload)
           # skips it unasked. Under the limits nothing asks.
           for f in tests/data/tiny.bam "$RUNNER_TEMP/r60k.fq"; do
@@ -883,6 +933,8 @@ jobs:
           out=$(XDG_CONFIG_HOME="$RUNNER_TEMP/vvgcfg-menus" VVG_WINTEST=1 VVG_MENU_DUMP=1 ./build-gui/gui/vvg tests/data/tiny.parquet)
           echo "$out"
           grep -qx 'menubar_visible=0' <<<"$out"
+          grep -qx 'menubar Edit/Settings…' <<<"$out" && grep -qx 'appmenu Settings…' <<<"$out"
+          ! grep -q 'Memory Limits' <<<"$out"
           diff <(sed -n 's|^menubar .*/||p; s|^menubar ||p' <<<"$out" | sort -u) \
                <(sed -n 's|^appmenu .*/||p; s|^appmenu ||p' <<<"$out" | sort -u)
           mkdir -p "$RUNNER_TEMP/vvgcfg-menus/vv"
@@ -1018,7 +1070,7 @@ jobs:
               out=$(./build-gui/gui/kde/vvplugintest --props build-gui/gui/kde/vvproperties.so tests/data/tiny.parquet)
               echo "$out"
               grep -qx 'format=File Parquet Columns physical=1' <<<"$out"
-              # Over vvg's Memory Limits a header click does not sort in a
+              # Over vvg's memory limits a header click does not sort in a
               # host's window; the pane says why.
               lim="$RUNNER_TEMP/vvgcfg-limits"; mkdir -p "$lim/vv"
               printf '[limits]\npassRows=1\npassBytes=1\n' > "$lim/vv/vvg.conf"
@@ -1357,6 +1409,23 @@ jobs:
           test "$(zf 7 row_px)" -gt "$(zf 1 row_px)" && test "$(zf 7 frozen_row_px)" -eq "$(zf 7 row_px)"
           test "$(zf 7 ruler)" -gt "$(zf 1 ruler)"
           awk -v a="$(zf 1 widths)" -v b="$(zf 7 widths)" 'BEGIN { split(a, x, ","); split(b, y, ","); exit !(y[1] > 1.8 * x[1] && y[1] < 2.2 * x[1]) }'
+          # Edit ▸ Settings… (Ctrl+,): row spacing, the digit group separator in
+          # the cells and on the Row page but not in the text Copy takes, the
+          # font of the data views, the row shading; the dialog shows the
+          # window's settings and Restore Defaults gives the defaults back
+          # (the settings file is the runner's own: the run ends on them).
+          out=$(VVG_WINTEST=1 VVG_SETTINGS='cell=Start;ui/rowSpacing=compact;ui/rowSpacing=roomy;ui/rowSpacing=normal;cells/digitGrouping=comma;ui/font=fixed;ui/alternatingRows=false;dialog;reset' ./build/gui/vvg tests/data/tiny.parquet | grep '^settings ')
+          echo "$out"
+          sf() { sed -n "$1p" <<<"$out" | tr ' ' '\n' | sed -n "s/^$2=//p"; }
+          test "$(sf 3 row_px)" -lt "$(sf 2 row_px)" && test "$(sf 4 row_px)" -gt "$(sf 2 row_px)"
+          test "$(sf 5 row_px)" -eq "$(sf 2 row_px)" && test "$(sf 3 frozen_row_px)" -eq "$(sf 3 row_px)"
+          grep -q "^settings cell=Start: .* fixed_family=0 .* alt=1 .* cell='1_100' raw='1100' row_page='1_100' .* sep=_$" <<<"$out"
+          grep -q "^settings cells/digitGrouping=comma: .* cell='1,100' raw='1100' row_page='1,100' .* sep=,$" <<<"$out"
+          grep -q "^settings ui/font=fixed: .* fixed_family=1 .* alt=1 " <<<"$out"
+          grep -q "^settings ui/alternatingRows=false: .* alt=0 " <<<"$out"
+          grep -q '^settings dialog: found=1 changes=0 same=1 ui/font=fixed;ui/zoom=100;ui/rowSpacing=normal;ui/alternatingRows=false;.*;cells/digitGrouping=comma;cells/maxColumnChars=50;' <<<"$out"
+          grep -q '^settings dialog: found=1 changes=1 same=1 ui/font=system;ui/zoom=100;ui/rowSpacing=normal;ui/alternatingRows=true;.*;cells/digitGrouping=underscore;cells/maxColumnChars=50;' <<<"$out"
+          grep -q "^settings reset: .* fixed_family=0 .* alt=1 .* cell='1_100' .* sep=_$" <<<"$out"
           # The keyboard commands (VVG_RUN triggers each by its name): tabs with
           # Ctrl+Tab / Ctrl+Shift+Tab (wrapping) and Alt+<n> (9: the last tab;
           # a number past the tabs: nothing).

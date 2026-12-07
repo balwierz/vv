@@ -1,7 +1,7 @@
 // Column widths at open: each column sized to its content (the 95th
-// percentile of a sample of its cells, capped at 50 characters unless the tab
-// shows its cells in full), the type line counted; bases / qualities columns
-// in their fixed-width font.
+// percentile of a sample of its cells, capped at `maxChars` characters unless
+// the tab shows its cells in full), the type line counted; bases / qualities
+// columns in their fixed-width font.
 #pragma once
 
 #include <QFontMetrics>
@@ -12,8 +12,8 @@ class ArrowTableModel;
 class QTableView;
 
 std::vector<int> planColumnWidths(ArrowTableModel* model, const QFontMetrics& fm,
-                                  const QFontMetrics* typeFm = nullptr);
-void autosizeColumns(QTableView* view, ArrowTableModel* model);
+                                  const QFontMetrics* typeFm = nullptr, int maxChars = 50);
+void autosizeColumns(QTableView* view, ArrowTableModel* model, int maxChars = 50);
 // The width column `c`'s header needs (its name, the type line, the sort arrow).
 int  columnHeaderFloor(ArrowTableModel* model, int c, const QFontMetrics& fm,
                        const QFontMetrics* typeFm);

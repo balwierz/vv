@@ -680,6 +680,12 @@ bool ArrowTableModel::cellMatches(int viewRow, int dispCol) const {
     return hit;
 }
 
+void ArrowTableModel::refreshText() {
+    cellCache_.clear();
+    if (rowCount() > 0 && columnCount() > 0)
+        emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1), {Qt::DisplayRole});
+}
+
 void ArrowTableModel::setMaxViewRows(int64_t n) {
     n = std::clamp<int64_t>(n, 1, kMaxViewRows);
     if (n == maxViewRows_) return;

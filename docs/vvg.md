@@ -98,8 +98,8 @@ Command* goes the other way.
   the rows are not counted yet, on a file over 1 GiB or a remote one, vvg
   asks before it starts (*Continue*, *Cancel*, *Change Limits…*). Canceling
   it lets go of the rows it had read. A restored session, Reload or Reopen
-  Closed Tab does not sort or filter such a file again unasked. *View ▸
-  Memory Limits…* sets the three numbers; the KDE part and Dolphin's Table
+  Closed Tab does not sort or filter such a file again unasked. *Edit ▸
+  Settings…* (Memory) sets the three numbers; the KDE part and Dolphin's Table
   page use the same ones and do not sort or filter above them.
 - **Column types** — each header shows the column's type under its name, in
   a smaller, dimmer italic; *View ▸ Column Types* turns the line off.
@@ -124,6 +124,19 @@ Command* goes the other way.
   *Zoom Out* / *Actual Size*). Rows and column widths follow the text;
   menus, the toolbar and the tab bar keep the desktop's font. The level
   applies to every tab and is kept for the next start.
+- **Settings** — *Edit ▸ Settings…* (*Ctrl+,*) has vvg's preferences on one
+  page; a change applies as it is made, and *Restore Defaults* (*Defaults*
+  on KDE) undoes them all. *Appearance*: the font of the data views (the desktop's, its
+  fixed-width one, or any family), the zoom level, the row spacing (compact,
+  normal, roomy), the shading of every other row, the column types line, the
+  menu bar and smooth scrolling. *Cells*: whole numbers as `1_000_000`,
+  `1,000,000` or `1000000` (copy, export, filters and Find always use the
+  digits alone), and the widest a column is made when its tab opens (50
+  characters; *View ▸ Reset Column Widths* applies a new value to an open
+  tab). *Files*: restoring the session at start, and reading a file again by
+  itself when it changes on disk instead of offering *Reload*. *Memory*: the
+  three limits above. The values are kept in vvg's settings file
+  (`~/.config/vv/vvg.conf` on Linux).
 - **Help** — *Field Reference* (*F1*): how to use vvg, the syntax of the
   Filter, Find and Region boxes, the column types, and what the columns and
   keys of AnnData, VCF (with GATK, dbSNP, ClinVar, gnomAD, VEP / SnpEff

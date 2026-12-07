@@ -70,21 +70,28 @@ void TableView::setDefaultColumnWidth(int px) {
     horizontalHeader()->viewport()->update();
 }
 
-void TableView::setRowHeight(int px) {
+// A header's minimum and default section size, in the order that leaves no
+// section under the minimum: QHeaderView::setMinimumSectionSize resizes each
+// smaller section by itself, one resizeSection() per row.
+static void setSectionHeights(QHeaderView* h, int minPx, int px) {
+    // QHeaderView resizes every section and emits sectionResized for each;
+    // QTableView queues one entry per row from it. Without the signals the
+    // change is one pass over the rows.
+    const QSignalBlocker quiet(h);
+    if (minPx > h->minimumSectionSize()) {
+        h->setDefaultSectionSize(std::max(px, minPx));
+        h->setMinimumSectionSize(minPx);
+    } else {
+        h->setMinimumSectionSize(minPx);
+        h->setDefaultSectionSize(px);
+    }
+}
+
+void TableView::setRowHeight(int px, int minPx) {
     QHeaderView* vh = verticalHeader();
     const int top = rowAt(0);
-    {
-        // QHeaderView resizes every section and emits sectionResized for
-        // each; QTableView queues one entry per row from it. Without the
-        // signals the change is one pass over the rows.
-        const QSignalBlocker quiet(vh);
-        vh->setDefaultSectionSize(px);
-    }
-    overlay_->verticalHeader()->setMinimumSectionSize(vh->minimumSectionSize());
-    {
-        const QSignalBlocker quiet(overlay_->verticalHeader());
-        overlay_->verticalHeader()->setDefaultSectionSize(vh->defaultSectionSize());
-    }
+    setSectionHeights(vh, minPx, px);
+    setSectionHeights(overlay_->verticalHeader(), vh->minimumSectionSize(), vh->defaultSectionSize());
     updateGeometries();
     QMetaObject::invokeMethod(overlay_, "updateGeometries");   // a protected slot
     if (top > 0)

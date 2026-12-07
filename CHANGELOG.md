@@ -22,6 +22,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (*Ctrl+P*), *Fit Column Width* (*Ctrl+Shift+A*), *Column Statistics*
   (*Ctrl+I*). New commands: *Go to Column…* (*Ctrl+Shift+G*), *Show All
   Columns*, *Reset Column Widths*.
+- vvg: *Edit ▸ Settings…* (*Ctrl+,*), one page of preferences applied as
+  they are changed: the font of the data views (the desktop's, its
+  fixed-width one or any family), zoom, row spacing (compact, normal,
+  roomy), row shading, whole numbers as `1_000_000`, `1,000,000` or
+  `1000000`, the widest column when a tab opens (10 to 500 characters),
+  reading a file again by itself when it changes on disk, and the toggles
+  and memory limits that were in the View menu.
+- libvvcore: `set_digit_separator()` sets the character `digits_with_sep()`
+  and the cell formatters group integers with (0: no grouping). The `vv`
+  command line does not change it.
+
+### Changed
+- vvg: *View ▸ Memory Limits…* moved to *Edit ▸ Settings…* (Memory).
 
 ## [1.38.0] - 2026-12-04
 

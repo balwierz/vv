@@ -20,7 +20,7 @@
 // preserved. A windowed tab (ArrowTableModel::columnWindowed) plans only the
 // columns of its window: the others get -1 (see autosizeColumns).
 std::vector<int> planColumnWidths(ArrowTableModel* model, const QFontMetrics& fm,
-                                  const QFontMetrics* typeFm) {
+                                  const QFontMetrics* typeFm, int maxChars) {
     // A summary tab (an AnnData's key / value / about) shows its cells in
     // full, as the CLI table does.
     const bool full = model->tabTraits().cells_in_full;
@@ -38,7 +38,10 @@ std::vector<int> planColumnWidths(ArrowTableModel* model, const QFontMetrics& fm
     const int64_t sample = std::min<int64_t>({nrows, (int64_t)std::clamp(40000 / std::max<int>(1, (int)cols.size()), 64, 2000),
                                               model->loadedPrefixRows()});
 
-    const int c_max = full ? (1 << 20) : 50 * ch + pad;   // 50 characters, in pixels
+    const int c_max = full ? (1 << 20) : maxChars * ch + pad;   // the cap, in pixels
+    // The start of a cell that is measured first: 128 bytes for a cap of 50
+    // characters, more for a wider one.
+    const size_t head = (size_t)std::max(128, 2 * maxChars + 28);
     std::vector<std::vector<int>> samples(cols.size());
     std::vector<int> floors(cols.size());
     for (size_t k = 0; k < cols.size(); ++k) {
@@ -46,13 +49,13 @@ std::vector<int> planColumnWidths(ArrowTableModel* model, const QFontMetrics& fm
         floors[k] = columnHeaderFloor(model, c, fm, typeFm);
         samples[k].reserve((size_t)sample);
         for (int64_t r = 0; r < sample; ++r) {
-            // The first 128 bytes of the cell. When that text was cut and
+            // The first `head` bytes of the cell. When that text was cut and
             // ends within 8 characters of the cap (its ", \u2026)" may stand for
             // less), the whole text is measured: the width is then the same
             // as from the whole text, and a 20,000-character vector is not
             // formatted and measured for a column of 50.
             bool cut = false;
-            QString t = model->cellTextUpTo((int)r, c, 128, &cut);
+            QString t = model->cellTextUpTo((int)r, c, head, &cut);
             if (t.isEmpty()) continue;            // nulls / blanks / unread don't set width
             int w = fm.horizontalAdvance(t) + pad;
             if (cut && w < c_max + 8 * ch) {
@@ -111,14 +114,14 @@ void sizeWindowColumns(QTableView* view, ArrowTableModel* model) {
     if (changed) view->setProperty("vvSized", sized);
 }
 
-void autosizeColumns(QTableView* view, ArrowTableModel* model) {
+void autosizeColumns(QTableView* view, ArrowTableModel* model, int maxChars) {
     auto* th = dynamic_cast<TypedHeaderView*>(view->horizontalHeader());
     const QFontMetrics typeFm(th ? th->typeFont() : view->font());
     std::vector<int> w = planColumnWidths(model, view->fontMetrics(),
-                                          th && th->showTypes() ? &typeFm : nullptr);
+                                          th && th->showTypes() ? &typeFm : nullptr, maxChars);
     QHeaderView* hh = view->horizontalHeader();
     // A column drawn as bases / qualities uses a fixed-width font: sized
-    // by its longest sampled value in that font, up to 50 characters.
+    // by its longest sampled value in that font, up to the cap.
     QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     mono.setPointSizeF(view->font().pointSizeF() > 0 ? view->font().pointSizeF() : mono.pointSizeF());
     const int cw = std::max(1, QFontMetrics(mono).horizontalAdvance(QLatin1Char('A')));
@@ -142,7 +145,8 @@ void autosizeColumns(QTableView* view, ArrowTableModel* model) {
             for (int r = 0; r < rows; ++r)
                 longest = std::max(longest, (int)model->data(model->index(r, c), Qt::DisplayRole).toString().size());
             // An alignment is read across its columns: room for more of it.
-            w[(size_t)c] = std::max(w[(size_t)c], std::min(longest, sd->isAlignment() ? 120 : 50) * cw + 2 * cw);
+            const int most = sd->isAlignment() ? std::max(120, maxChars) : maxChars;
+            w[(size_t)c] = std::max(w[(size_t)c], std::min(longest, most) * cw + 2 * cw);
         }
         hh->resizeSection(c, w[(size_t)c]);
     }

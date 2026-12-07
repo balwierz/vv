@@ -117,7 +117,7 @@ static int report(QWidget* pane) {
     if (!m) { std::printf("no table\n"); return 1; }
     std::printf("rows=%d cols=%d\n", m->rowCount(), m->columnCount());
     // VVPLUGINTEST_SORT=1: click the first header; whether it sorted and
-    // what the pane says (a sort over vvg's Memory Limits is refused).
+    // what the pane says (a sort over vvg's memory limits is refused).
     if (qEnvironmentVariableIsSet("VVPLUGINTEST_SORT")) {
         for (QTableView* v : pane->findChildren<QTableView*>()) {
             if (qstrcmp(v->metaObject()->className(), "TableView") != 0) continue;

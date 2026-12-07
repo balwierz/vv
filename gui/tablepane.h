@@ -48,7 +48,7 @@ private:
     };
     void build(int i);
     void applyFilter();
-    // A sort or filter that would read more than vvg's Memory Limits is not
+    // A sort or filter that would read more than vvg's memory limits is not
     // started here (no question in a host's window): the pane says why.
     bool refuseFullPass(ArrowTableModel* m, const QString& what);
     void onCurrent(int i);

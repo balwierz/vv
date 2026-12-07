@@ -75,6 +75,8 @@ public:
     // says so. Set before a view is attached.
     static constexpr int64_t kMaxViewRows = 2'000'000'000LL;
     void     setMaxViewRows(int64_t n);
+    // The cells' text is formatted again (the digit group separator changed).
+    void     refreshText();
     int64_t  maxViewRows() const { return maxViewRows_; }
     int      columnCount(const QModelIndex& parent = {}) const override;
     QVariant data(const QModelIndex& index, int role) const override;
