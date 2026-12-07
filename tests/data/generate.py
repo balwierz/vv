@@ -2741,20 +2741,33 @@ else:
             for n in names:
                 z.write(Path(src) / n, n)
     anndata.settings.allow_write_nullable_strings = True
-    # Explicit: anndata's default write format moves from Zarr v2 to v3.
-    anndata.settings.zarr_write_format = 2
+    # The Zarr format write_zarr uses, set explicitly. anndata < 0.14 takes
+    # it from its own setting; 0.14 has no such setting and opens the store
+    # in zarr-python's default format.
+    import contextlib
+    @contextlib.contextmanager
+    def _write_zarr_format(fmt):
+        own = getattr(anndata.settings, "zarr_write_format", None)
+        if own is not None:
+            anndata.settings.zarr_write_format = fmt
+        try:
+            with zarr.config.set({"default_zarr_format": fmt}):
+                yield
+        finally:
+            if own is not None:
+                anndata.settings.zarr_write_format = own
     with tempfile.TemporaryDirectory() as tmp:
-        for name in ("tiny", "tiny.csc", "tiny.raw", "tiny.obsp", "tiny.nullstr", "tiny.uns",
-                     "tiny.cattypes", "tiny.sparselayer", "tiny.obsmdf"):
-            d = Path(tmp) / (name + ".zarr")
-            anndata.read_h5ad(HERE / (name + ".h5ad")).write_zarr(d)
-            _zip_store(d, HERE / (name + ".zarr.zip"))
-        anndata.settings.zarr_write_format = 3
-        for name in ("tiny", "tiny.csc", "tiny.raw", "tiny.obsp"):
-            d = Path(tmp) / (name + ".v3.zarr")
-            anndata.read_h5ad(HERE / (name + ".h5ad")).write_zarr(d)
-            _zip_store(d, HERE / (name + ".v3.zarr.zip"))
-        anndata.settings.zarr_write_format = 2
+        with _write_zarr_format(2):
+            for name in ("tiny", "tiny.csc", "tiny.raw", "tiny.obsp", "tiny.nullstr", "tiny.uns",
+                         "tiny.cattypes", "tiny.sparselayer", "tiny.obsmdf"):
+                d = Path(tmp) / (name + ".zarr")
+                anndata.read_h5ad(HERE / (name + ".h5ad")).write_zarr(d)
+                _zip_store(d, HERE / (name + ".zarr.zip"))
+        with _write_zarr_format(3):
+            for name in ("tiny", "tiny.csc", "tiny.raw", "tiny.obsp"):
+                d = Path(tmp) / (name + ".v3.zarr")
+                anndata.read_h5ad(HERE / (name + ".h5ad")).write_zarr(d)
+                _zip_store(d, HERE / (name + ".v3.zarr.zip"))
         # MuData: copy tiny.h5mu's groups, arrays and attributes.
         def _attrs(src, dst):
             for k, v in src.attrs.items():
