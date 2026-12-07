@@ -4,6 +4,7 @@
 
 #include <QHeaderView>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QTimer>
 
 TableView::TableView(QWidget* parent)
@@ -56,6 +57,41 @@ void TableView::setModel(QAbstractItemModel* model) {
 void TableView::setFrozenColumns(int n) {
     frozen_ = std::max(0, n);
     sync();
+}
+
+void TableView::setDefaultColumnWidth(int px) {
+    {
+        const QSignalBlocker quiet(horizontalHeader());
+        horizontalHeader()->setDefaultSectionSize(px);
+    }
+    updateGeometries();
+    if (frozen_) syncTimer_->start();
+    viewport()->update();
+    horizontalHeader()->viewport()->update();
+}
+
+void TableView::setRowHeight(int px) {
+    QHeaderView* vh = verticalHeader();
+    const int top = rowAt(0);
+    {
+        // QHeaderView resizes every section and emits sectionResized for
+        // each; QTableView queues one entry per row from it. Without the
+        // signals the change is one pass over the rows.
+        const QSignalBlocker quiet(vh);
+        vh->setDefaultSectionSize(px);
+    }
+    overlay_->verticalHeader()->setMinimumSectionSize(vh->minimumSectionSize());
+    {
+        const QSignalBlocker quiet(overlay_->verticalHeader());
+        overlay_->verticalHeader()->setDefaultSectionSize(vh->defaultSectionSize());
+    }
+    updateGeometries();
+    QMetaObject::invokeMethod(overlay_, "updateGeometries");   // a protected slot
+    if (top > 0)
+        verticalScrollBar()->setValue(verticalScrollMode() == ScrollPerPixel ? vh->sectionPosition(top) : top);
+    viewport()->update();
+    vh->viewport()->update();
+    overlay_->viewport()->update();
 }
 
 int TableView::frozenWidth() const {

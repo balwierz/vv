@@ -59,8 +59,12 @@ signals:
     void copyCommandRequested();
     void showColumnRequested();
 
+protected:
+    void changeEvent(QEvent* e) override;   // the tables' rows follow the font
+
 private:
     void showTables(bool on);
+    void fitStatsHeight();
     void setTitle(const QString& plain, const QString& suffix = {});
     void renderLocation();
     void contextMenu(QTableWidget* t, const QPoint& pos);

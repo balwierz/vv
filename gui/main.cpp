@@ -90,7 +90,10 @@
 #include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QWheelEvent>
+#include <QBitArray>
 
+#include <cmath>
 #include <functional>
 #include <future>
 #include <map>
@@ -277,6 +280,7 @@ public:
             QSettings st(QStringLiteral("vv"), QStringLiteral("vvg"));
             showTypes_ = st.value(QStringLiteral("ui/showColumnTypes"), true).toBool();
             smoothScroll_ = st.value(QStringLiteral("smoothScroll"), true).toBool();
+            zoom_ = nearestZoom(st.value(QStringLiteral("ui/zoom"), 100).toInt());
             recent_ = st.value(QStringLiteral("recentFiles")).toStringList();
             openFilter_ = st.value(QStringLiteral("ui/openFilter")).toString();
             restoreSession_ = st.value(QStringLiteral("ui/restoreSession"), true).toBool();
@@ -781,13 +785,10 @@ private:
             return e ? std::max(0, std::atoi(e)) : 0;
         }();
         if (testMinRowPx > 0) view->verticalHeader()->setMinimumSectionSize(testMinRowPx);
-        // Rows are the font's height plus a margin, unless the style sets a
-        // taller minimum (Breeze: 30 px), which setDefaultSectionSize does not
-        // go below. The cap keeps rows × that height under Qt's int pixel range.
-        view->verticalHeader()->setDefaultSectionSize(view->fontMetrics().height() + 6);
-        const int rowPx = std::max(view->verticalHeader()->defaultSectionSize(),
-                                   view->verticalHeader()->minimumSectionSize());
-        model->setMaxViewRows(std::numeric_limits<int>::max() / rowPx - 1);
+        // The fonts at the zoom level, the row height and the row cap.
+        styleTable(view, model, /*rescale=*/false);
+        for (QWidget* vp : {view->viewport(), view->frozenView()->viewport()})
+            vp->installEventFilter(this);       // Ctrl+wheel zooms
         model->setLoadBudget(loadBudget_);
         view->setModel(model);
         view->setAlternatingRowColors(true);
@@ -976,6 +977,7 @@ private:
         if (m) { tabOrigin_.remove(m); filterText_.remove(m); statsCache_.remove(m); keepCol_.remove(m); }
         if (m && m == statsModel_) cancelColumnStats();
         jsonTabs_.erase(w);   // a JSON tree tab: its model, document and temporary copy
+        zoomWidths_.remove(w);
         if (m == pendingFindModel_) pendingFindModel_ = nullptr;
         if (m == computingModel_) {   // its worker is cancelled+joined in ~ArrowTableModel
             computingModel_ = nullptr;
@@ -1271,6 +1273,142 @@ private:
         menu.exec(tabs_->tabBar()->mapToGlobal(pos));
     }
 
+    // ── Zoom: the size of the text in the data views ────────────────────────
+    // The tables with their headers, the JSON trees and the Details panel
+    // follow it; menus, toolbar, tab bar and status bar keep the desktop's
+    // font. One level for every tab, saved as ui/zoom (percent).
+    static constexpr int kZoomSteps[] = {50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300};
+    static int nearestZoom(int pct) {
+        int best = 100;
+        for (int z : kZoomSteps)
+            if (std::abs(z - pct) < std::abs(best - pct)) best = z;
+        return best;
+    }
+    // `w`'s default font at the zoom level; at 100% the font it has unset,
+    // so nothing differs from a window that never zoomed.
+    void setZoomedFont(QWidget* w) const {
+        if (zoom_ == 100) { w->setFont(QFont()); return; }
+        QFont f = QApplication::font(w);
+        if (f.pointSizeF() > 0) f.setPointSizeF(f.pointSizeF() * zoom_ / 100.0);
+        else f.setPixelSize(std::max(1, (int)std::lround(f.pixelSize() * zoom_ / 100.0)));
+        w->setFont(f);
+    }
+    static double digitAdvance(const QWidget* w) {
+        return QFontMetricsF(w->font()).horizontalAdvance(QLatin1Char('0'));
+    }
+    // Header `hh`'s sections `cols` (and, with key -1, its default section
+    // size) times `ratio`. The exact width is kept beside the rounded one a
+    // section was given, so zooming in and back out returns every width that
+    // was not dragged meanwhile to the pixel.
+    int scaledWidth(QObject* view, int key, int now, double ratio) {
+        auto& kept = zoomWidths_[view];
+        const auto it = kept.constFind(key);
+        const double exact = (it != kept.cend() && it->first == now ? it->second : (double)now) * ratio;
+        const int w = std::max(1, (int)std::lround(exact));
+        kept.insert(key, {w, exact});
+        return w;
+    }
+    void scaleColumnWidths(TableView* view, ArrowTableModel* model, double ratio) {
+        QHeaderView* hh = view->horizontalHeader();
+        if (model && model->columnWindowed()) {
+            // The columns sized one by one (autosizeColumns, sizeWindowColumns);
+            // the tens of thousands of others share the default width.
+            const QBitArray sized = view->property("vvSized").toBitArray();
+            std::vector<std::pair<int, int>> widths;
+            for (int c = 0; c < sized.size() && c < hh->count(); ++c)
+                if (sized.testBit(c) && !hh->isSectionHidden(c)) widths.push_back({c, hh->sectionSize(c)});
+            view->setDefaultColumnWidth(scaledWidth(view, -1, hh->defaultSectionSize(), ratio));
+            for (const auto& [c, w] : widths) hh->resizeSection(c, scaledWidth(view, c, w, ratio));
+            return;
+        }
+        for (int c = 0; c < hh->count(); ++c)
+            if (!hh->isSectionHidden(c)) hh->resizeSection(c, scaledWidth(view, c, hh->sectionSize(c), ratio));
+    }
+    // A table's fonts, row height and row cap at the zoom level. `rescale`:
+    // its columns were sized under the previous font and follow the change.
+    void styleTable(TableView* view, ArrowTableModel* model, bool rescale) {
+        const double before = digitAdvance(view);
+        for (QWidget* w : std::initializer_list<QWidget*>{
+                 view, view->horizontalHeader(), view->verticalHeader(), view->frozenView(),
+                 view->frozenView()->horizontalHeader()})
+            setZoomedFont(w);
+        // Rows are the font's height plus a margin, unless the style sets a
+        // taller minimum (Breeze: 30 px), which setDefaultSectionSize does not
+        // go below. The cap keeps rows × that height under Qt's int pixel
+        // range: lowered before the rows grow, raised after they shrink.
+        QHeaderView* vh = view->verticalHeader();
+        const int want = view->fontMetrics().height() + 6;
+        const auto capFor = [](int rowPx) { return (int64_t)std::numeric_limits<int>::max() / rowPx - 1; };
+        if (model)
+            model->setMaxViewRows(std::min(model->maxViewRows(), capFor(std::max(want, vh->minimumSectionSize()))));
+        view->setRowHeight(want);
+        if (model) model->setMaxViewRows(capFor(std::max(vh->defaultSectionSize(), vh->minimumSectionSize())));
+        const double after = digitAdvance(view);
+        if (rescale && before > 0 && after != before) scaleColumnWidths(view, model, after / before);
+        // A sequence column's ruler counts characters of the new font.
+        if (auto* th = dynamic_cast<TypedHeaderView*>(view->horizontalHeader()))
+            for (int c : th->rulerColumns())
+                th->setRuler(c, SequenceDelegate::charAdvance(view), SequenceDelegate::inset(view));
+    }
+    void styleTree(QTreeView* view, bool rescale) {
+        const double before = digitAdvance(view);
+        setZoomedFont(view);
+        setZoomedFont(view->header());
+        const double after = digitAdvance(view);
+        if (!rescale || before <= 0 || after == before) return;
+        for (int c : {(int)JsonTreeModel::Key, (int)JsonTreeModel::Type})
+            view->setColumnWidth(c, scaledWidth(view, c, view->columnWidth(c), after / before));
+    }
+    // The Details panel: its three pages, and the Row page's row height (the
+    // style's default at 100%).
+    void styleDetails() {
+        if (!detail_) return;
+        for (QWidget* w : std::initializer_list<QWidget*>{detail_, colPanel_, filePanel_})
+            if (w) setZoomedFont(w);
+        detail_->verticalHeader()->setDefaultSectionSize(
+            zoom_ == 100 ? detailRowPx_
+                         : std::max((int)std::lround(detailRowPx_ * zoom_ / 100.0),
+                                    detail_->fontMetrics().height() + 6));
+    }
+    void applyDataFont() {
+        for (size_t i = 0; i < views_.size(); ++i)
+            if (auto* tv = qobject_cast<TableView*>(views_[i])) styleTable(tv, models_[i], true);
+        for (auto& [page, jt] : jsonTabs_) styleTree(jt->view, true);
+        styleDetails();
+    }
+    void setZoom(int pct) {
+        pct = nearestZoom(pct);
+        if (pct != zoom_) {
+            zoom_ = pct;
+            saveSetting(QStringLiteral("ui/zoom"), zoom_);
+            applyDataFont();
+        }
+        if (zoomInAct_) zoomInAct_->setEnabled(zoom_ < kZoomSteps[std::size(kZoomSteps) - 1]);
+        if (zoomOutAct_) zoomOutAct_->setEnabled(zoom_ > kZoomSteps[0]);
+        if (zoomResetAct_) zoomResetAct_->setEnabled(zoom_ != 100);
+        statusBar()->showMessage(tr("Zoom %1%").arg(zoom_), 2000);
+    }
+    // One step up (`dir` > 0) or down the levels.
+    void zoomStep(int dir) {
+        const int n = (int)std::size(kZoomSteps);
+        int i = 0;
+        while (i < n - 1 && kZoomSteps[i] < zoom_) ++i;
+        setZoom(kZoomSteps[std::clamp(i + (dir > 0 ? 1 : -1), 0, n - 1)]);
+    }
+    // Ctrl+wheel over a data view: a level per notch.
+    bool eventFilter(QObject* watched, QEvent* e) override {
+        if (e->type() == QEvent::Wheel) {
+            auto* we = static_cast<QWheelEvent*>(e);
+            if (we->modifiers() & Qt::ControlModifier) {
+                wheelZoom_ += we->angleDelta().y();
+                for (; wheelZoom_ >= 120; wheelZoom_ -= 120) zoomStep(+1);
+                for (; wheelZoom_ <= -120; wheelZoom_ += 120) zoomStep(-1);
+                return true;
+            }
+        }
+        return QMainWindow::eventFilter(watched, e);
+    }
+
     // ── Actions, menus, toolbar (the layout of gg, the genome browser) ──────
     // Every command is one QAction, added to the window so its shortcut works
     // with the menu bar hidden; the menu bar and the ≡ menu hold the same
@@ -1444,6 +1582,20 @@ private:
             menuBar()->setVisible(on);
             saveSetting(QStringLiteral("ui/showMenuBar"), on);
         });
+        // Zoom, with a browser's keys. Ctrl++ needs Shift on most layouts, so
+        // Ctrl+= zooms in too.
+        zoomInAct_ = makeAction(tr("Zoom &In"), QKeySequence(QStringLiteral("Ctrl++")),
+            tr("Larger text in the tables, the JSON tree and the Details panel (also Ctrl+= and Ctrl+wheel)"),
+            [this] { zoomStep(+1); });
+        zoomInAct_->setShortcuts({QKeySequence(QStringLiteral("Ctrl++")), QKeySequence(QStringLiteral("Ctrl+="))});
+        zoomOutAct_ = makeAction(tr("Zoom &Out"), QKeySequence(QStringLiteral("Ctrl+-")),
+            tr("Smaller text in the tables, the JSON tree and the Details panel (also Ctrl+wheel)"),
+            [this] { zoomStep(-1); });
+        zoomResetAct_ = makeAction(tr("&Actual Size"), QKeySequence(QStringLiteral("Ctrl+0")),
+            tr("The desktop's text size again"), [this] { setZoom(100); });
+        zoomInAct_->setEnabled(zoom_ < kZoomSteps[std::size(kZoomSteps) - 1]);
+        zoomOutAct_->setEnabled(zoom_ > kZoomSteps[0]);
+        zoomResetAct_->setEnabled(zoom_ != 100);
         showAppMenuAct_ = makeAction(tr("Me&nu"), QKeySequence(Qt::Key_F10),
                                      tr("Files, export, edit, view and help"), [this] {
             if (appButton_ && appButton_->isVisible()) appButton_->showMenu();
@@ -1520,6 +1672,10 @@ private:
         view->addAction(typesAct_);
         view->addAction(smooth);
         view->addAction(restoreSessionAct_);
+        view->addSeparator();
+        view->addAction(zoomInAct_);
+        view->addAction(zoomOutAct_);
+        view->addAction(zoomResetAct_);
         view->addSeparator();
         view->addAction(showMenuBarAct_);
 
@@ -2461,6 +2617,8 @@ private:
         detailTabs_->addTab(filePanel_, tr("File"));
         detailsDock_->setWidget(detailTabs_);
         addDockWidget(Qt::RightDockWidgetArea, detailsDock_);
+        detailRowPx_ = detail_->verticalHeader()->defaultSectionSize();
+        styleDetails();
         // Column statistics run while the Column tab is on screen; the File
         // tab reads the file's details when it is shown.
         auto columnTabShown = [this] {
@@ -4591,8 +4749,10 @@ private:
         view->setContextMenuPolicy(Qt::CustomContextMenu);
         view->header()->setStretchLastSection(false);
         view->header()->setSectionResizeMode(JsonTreeModel::Value, QHeaderView::Stretch);
-        view->setColumnWidth(JsonTreeModel::Key, 260);
-        view->setColumnWidth(JsonTreeModel::Type, 90);
+        view->setColumnWidth(JsonTreeModel::Key, 260 * zoom_ / 100);
+        view->setColumnWidth(JsonTreeModel::Type, 90 * zoom_ / 100);
+        styleTree(view, /*rescale=*/false);
+        view->viewport()->installEventFilter(this);   // Ctrl+wheel zooms
         const QModelIndex root = jt->model->index(0, 0);
         view->expand(root);
         view->setCurrentIndex(root);
@@ -4881,6 +5041,14 @@ private:
     QAction*     openExportDirAct_ = nullptr;
     QAction*     showMenuBarAct_ = nullptr;
     QAction*     showAppMenuAct_ = nullptr;
+    QAction*     zoomInAct_      = nullptr;
+    QAction*     zoomOutAct_     = nullptr;
+    QAction*     zoomResetAct_   = nullptr;
+    int          zoom_           = 100;   // percent, one of kZoomSteps
+    int          wheelZoom_      = 0;     // Ctrl+wheel angle not yet a whole notch
+    int          detailRowPx_    = 30;    // the Row page's row height at 100%
+    // view -> column (-1: the default width) -> (width given, its exact value)
+    QHash<QObject*, QHash<int, QPair<int, double>>> zoomWidths_;
     int          compactLevel_   = 0;
     struct IconAction { QAction* action; const char* themeName; Glyph glyph; };
     std::vector<IconAction> iconActions_;
@@ -4928,6 +5096,55 @@ public:
         QMetaObject::invokeMethod(settingsCtx_, [] { QThread::currentThread()->quit(); },
                                   Qt::QueuedConnection);
         settingsThread_->wait();
+    }
+    // Self-test (VVG_ZOOM="in,out,reset,<percent>"): after each step, the
+    // zoom level and what follows it on the active tab — the cells' and the
+    // header's font size, the row height, the column widths, a sequence
+    // ruler's character advance — beside the toolbar's font, which does not.
+    void zoomForTest(const QString& steps) {
+        auto report = [this](const QString& step) {
+            waitIdleForTest();
+            QString line = QStringLiteral("zoom step=%1 level=%2").arg(step).arg(zoom_);
+            auto pt = [](const QWidget* w) {
+                const QFont f = w->font();
+                return QString::number(f.pointSizeF() > 0 ? f.pointSizeF() : f.pixelSize(), 'f', 2);
+            };
+            if (auto* v = qobject_cast<TableView*>(activeView())) {
+                QStringList w;
+                for (int c = 0; c < v->horizontalHeader()->count() && c < 12; ++c)
+                    w << QString::number(v->horizontalHeader()->sectionSize(c));
+                int ruler = 0;
+                if (auto* th = dynamic_cast<TypedHeaderView*>(v->horizontalHeader()))
+                    for (int c : th->rulerColumns()) {
+                        const auto marks = th->rulerMarks(c, 4000);
+                        if (marks.size() > 2) ruler = marks[2].second - marks[1].second;
+                    }
+                line += QStringLiteral(" cell_pt=%1 header_pt=%2 frozen_pt=%3 row_px=%4 frozen_row_px=%5 widths=%6 ruler=%7")
+                    .arg(pt(v), pt(v->horizontalHeader()), pt(v->frozenView()))
+                    .arg(v->verticalHeader()->defaultSectionSize())
+                    .arg(v->frozenView()->verticalHeader()->defaultSectionSize())
+                    .arg(w.join(QLatin1Char(','))).arg(ruler);
+            } else if (JsonTab* jt = activeJsonTab()) {
+                line += QStringLiteral(" tree_pt=%1 key_w=%2").arg(pt(jt->view))
+                    .arg(jt->view->columnWidth(JsonTreeModel::Key));
+            }
+            line += QStringLiteral(" detail_pt=%1 detail_row_px=%2 toolbar_pt=%3 tabbar_pt=%4")
+                .arg(pt(detail_)).arg(detail_->verticalHeader()->defaultSectionSize())
+                .arg(pt(mainBar_), pt(tabs_->tabBar()));
+            std::printf("%s\n", line.toLocal8Bit().constData());
+        };
+        report(QStringLiteral("start"));
+        for (const QString& step : steps.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+            if (step == QLatin1String("in")) zoomInAct_->trigger();
+            else if (step == QLatin1String("out")) zoomOutAct_->trigger();
+            else if (step == QLatin1String("reset")) zoomResetAct_->trigger();
+            else if (step == QLatin1String("wheel")) {
+                QWheelEvent we(QPointF(5, 5), QPointF(5, 5), QPoint(), QPoint(0, 120), Qt::NoButton,
+                               Qt::ControlModifier, Qt::NoScrollPhase, false);
+                if (auto* v = activeView()) QCoreApplication::sendEvent(v->viewport(), &we);
+            } else setZoom(step.toInt());
+            report(step);
+        }
     }
     // Self-test: the active tab's column widths, in multiples of the width
     // of '0' (font-independent), e.g. "ch=8 widths=14.0,62.5".
@@ -5718,6 +5935,9 @@ int main(int argc, char** argv) {
         // Optional tab-label check: VVG_TABLABELS=1 (dumpTabLabelsForTest).
         if (const char* tl = std::getenv("VVG_TABLABELS"); tl && *tl && *tl != '0')
             win.dumpTabLabelsForTest();
+        // Optional zoom check: VVG_ZOOM="in,in,out,reset" (zoomForTest).
+        if (const char* zm = std::getenv("VVG_ZOOM"); zm && *zm)
+            win.zoomForTest(QString::fromLocal8Bit(zm));
         // Optional width check: VVG_COLWIDTHS=1 (the active tab's columns).
         if (const char* cw = std::getenv("VVG_COLWIDTHS"); cw && *cw && *cw != '0')
             std::printf("colwidths %s\n", win.colWidthsForTest().toUtf8().constData());

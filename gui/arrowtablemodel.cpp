@@ -681,7 +681,16 @@ bool ArrowTableModel::cellMatches(int viewRow, int dispCol) const {
 }
 
 void ArrowTableModel::setMaxViewRows(int64_t n) {
-    maxViewRows_ = std::clamp<int64_t>(n, 1, kMaxViewRows);
+    n = std::clamp<int64_t>(n, 1, kMaxViewRows);
+    if (n == maxViewRows_) return;
+    // After the view has rows (a zoom changes the row height): the rows
+    // shown change only for a table past one of the two caps.
+    const int64_t rows = viewRows();
+    const bool changes = !computing_ && !loading_ &&
+                         std::min(rows, maxViewRows_) != std::min(rows, n);
+    if (changes) beginResetModel();
+    maxViewRows_ = n;
+    if (changes) endResetModel();
 }
 
 int ArrowTableModel::rowCount(const QModelIndex& parent) const {

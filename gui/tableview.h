@@ -23,6 +23,12 @@ public:
     // its header's clicks and menus.
     QTableView* frozenView() const { return overlay_; }
     QList<int>  frozenLogical() const { return cols_; }   // the frozen columns
+    // Every row `px` high (or the style's minimum), in this view and over
+    // the frozen columns; the row at the top stays there.
+    void setRowHeight(int px);
+    // The width of every column not sized on its own (the header's default
+    // section size), without one signal per column.
+    void setDefaultColumnWidth(int px);
 
     void scrollTo(const QModelIndex& index, ScrollHint hint = EnsureVisible) override;
 

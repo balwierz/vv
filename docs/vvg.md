@@ -103,6 +103,13 @@ Command* goes the other way.
   page use the same ones and do not sort or filter above them.
 - **Column types** — each header shows the column's type under its name, in
   a smaller, dimmer italic; *View ▸ Column Types* turns the line off.
+- **Zoom** — *Ctrl++* (or *Ctrl+=*) and *Ctrl+-* make the text of the
+  tables, their headers, the JSON tree and the Details panel larger or
+  smaller, in a browser's steps from 50% to 300%; *Ctrl+0* is the desktop's
+  size again, and *Ctrl*+wheel over a table zooms too (*View ▸ Zoom In* /
+  *Zoom Out* / *Actual Size*). Rows and column widths follow the text;
+  menus, the toolbar and the tab bar keep the desktop's font. The level
+  applies to every tab and is kept for the next start.
 - **Help** — *Field Reference* (*F1*): how to use vvg, the syntax of the
   Filter, Find and Region boxes, the column types, and what the columns and
   keys of AnnData, VCF (with GATK, dbSNP, ClinVar, gnomAD, VEP / SnpEff

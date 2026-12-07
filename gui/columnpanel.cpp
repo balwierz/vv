@@ -76,6 +76,10 @@ public:
         setFixedHeight(fontMetrics().height() + 56);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     }
+    void changeEvent(QEvent* e) override {
+        if (e->type() == QEvent::FontChange) setFixedHeight(fontMetrics().height() + 56);
+        QWidget::changeEvent(e);
+    }
     void set(const ColumnSummary& s, const std::shared_ptr<arrow::DataType>& type, int digits) {
         bins_ = s.hist;
         lo_ = s.min;
@@ -252,6 +256,23 @@ QString ColumnPanel::storageForTest() const {
     return doc.toPlainText().simplified();
 }
 
+// Every statistic in view without scrolling; the values list takes the rest.
+void ColumnPanel::fitStatsHeight() {
+    stats_->setFixedHeight(stats_->horizontalHeader()->sizeHint().height() +
+                           stats_->verticalHeader()->defaultSectionSize() * stats_->rowCount() +
+                           2 * stats_->frameWidth());
+}
+
+void ColumnPanel::changeEvent(QEvent* e) {
+    if (e->type() == QEvent::FontChange && stats_ && top_) {
+        for (QTableWidget* t : {stats_, top_})
+            t->verticalHeader()->setDefaultSectionSize(t->fontMetrics().height() + 6);
+        stats_->resizeColumnToContents(0);
+        fitStatsHeight();
+    }
+    QWidget::changeEvent(e);
+}
+
 void ColumnPanel::showTables(bool on) {
     stats_->setVisible(on);
     hist_->setVisible(on && has_ && !hist_->empty());
@@ -363,10 +384,7 @@ void ColumnPanel::showSummary(const ColumnSummary& s, int digits,
         stats_->setItem(r, 1, v);
     }
     stats_->resizeColumnToContents(0);
-    // Every statistic in view without scrolling; the values list takes the rest.
-    stats_->setFixedHeight(stats_->horizontalHeader()->height() +
-                           stats_->verticalHeader()->defaultSectionSize() * stats_->rowCount() +
-                           2 * stats_->frameWidth());
+    fitStatsHeight();
 
     // The 50 most frequent values.
     const int n = (int)std::min<size_t>(s.values.size(), 50);

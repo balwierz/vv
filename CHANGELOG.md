@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- vvg: zoom. *Ctrl++* / *Ctrl+=* and *Ctrl+-* change the text size of the
+  tables, their headers, the JSON tree and the Details panel in steps from
+  50% to 300%, *Ctrl+0* restores the desktop's size, and *Ctrl*+wheel over a
+  table zooms as well. Row heights and column widths follow; menus, toolbar
+  and tab bar keep the desktop's font. The level is saved.
+
 ## [1.38.0] - 2026-12-04
 
 ### Changed
