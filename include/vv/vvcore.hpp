@@ -199,12 +199,18 @@ struct Config {
 // display_width: terminal column width (wcwidth-style: wide CJK/fullwidth/emoji
 // count as 2, combining/zero-width as 0), not byte length or codepoint count.
 // truncate: smart truncation preserving [first, …] form for collections.
-// digits_with_sep: PEP-515 `_` grouping for integers.
+// digits_with_sep: integers grouped in threes, with `_` (PEP 515) unless a
+// host chose otherwise: set_digit_separator(',') groups with a comma, 0 turns
+// grouping off. The setting is process-wide and covers every text libvvcore
+// groups (integer cells, the position columns format_cell groups, the counts
+// in file_details); the vv command line never changes it.
 // cell_to_string: raw Arrow value → text. cell_to_display_string adds
 // digit-grouping for integers. Both are what a GUI model wants for display.
 int         display_width(const std::string& s);
 std::string truncate(const std::string& s, int max_w);
 std::string digits_with_sep(const std::string& s);
+void        set_digit_separator(char sep);
+char        digit_separator();
 std::string cell_to_string(const arrow::Array& arr, int64_t row);
 std::string cell_to_display_string(const arrow::Array& arr, int64_t row);
 // cell_text_capped: cell_to_display_string's text cut to about max_bytes

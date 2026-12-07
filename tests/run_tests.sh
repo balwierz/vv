@@ -6642,6 +6642,16 @@ if [ -x "$FC" ]; then
     assert_contains "narrow_list_refused" "$("$FC" --narrow "$NP" Tags keep "" x)" "error: a list<element: string> column cannot be filtered by value"
     assert_eq_file_inline "narrow_keep_rows" "$("$VV" --count --filter "$("$FC" --narrow "$NP" Chr keep "" chr1)" "$NP")" "12"
     assert_eq_file_inline "narrow_drop_rows" "$("$VV" --count --filter "$("$FC" --narrow "$NP" Chr drop "" chr1)" "$NP")" "8"
+    # set_digit_separator (libvvcore): the character integers are grouped
+    # with — '_' unless a host (vvg's Settings) chooses ',' or none — in
+    # digits_with_sep, an integer cell and a text column format_cell groups.
+    DOUT=$("$FC" --digit-sep "$DATA/tiny.parquet" Start 2>&1)
+    assert_contains "digit_sep_default" "$DOUT" "digit-sep default: -1_234_567 999 100 1_100 2_100"
+    assert_contains "digit_sep_comma"   "$DOUT" "digit-sep comma: -1,234,567 999 100 1,100 2,100"
+    assert_contains "digit_sep_none"    "$DOUT" "digit-sep none: -1234567 999 100 1100 2100"
+    DOUT=$("$FC" --digit-sep "$DATA/tiny.vcf" POS 2>&1)
+    assert_contains "digit_sep_format_cell_default" "$DOUT" "digit-sep default: -1_234_567 999 100 500 1_500"
+    assert_contains "digit_sep_format_cell_comma"   "$DOUT" "digit-sep comma: -1,234,567 999 100 500 1,500"
 else
     echo "  skip  features (no $FC)"
 fi

@@ -900,12 +900,20 @@ std::vector<int> plan_column_widths(
     return width;   // all satisfied (shouldn't happen given sum_desired > viewport)
 }
 
+// The character digits_with_sep() groups with; 0: no grouping. Read on any
+// thread that formats cells, set by a host (vvg's Settings).
+static std::atomic<char> g_digit_separator{'_'};
+void set_digit_separator(char sep) { g_digit_separator.store(sep, std::memory_order_relaxed); }
+char digit_separator() { return g_digit_separator.load(std::memory_order_relaxed); }
+
 // Format a decimal integer string with '_' grouping every three digits
 // (Python PEP 515 style).  A leading '-' or '+' is preserved.
 // e.g. "123456789" → "123_456_789", "-1000000" → "-1_000_000".
-// Non-numeric strings pass through unchanged.
+// Non-numeric strings pass through unchanged. The '_' is the default of
+// set_digit_separator().
 std::string digits_with_sep(const std::string& s) {
-    if (s.empty()) return s;
+    const char sep = digit_separator();
+    if (s.empty() || !sep) return s;
     size_t off = (s[0] == '-' || s[0] == '+') ? 1 : 0;
     if (off == s.size()) return s;
     for (size_t i = off; i < s.size(); ++i)
@@ -913,7 +921,7 @@ std::string digits_with_sep(const std::string& s) {
     std::string r = s.substr(0, off);
     r.reserve(s.size() + (s.size() - off - 1) / 3);
     for (size_t i = off; i < s.size(); ++i) {
-        if (i > off && (s.size() - i) % 3 == 0) r += '_';
+        if (i > off && (s.size() - i) % 3 == 0) r += sep;
         r += s[i];
     }
     return r;
