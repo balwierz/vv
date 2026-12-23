@@ -7518,11 +7518,12 @@ fi
 # static binary) says so instead.
 REMOTE=$("$VV" --formats | sed -n 's/^remote: URL schemes this build reads: //p')
 assert_contains "remote_schemes_listed" "$("$VV" --formats)" "remote: URL schemes this build reads:"
-# A closed port: exit 1 and a message. htslib tries four times, and Windows
-# takes some seconds to refuse each, so this runs beside the suite.
+# A host that cannot be reached: exit 1 and a message. The name is one that
+# never resolves (RFC 6761); a closed port on 127.0.0.1 is refused at once on
+# some systems and after minutes on others.
 remote_unreachable() {
     local err rc
-    err=$(run_with_timeout 300 "$VV" --count "https://127.0.0.1:9/x.parquet" 2>&1); rc=$?
+    err=$(run_with_timeout 120 "$VV" --count "https://no-such-host.invalid/x.parquet" 2>&1); rc=$?
     case "$rc:$err" in
         1:*"cannot open https:// URLs"*|1:*"cannot open the URL"*|1:*"Cannot open"*) return 0 ;;
     esac
