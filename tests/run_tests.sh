@@ -2167,11 +2167,7 @@ fi
 if python3 -c 'import pyarrow' 2>/dev/null; then
     LAZY_TUI=()
     [ -n "$TUI_PTY" ] && LAZY_TUI=(--tui)
-    if python3 "$HERE/lazy_reader_check.py" "$VV" "$DATA" "$TMP" "${LAZY_TUI[@]}"; then
-        PASS=$((PASS+1)); echo "  ok    lazy_reader_paging"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  lazy_reader_paging"
-    fi
+    bg_check lazy_reader_paging python3 "$HERE/lazy_reader_check.py" "$VV" "$DATA" "$(bg_dir lazy_reader_paging)" "${LAZY_TUI[@]}"
 fi
 assert_eq_file_inline "dataset_eviction_count" \
     "$(VV_STREAM_BATCH_CAP=1 "$VV" --count "$DH")" "3"
@@ -3061,12 +3057,12 @@ rm -f "$TMP/expand.parquet"
 # appears twice (verified against a build with the stand-down removed: the
 # header read "AF AF" instead of "INFO AF").
 if require "tui mouse" python3 tmux; then
-    tmux kill-session -t vvexp 2>/dev/null
-    tmux new-session -d -s vvexp -x 160 -y 8 \
+    tmux kill-session -t vvexp$$ 2>/dev/null
+    tmux new-session -d -s vvexp$$ -x 160 -y 8 \
         "TERM=xterm-256color $VV -i --expand INFO $DATA/tiny.vcf"
     sleep 2
-    TUI_HDR=$(tmux capture-pane -p -t vvexp | sed -n 1p)
-    tmux kill-session -t vvexp 2>/dev/null
+    TUI_HDR=$(tmux capture-pane -p -t vvexp$$ | sed -n 1p)
+    tmux kill-session -t vvexp$$ 2>/dev/null
     NAF=$(printf '%s' "$TUI_HDR" | grep -o '\bAF\b' | wc -l | tr -d ' ')
     if [ "$NAF" = "1" ]; then
         PASS=$((PASS+1)); echo "  ok    expand_tui_does_not_double_expand"
@@ -3083,13 +3079,13 @@ fi
 # on a wide table is most of the screen.
 if require "tui interactive" tmux; then
     printf 'id\tname\tval\n1\tab\t0.5\n2\tcd\t0.25\n3\tef\t0.125\n' > "$TMP/narrow.tsv"
-    tmux kill-session -t vvwid 2>/dev/null
-    tmux new-session -d -s vvwid -x 100 -y 10 \
+    tmux kill-session -t vvwid$$ 2>/dev/null
+    tmux new-session -d -s vvwid$$ -x 100 -y 10 \
         "TERM=xterm-256color $VV -i $TMP/narrow.tsv"
     sleep 2
-    WID_HDR=$(tmux capture-pane -p -t vvwid | sed -n 1p)
-    WID_TYP=$(tmux capture-pane -p -t vvwid | sed -n 2p)
-    tmux kill-session -t vvwid 2>/dev/null
+    WID_HDR=$(tmux capture-pane -p -t vvwid$$ | sed -n 1p)
+    WID_TYP=$(tmux capture-pane -p -t vvwid$$ | sed -n 2p)
+    tmux kill-session -t vvwid$$ 2>/dev/null
     # Header row width is the direct measure: with the old floors the three
     # columns spanned ~12+8 more than their contents need.
     WID_LEN=$(printf '%s' "$WID_HDR" | sed 's/[[:space:]]*$//' | wc -c | tr -d ' ')
@@ -3106,12 +3102,12 @@ if require "tui interactive" tmux; then
     assert_contains "tui_widths_keep_type_readable2" "$WID_TYP" "double"
     # And a long string must still truncate at -w rather than widening forever.
     printf 'id\tdesc\n1\t%s\n' "$(printf 'x%.0s' $(seq 1 80))" > "$TMP/wide.tsv"
-    tmux kill-session -t vvwid2 2>/dev/null
-    tmux new-session -d -s vvwid2 -x 100 -y 10 \
+    tmux kill-session -t vvwid2$$ 2>/dev/null
+    tmux new-session -d -s vvwid2$$ -x 100 -y 10 \
         "TERM=xterm-256color $VV -i -w 20 $TMP/wide.tsv"
     sleep 2
-    W20=$(tmux capture-pane -p -t vvwid2 | sed -n 4p)
-    tmux kill-session -t vvwid2 2>/dev/null
+    W20=$(tmux capture-pane -p -t vvwid2$$ | sed -n 4p)
+    tmux kill-session -t vvwid2$$ 2>/dev/null
     NX=$(printf '%s' "$W20" | grep -o 'x' | wc -l | tr -d ' ')
     if [ "$NX" -gt 0 ] && [ "$NX" -le 20 ]; then
         PASS=$((PASS+1)); echo "  ok    tui_widths_respect_max_col_w"
@@ -3126,17 +3122,17 @@ if require "tui interactive" tmux; then
     SUMF="$DATA/tiny.h5ad"
     assert_contains "summary_table_full" "$("$VV" -n 0 --tab summary --color=never "$SUMF")" "(looks like raw counts)"
     refute_contains "summary_table_w_caps" "$("$VV" -n 0 -w 20 --tab summary --color=never "$SUMF")" "(looks like raw counts)"
-    tmux kill-session -t vvsum 2>/dev/null
-    tmux new-session -d -s vvsum -x 200 -y 16 "TERM=xterm-256color $VV $SUMF"
+    tmux kill-session -t vvsum$$ 2>/dev/null
+    tmux new-session -d -s vvsum$$ -x 200 -y 16 "TERM=xterm-256color $VV $SUMF"
     sleep 2
-    assert_contains "summary_tui_full" "$(tmux capture-pane -p -t vvsum)" "(looks like raw counts)"
-    tmux kill-session -t vvsum 2>/dev/null
-    tmux new-session -d -s vvsum -x 80 -y 20 "TERM=xterm-256color $VV $SUMF"
+    assert_contains "summary_tui_full" "$(tmux capture-pane -p -t vvsum$$)" "(looks like raw counts)"
+    tmux kill-session -t vvsum$$ 2>/dev/null
+    tmux new-session -d -s vvsum$$ -x 80 -y 20 "TERM=xterm-256color $VV $SUMF"
     sleep 2
-    tmux send-keys -t vvsum Down Down Down Enter
+    tmux send-keys -t vvsum$$ Down Down Down Enter
     sleep 1
-    SUMP=$(tmux capture-pane -p -t vvsum)
-    tmux kill-session -t vvsum 2>/dev/null
+    SUMP=$(tmux capture-pane -p -t vvsum$$)
+    tmux kill-session -t vvsum$$ 2>/dev/null
     assert_contains "summary_detail_wraps" "$(printf '%s' "$SUMP" | tr -s ' ' | tr -d '\n')" "whole numbers (looks like raw counts)"
     refute_contains "summary_detail_no_ellipsis" "$(printf '%s' "$SUMP" | grep '^│')" "…"
 
@@ -3149,24 +3145,24 @@ if require "tui interactive" tmux; then
         printf 'RARE_%s\t99\n' "$(printf 'X%.0s' $(seq 1 65))"
     } > "$TMP/wideid.tsv"
     ID40="ENSG000000000000000000000000000000000001"
-    tmux kill-session -t vvauto 2>/dev/null
-    tmux new-session -d -s vvauto -x 200 -y 12 \
+    tmux kill-session -t vvauto$$ 2>/dev/null
+    tmux new-session -d -s vvauto$$ -x 200 -y 12 \
         "TERM=xterm-256color $VV -i $TMP/wideid.tsv"
     sleep 2
-    AUTO=$(tmux capture-pane -p -t vvauto)
-    tmux kill-session -t vvauto 2>/dev/null
+    AUTO=$(tmux capture-pane -p -t vvauto$$)
+    tmux kill-session -t vvauto$$ 2>/dev/null
     if printf '%s' "$AUTO" | grep -q "$ID40"; then
         PASS=$((PASS+1)); echo "  ok    tui_autosize_widens_id"
     else
         FAIL=$((FAIL+1)); echo "  FAIL  tui_autosize_widens_id (40-char id not shown in full)"
         printf '%s\n' "$AUTO" | sed -n '4,7p'
     fi
-    tmux kill-session -t vvauto2 2>/dev/null
-    tmux new-session -d -s vvauto2 -x 200 -y 12 \
+    tmux kill-session -t vvauto2$$ 2>/dev/null
+    tmux new-session -d -s vvauto2$$ -x 200 -y 12 \
         "TERM=xterm-256color $VV -i -w 20 $TMP/wideid.tsv"
     sleep 2
-    CAP=$(tmux capture-pane -p -t vvauto2)
-    tmux kill-session -t vvauto2 2>/dev/null
+    CAP=$(tmux capture-pane -p -t vvauto2$$)
+    tmux kill-session -t vvauto2$$ 2>/dev/null
     if printf '%s' "$CAP" | grep -q "$ID40"; then
         FAIL=$((FAIL+1)); echo "  FAIL  tui_autosize_respects_w (-w 20 did not cap the id)"
     else
@@ -3182,22 +3178,22 @@ fi
 # the shell as `11;rgb:ffff/ffff/ffff`. Deliver exactly that reply into a
 # running TUI and assert it survives — then that a real Esc still quits.
 if require "tui interactive" tmux; then
-    tmux kill-session -t vvosc 2>/dev/null
-    tmux new-session -d -s vvosc -x 100 -y 10 \
+    tmux kill-session -t vvosc$$ 2>/dev/null
+    tmux new-session -d -s vvosc$$ -x 100 -y 10 \
         "TERM=xterm-256color $VV -i $DATA/tiny.parquet"
     sleep 2
     # Byte-for-byte OSC 11 reply: ESC ] 1 1 ; r g b : ffff/ffff/ffff BEL
-    tmux send-keys -t vvosc -H \
+    tmux send-keys -t vvosc$$ -H \
         1b 5d 31 31 3b 72 67 62 3a 66 66 66 66 2f 66 66 66 66 2f 66 66 66 66 07
     sleep 1
-    OSC_HDR=$(tmux capture-pane -p -t vvosc 2>/dev/null | sed -n 1p)
+    OSC_HDR=$(tmux capture-pane -p -t vvosc$$ 2>/dev/null | sed -n 1p)
     assert_contains "tui_survives_late_osc_reply" "$OSC_HDR" "Score"
     # A real, lone Esc must still quit (the session dies with the process).
-    tmux send-keys -t vvosc Escape
+    tmux send-keys -t vvosc$$ Escape
     sleep 1
-    if tmux has-session -t vvosc 2>/dev/null; then
+    if tmux has-session -t vvosc$$ 2>/dev/null; then
         FAIL=$((FAIL+1)); echo "  FAIL  tui_esc_still_quits (session still alive)"
-        tmux kill-session -t vvosc 2>/dev/null
+        tmux kill-session -t vvosc$$ 2>/dev/null
     else
         PASS=$((PASS+1)); echo "  ok    tui_esc_still_quits"
     fi
@@ -4280,11 +4276,7 @@ print(list(d), c["Physical type"], c["Logical type"], c["Encoding"], c["value"].
 fi
 if python3 -c 'import pyarrow.parquet' 2>/dev/null; then
     mkdir -p "$TMP/pqinfo"
-    if python3 "$HERE/parquet_info_check.py" "$VV" "$TMP/pqinfo"; then
-        PASS=$((PASS+1)); echo "  ok    parquet_info_matches_pyarrow"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  parquet_info_matches_pyarrow"
-    fi
+    bg_check parquet_info_matches_pyarrow python3 "$HERE/parquet_info_check.py" "$VV" "$TMP/pqinfo"
 else
     echo "  skip  parquet_info_matches_pyarrow (needs: python3 pyarrow)"
 fi
@@ -5146,11 +5138,7 @@ if [ -f "$DATA/tiny.bigobs.h5ad" ]; then
     # larger than the preview stream in full too, cells × genes, compared
     # value for value with h5py / scipy by tests/h5_matrix_export_check.py.
     if python3 -c "import h5py, numpy, scipy" 2>/dev/null; then
-        if python3 "$HERE/h5_matrix_export_check.py" "$VV" "$TMP"; then
-            PASS=$((PASS+1)); echo "  ok    h5_matrix_export_loom_10x"
-        else
-            FAIL=$((FAIL+1)); echo "  FAIL  h5_matrix_export_loom_10x"
-        fi
+        bg_check h5_matrix_export_loom_10x python3 "$HERE/h5_matrix_export_check.py" "$VV" "$(bg_dir h5_matrix_export_loom_10x)"
     else
         echo "  skip  h5_matrix_export_loom_10x (needs: python3 h5py numpy scipy)"
     fi
@@ -5275,12 +5263,8 @@ fi
 if [ -f "$DATA/tiny.slices.npz" ] && command -v python3 >/dev/null 2>&1; then
     NPY_TUI=()
     [ -n "$TUI_PTY" ] && NPY_TUI=(--tui)
-    if python3 "$HERE/numpy_slice_check.py" "$VV" "$DATA/tiny.slices.npz" \
-        "$TMP" "${NPY_TUI[@]}"; then
-        PASS=$((PASS+1)); echo "  ok    numpy_leading_axis_slices"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  numpy_leading_axis_slices"
-    fi
+    bg_check numpy_leading_axis_slices python3 "$HERE/numpy_slice_check.py" "$VV" "$DATA/tiny.slices.npz" \
+        "$(bg_dir numpy_leading_axis_slices)" "${NPY_TUI[@]}"
     # The same members deflated: read in order through the zip library (C
     # order) or whole on first use (Fortran order), slices stepped both ways.
     python3 - "$DATA/tiny.slices.npz" "$TMP/slices_deflated.npz" <<'PYEOF'
@@ -5289,12 +5273,8 @@ with zipfile.ZipFile(sys.argv[1]) as src, zipfile.ZipFile(sys.argv[2], "w", zipf
     for info in src.infolist():
         dst.writestr(info.filename, src.read(info.filename))
 PYEOF
-    if python3 "$HERE/numpy_slice_check.py" "$VV" "$TMP/slices_deflated.npz" \
-        "$TMP" "${NPY_TUI[@]}"; then
-        PASS=$((PASS+1)); echo "  ok    numpy_leading_axis_slices_deflated"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  numpy_leading_axis_slices_deflated"
-    fi
+    bg_check numpy_leading_axis_slices_deflated python3 "$HERE/numpy_slice_check.py" "$VV" "$TMP/slices_deflated.npz" \
+        "$(bg_dir numpy_leading_axis_slices_deflated)" "${NPY_TUI[@]}"
 fi
 # .npz members are read when their tab is: a stored member from the mapped
 # archive (its offset from the central directory, ZIP64 included), a deflated
@@ -5349,11 +5329,7 @@ fi
 if python3 -c "import numpy" 2>/dev/null; then
     NPZ_SEEK_TUI=()
     [ -n "$TUI_PTY" ] && NPZ_SEEK_TUI=(--tui)
-    if run_with_timeout 300 python3 "$HERE/npz_seek_check.py" "$VV" "$TMP" "${NPZ_SEEK_TUI[@]}"; then
-        PASS=$((PASS+1)); echo "  ok    npz_deflated_checkpoints"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  npz_deflated_checkpoints"
-    fi
+    bg_check npz_deflated_checkpoints run_with_timeout 300 python3 "$HERE/npz_seek_check.py" "$VV" "$(bg_dir npz_deflated_checkpoints)" "${NPZ_SEEK_TUI[@]}"
 fi
 # Duplicate member names: a ZIP can carry two members with the same name.
 # numpy's np.load keeps the last (its central-directory dict overwrites earlier
@@ -6361,18 +6337,10 @@ fi
 # The sixel encoder draws the kitty picture pixel for pixel (decoded and
 # compared by tests/sixel_check.py).
 if command -v python3 >/dev/null 2>&1; then
-    if python3 "$HERE/sixel_check.py" "$VV" "$DATA/tiny.parquet"; then
-        PASS=$((PASS + 1)); echo "  ok    heatmap_sixel_matches_kitty"
-    else
-        FAIL=$((FAIL + 1)); echo "  FAIL  heatmap_sixel_matches_kitty"
-    fi
+    bg_check heatmap_sixel_matches_kitty python3 "$HERE/sixel_check.py" "$VV" "$DATA/tiny.parquet"
     # --image-mode iterm (iTerm2 / WezTerm): a valid PNG with kitty's pixels
     # and cell size; auto picks it in those terminals (not inside tmux).
-    if python3 "$HERE/sixel_check.py" "$VV" "$DATA/tiny.parquet" iterm; then
-        PASS=$((PASS + 1)); echo "  ok    heatmap_iterm_matches_kitty"
-    else
-        FAIL=$((FAIL + 1)); echo "  FAIL  heatmap_iterm_matches_kitty"
-    fi
+    bg_check heatmap_iterm_matches_kitty python3 "$HERE/sixel_check.py" "$VV" "$DATA/tiny.parquet" iterm
     if [ -z "$HAVE_PTY" ]; then :
     elif run_with_timeout 120 python3 "$HERE/image_auto_check.py" "$VV" "$DATA/tiny.parquet"; then
         PASS=$((PASS + 1)); echo "  ok    heatmap_auto_backend_by_terminal"
@@ -6401,11 +6369,7 @@ echo "── TUI signal handling ───────────────�
 # before the process dies — otherwise the shell is left in raw/alt-screen mode.
 # Driven under a pty by tui_sigint_check.py (needs python3; soft-skip otherwise).
 if [ -n "$TUI_PTY" ]; then
-    if python3 "$HERE/tui_sigint_check.py" "$VV" "$DATA/tiny.parquet"; then
-        PASS=$((PASS+1)); echo "  ok    tui_sigint_restores_terminal"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_sigint_restores_terminal"
-    fi
+    bg_check tui_sigint_restores_terminal python3 "$HERE/tui_sigint_check.py" "$VV" "$DATA/tiny.parquet"
 else
     echo "  skip  tui_sigint_restores_terminal (python3 not found)"
 fi
@@ -6413,11 +6377,7 @@ fi
 # open here by VV_TUI_READ_DELAY_MS), and the handler leaves the terminal
 # without endwin(). SIGINT, SIGTERM and SIGHUP each end vv within 2 s.
 if [ -n "$TUI_PTY" ]; then
-    if run_with_timeout 120 python3 "$HERE/tui_sigint_read_check.py" "$VV" "$DATA/tiny.parquet"; then
-        PASS=$((PASS+1)); echo "  ok    tui_signal_ends_a_read"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_signal_ends_a_read"
-    fi
+    bg_check tui_signal_ends_a_read run_with_timeout 120 python3 "$HERE/tui_sigint_read_check.py" "$VV" "$DATA/tiny.parquet"
 fi
 
 # A partly-decodable Arrow IPC (footer declares 20 batches, batch 1 corrupt)
@@ -6425,11 +6385,7 @@ fi
 # batch used to read out of bounds. Driven under a pty; the harness fails if vv
 # dies from a signal.
 if [ -n "$TUI_PTY" ] && [ -f "$DATA/tiny.corrupt.arrow" ]; then
-    if run_with_timeout 60 python3 "$HERE/tui_corrupt_chunk_check.py" "$VV" "$DATA/tiny.corrupt.arrow"; then
-        PASS=$((PASS+1)); echo "  ok    tui_corrupt_ipc_no_crash"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_corrupt_ipc_no_crash"
-    fi
+    bg_check tui_corrupt_ipc_no_crash run_with_timeout 60 python3 "$HERE/tui_corrupt_chunk_check.py" "$VV" "$DATA/tiny.corrupt.arrow"
 else
     echo "  skip  tui_corrupt_ipc_no_crash (python3 or fixture missing)"
 fi
@@ -6438,11 +6394,7 @@ fi
 # light-grey 254 instead of the near-black 235 that swallows text on light
 # terminals, e.g. JupyterLab's web terminal).
 if [ -n "$TUI_PTY" ]; then
-    if python3 "$HERE/tui_zebra_check.py" "$VV" "$DATA/tiny.parquet"; then
-        PASS=$((PASS+1)); echo "  ok    tui_zebra_adapts_to_background"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_zebra_adapts_to_background"
-    fi
+    bg_check tui_zebra_adapts_to_background python3 "$HERE/tui_zebra_check.py" "$VV" "$DATA/tiny.parquet"
 else
     echo "  skip  tui_zebra_adapts_to_background (python3 not found)"
 fi
@@ -6451,11 +6403,7 @@ fi
 # blank table. Drive the TUI at 20 cols on a 40-char-wide column under a pty.
 if [ -n "$TUI_PTY" ]; then
     printf 'this_is_a_very_wide_single_column_name12\nvA\nvB\nvC\n' > "$TMP/wide.csv"
-    if python3 "$HERE/tui_wide_column_check.py" "$VV" "$TMP/wide.csv"; then
-        PASS=$((PASS+1)); echo "  ok    tui_wide_column_not_blank"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_wide_column_not_blank"
-    fi
+    bg_check tui_wide_column_not_blank python3 "$HERE/tui_wide_column_check.py" "$VV" "$TMP/wide.csv"
 else
     echo "  skip  tui_wide_column_not_blank (python3 not found)"
 fi
@@ -6463,11 +6411,7 @@ fi
 # Auto-launched TUI that can't initialise (bad TERM, no -i) must note the
 # fallback on stderr instead of silently degrading to a static table.
 if [ -n "$TUI_PTY" ]; then
-    if python3 "$HERE/tui_fallback_note_check.py" "$VV" "$DATA/tiny.parquet" "Chr"; then
-        PASS=$((PASS+1)); echo "  ok    tui_fallback_note_on_init_failure"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_fallback_note_on_init_failure"
-    fi
+    bg_check tui_fallback_note_on_init_failure python3 "$HERE/tui_fallback_note_check.py" "$VV" "$DATA/tiny.parquet" "Chr"
 else
     echo "  skip  tui_fallback_note_on_init_failure (python3 not found)"
 fi
@@ -6478,12 +6422,8 @@ fi
 # viewport (verified by running this harness against a pre-cursor build, where
 # it fails with "moving the cursor scrolled the viewport: Col 4-5/5").
 if [ -n "$TUI_PTY" ]; then
-    if run_with_timeout 120 python3 "$HERE/tui_cursor_check.py" "$VV" \
-            "$DATA/tiny.parquet" "$DATA/tiny.bed"; then
-        PASS=$((PASS+1)); echo "  ok    tui_cell_cursor"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_cell_cursor"
-    fi
+    bg_check tui_cell_cursor run_with_timeout 120 python3 "$HERE/tui_cursor_check.py" "$VV" \
+            "$DATA/tiny.parquet" "$DATA/tiny.bed"
 else
     echo "  skip  tui_cell_cursor (python3 not found)"
 fi
@@ -6493,11 +6433,7 @@ fi
 # --select were ignored and --sort was baked in. Verified discriminating: on
 # the previous build the filter / select / sort / bad-filter checks fail.
 if [ -n "$TUI_PTY" ]; then
-    if run_with_timeout 120 python3 "$HERE/tui_start_view_check.py" "$VV" "$DATA/tiny.parquet"; then
-        PASS=$((PASS+1)); echo "  ok    tui_start_view"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_start_view"
-    fi
+    bg_check tui_start_view run_with_timeout 120 python3 "$HERE/tui_start_view_check.py" "$VV" "$DATA/tiny.parquet"
 else
     echo "  skip  tui_start_view (python3 not found)"
 fi
@@ -6505,11 +6441,7 @@ fi
 # Empty mapped views stay empty, and known-count streams are still read through
 # their final batch by navigation, search, sorting, filtering and statistics.
 if [ -n "$TUI_PTY" ]; then
-    if run_with_timeout 120 python3 "$HERE/tui_stream_pass_check.py" "$VV" "$TMP"; then
-        PASS=$((PASS+1)); echo "  ok    tui_stream_pass"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_stream_pass"
-    fi
+    bg_check tui_stream_pass run_with_timeout 120 python3 "$HERE/tui_stream_pass_check.py" "$VV" "$(bg_dir tui_stream_pass)"
 else
     echo "  skip  tui_stream_pass (python3 not found)"
 fi
@@ -6521,20 +6453,12 @@ fi
 # S on a numeric column adds a histogram row (block glyphs over [min, max]);
 # a string column has none.
 if [ -n "$TUI_PTY" ]; then
-    if run_with_timeout 120 python3 "$HERE/tui_stats_hist_check.py" "$VV" "$DATA/tiny.parquet"; then
-        PASS=$((PASS+1)); echo "  ok    tui_stats_histogram"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_stats_histogram"
-    fi
+    bg_check tui_stats_histogram run_with_timeout 120 python3 "$HERE/tui_stats_hist_check.py" "$VV" "$DATA/tiny.parquet"
 else
     echo "  skip  tui_stats_histogram (python3 not found)"
 fi
 if [ -n "$TUI_PTY" ]; then
-    if run_with_timeout 120 python3 "$HERE/tui_freq_check.py" "$VV" "$DATA/tiny.parquet"; then
-        PASS=$((PASS+1)); echo "  ok    tui_freq_sheet"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_freq_sheet"
-    fi
+    bg_check tui_freq_sheet run_with_timeout 120 python3 "$HERE/tui_freq_check.py" "$VV" "$DATA/tiny.parquet"
 else
     echo "  skip  tui_freq_sheet (python3 not found)"
 fi
@@ -6544,11 +6468,7 @@ fi
 # ASCII only, appended at the end, and Backspace removed one byte. On the
 # previous build every check fails.
 if [ -n "$TUI_PTY" ]; then
-    if run_with_timeout 300 python3 "$HERE/tui_line_edit_check.py" "$VV" "$DATA/tiny.parquet" "$TMP"; then
-        PASS=$((PASS+1)); echo "  ok    tui_line_edit"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_line_edit"
-    fi
+    bg_check tui_line_edit run_with_timeout 300 python3 "$HERE/tui_line_edit_check.py" "$VV" "$DATA/tiny.parquet" "$(bg_dir tui_line_edit)"
 else
     echo "  skip  tui_line_edit (python3 not found)"
 fi
@@ -6558,11 +6478,7 @@ fi
 # redraw and left rows blank under a status bar that claimed them. On the
 # previous build reads 15-19 of a 24-row screen are missing.
 if [ -n "$TUI_PTY" ]; then
-    if run_with_timeout 120 python3 "$HERE/tui_stream_fill_check.py" "$VV" "$TMP"; then
-        PASS=$((PASS+1)); echo "  ok    tui_stream_fill"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_stream_fill"
-    fi
+    bg_check tui_stream_fill run_with_timeout 120 python3 "$HERE/tui_stream_fill_check.py" "$VV" "$(bg_dir tui_stream_fill)"
 else
     echo "  skip  tui_stream_fill (python3 not found)"
 fi
@@ -6570,27 +6486,15 @@ fi
 # The viewer opens --matrix long / --samples long in their long layouts, and
 # multi-sample VCF samples as structs by default.
 if [ -n "$TUI_PTY" ]; then
-    if run_with_timeout 120 python3 "$HERE/tui_layout_check.py" "$VV" "$DATA"; then
-        PASS=$((PASS+1)); echo "  ok    tui_long_layouts"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_long_layouts"
-    fi
+    bg_check tui_long_layouts run_with_timeout 120 python3 "$HERE/tui_layout_check.py" "$VV" "$DATA"
 fi
 # `w` wraps cells wider than their column: rows of several screen lines, and
 # paging / G / the cursor / a search hit scroll by rows of different heights.
 if [ -n "$TUI_PTY" ]; then
-    if run_with_timeout 180 python3 "$HERE/tui_wrap_check.py" "$VV" "$TMP"; then
-        PASS=$((PASS+1)); echo "  ok    tui_wrapped_rows"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_wrapped_rows"
-    fi
+    bg_check tui_wrapped_rows run_with_timeout 180 python3 "$HERE/tui_wrap_check.py" "$VV" "$(bg_dir tui_wrapped_rows)"
     # A long vector is formatted only as far as its column (or its wrapped
     # lines) show; `y` still copies the whole value.
-    if run_with_timeout 120 python3 "$HERE/tui_vectors_check.py" "$VV" "$DATA"; then
-        PASS=$((PASS+1)); echo "  ok    tui_long_vectors"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_long_vectors"
-    fi
+    bg_check tui_long_vectors run_with_timeout 120 python3 "$HERE/tui_vectors_check.py" "$VV" "$DATA"
 fi
 assert_exit_code "samples_bad_value" 2 "$VV" --samples wide "$DATA/tiny.samples.bcf"
 assert_exit_code "matrix_bad_value" 2 "$VV" --matrix tall "$DATA/tiny.h5ad"
@@ -6659,11 +6563,7 @@ fi
 # The JSON tree viewer: navigation, folding, search, copy (OSC 52), the
 # table view and back, index pages, a truncated file, stdin via /dev/tty.
 if [ -n "$TUI_PTY" ]; then
-    if run_with_timeout 300 python3 "$HERE/tui_json_check.py" "$VV" "$TMP"; then
-        PASS=$((PASS+1)); echo "  ok    tui_json_tree"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_json_tree"
-    fi
+    bg_check tui_json_tree run_with_timeout 300 python3 "$HERE/tui_json_check.py" "$VV" "$(bg_dir tui_json_tree)"
 fi
 assert_exit_code "json_tree_with_table_flag" 1 "$VV" --tree --tsv "$TMP/j.ndjson"
 assert_exit_code "json_tree_not_json" 1 "$VV" --tree "$DATA/tiny.parquet"
@@ -6730,11 +6630,7 @@ fi
 # Search in a sorted view whose order cycles through every row group lands on
 # the match (and n wraps to it); each chunk is scanned once per search.
 if [ -n "$TUI_PTY" ]; then
-    if run_with_timeout 120 python3 "$HERE/tui_sorted_search_check.py" "$VV" "$TMP"; then
-        PASS=$((PASS+1)); echo "  ok    tui_sorted_search"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_sorted_search"
-    fi
+    bg_check tui_sorted_search run_with_timeout 120 python3 "$HERE/tui_sorted_search_check.py" "$VV" "$(bg_dir tui_sorted_search)"
 else
     echo "  skip  tui_sorted_search (python3 not found)"
 fi
@@ -6742,11 +6638,7 @@ fi
 # A sorted view whose screen draws rows of 20 row groups (more than the four
 # chunks the viewer caches) draws every one of them, after G and PgDn too.
 if [ -n "$TUI_PTY" ]; then
-    if run_with_timeout 120 python3 "$HERE/tui_sorted_view_check.py" "$VV" "$TMP"; then
-        PASS=$((PASS+1)); echo "  ok    tui_sorted_view"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_sorted_view"
-    fi
+    bg_check tui_sorted_view run_with_timeout 120 python3 "$HERE/tui_sorted_view_check.py" "$VV" "$(bg_dir tui_sorted_view)"
 fi
 
 # `/` search, n / N and :N move the cell cursor to their target. They used to
@@ -6754,36 +6646,16 @@ fi
 # nothing past the first screen was reachable. Verified discriminating: on the
 # previous build every check fails (row 150 / 250 never shown; y copies r0).
 if [ -n "$TUI_PTY" ]; then
-    if run_with_timeout 120 python3 "$HERE/tui_search_goto_check.py" "$VV" "$TMP"; then
-        PASS=$((PASS+1)); echo "  ok    tui_search_goto_cursor"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_search_goto_cursor"
-    fi
+    bg_check tui_search_goto_cursor run_with_timeout 120 python3 "$HERE/tui_search_goto_check.py" "$VV" "$(bg_dir tui_search_goto_cursor)"
     # `/` on a matrix tab finds a gene (moves to its column) or a row label;
     # the detail pane of a 600-column tab reads and lists the columns from
     # its scroll offset. Verified discriminating: the previous build searched
     # the numeric cells (no match for a gene) and had no column-window pane.
-    if run_with_timeout 120 python3 "$HERE/tui_wide_check.py" "$VV" "$TMP" "$DATA/tiny.dense.h5ad"; then
-        PASS=$((PASS+1)); echo "  ok    tui_wide_search_detail"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_wide_search_detail"
-    fi
-    if run_with_timeout 120 python3 "$HERE/tui_marks_check.py" "$VV" "$TMP"; then
-        PASS=$((PASS+1)); echo "  ok    tui_marks"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_marks"
-    fi
+    bg_check tui_wide_search_detail run_with_timeout 120 python3 "$HERE/tui_wide_check.py" "$VV" "$(bg_dir tui_wide_search_detail)" "$DATA/tiny.dense.h5ad"
+    bg_check tui_marks run_with_timeout 120 python3 "$HERE/tui_marks_check.py" "$VV" "$(bg_dir tui_marks)"
     mkdir -p "$TMP/tui_commands"
-    if run_with_timeout 300 python3 "$HERE/tui_commands_check.py" "$VV" "$TMP/tui_commands"; then
-        PASS=$((PASS+1)); echo "  ok    tui_commands"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_commands"
-    fi
-    if run_with_timeout 120 python3 "$HERE/tui_markdown_check.py" "$VV" "$DATA/tiny.md"; then
-        PASS=$((PASS+1)); echo "  ok    tui_markdown"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_markdown"
-    fi
+    bg_check tui_commands run_with_timeout 300 python3 "$HERE/tui_commands_check.py" "$VV" "$TMP/tui_commands"
+    bg_check tui_markdown run_with_timeout 120 python3 "$HERE/tui_markdown_check.py" "$VV" "$DATA/tiny.md"
 else
     echo "  skip  tui_search_goto_cursor (python3 not found)"
 fi
@@ -6829,12 +6701,7 @@ fi
 if [ -n "$TUI_PTY" ]; then
     awk 'BEGIN{for(i=1;i<=20000;i++)printf "@r%d\nACGTACGT\n+\nIIIIIIII\n",i}' \
         > "$TMP/partial.fq"
-    if python3 "$HERE/tui_partial_pass_check.py" "$VV" "$TMP/partial.fq"; then
-        PASS=$((PASS+1)); echo "  ok    tui_marks_partial_full_pass"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  tui_marks_partial_full_pass"
-    fi
-    rm -f "$TMP/partial.fq"
+    bg_check tui_marks_partial_full_pass python3 "$HERE/tui_partial_pass_check.py" "$VV" "$TMP/partial.fq"
 
     # FastxSource batches by record count (4096); a file of a few very long
     # records stays under that cap and, without a byte budget, becomes one giant
@@ -6844,16 +6711,11 @@ if [ -n "$TUI_PTY" ]; then
     awk 'BEGIN{s="A"; while(length(s)<300000) s=s s; s=substr(s,1,300000);
                for(r=0;r<4;r++) printf "@rec%d\n%s\n+\n%s\n", r, s, s}' \
         > "$TMP/fewbig.fq"
-    if python3 "$HERE/tui_fastx_byte_budget_check.py" "$VV" "$TMP/fewbig.fq"; then
-        PASS=$((PASS+1)); echo "  ok    fastx_byte_budget_splits_batches"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  fastx_byte_budget_splits_batches"
-    fi
+    bg_check fastx_byte_budget_splits_batches python3 "$HERE/tui_fastx_byte_budget_check.py" "$VV" "$TMP/fewbig.fq"
     # Correctness: a small byte budget must not lose or corrupt any record.
     FB_FULL=$("$VV" --tsv --no-header "$TMP/fewbig.fq" | md5sum)
     FB_CAP=$(VV_FASTX_BATCH_BYTES=131072 "$VV" --tsv --no-header "$TMP/fewbig.fq" | md5sum)
     assert_eq_file_inline "fastx_byte_budget_output_identical" "$FB_CAP" "$FB_FULL"
-    rm -f "$TMP/fewbig.fq"
 else
     echo "  skip  tui_marks_partial_full_pass (python3 not found)"
 fi
@@ -7147,11 +7009,7 @@ assert_contains "text_region_warning_shown" "$TXT_REG" "no region index"
 # running this harness against a build with the text branch removed from
 # draw_data_row: it reports 8 distinct failures.
 if [ -n "$TUI_PTY" ]; then
-    if run_with_timeout 180 python3 "$HERE/text_tui_check.py" "$VV" "$TMP"; then
-        PASS=$((PASS+1)); echo "  ok    text_tui_document_view"
-    else
-        FAIL=$((FAIL+1)); echo "  FAIL  text_tui_document_view"
-    fi
+    bg_check text_tui_document_view run_with_timeout 180 python3 "$HERE/text_tui_check.py" "$VV" "$(bg_dir text_tui_document_view)"
 else
     echo "  skip  text_tui_document_view (python3 not found)"
 fi
@@ -7694,4 +7552,5 @@ if [ "$HAVE_HTTP" = 1 ] && require "remote URLs" python3; then
     trap 'rm -rf "$TMP"' EXIT
 fi
 
+bg_collect
 summarize
