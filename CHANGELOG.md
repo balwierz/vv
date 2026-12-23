@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.40.0] - 2026-12-24
+
+Three changes can alter the output of existing commands: a row that overlaps
+several `-r` windows comes once, a contig the file does not have gives a note
+and no rows instead of an error, and AnnData `obs` / `var` columns come in the
+data frame's order.
+
+1.39.1 was tagged but never published. Its fixes are in this release; the
+1.39.1 section of `CHANGELOG.md` lists them.
+
 ### Added
 - `--slice N`: a NumPy array of three or more axes opens at slice N of its
   leading axis, for exports and reports too, which read slice 0 only. In both

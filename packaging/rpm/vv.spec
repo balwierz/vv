@@ -14,7 +14,7 @@
 %global debug_package %{nil}
 
 Name:           vv
-Version:        1.39.1
+Version:        1.40.0
 Release:        1%{?dist}
 Summary:        Universal data/genomic file viewer (Parquet, Arrow, HDF5, BAM, VCF, BED, …)
 License:        MIT
@@ -104,6 +104,10 @@ metadata for the supported formats.
 %{_datadir}/thumbnailers/vv.thumbnailer
 
 %changelog
+* Thu Dec 24 2026 Piotr Balwierz <piotr.balwierz@genomika.ai> - 1.40.0-1
+- Update to 1.40.0: --slice, --expand CSQ / ANN, --diff --key, the embedding
+  plot in vvg, regions merged over windows, faster wide VCF and sorted
+  previews; xlsxio is no longer needed.
 * Wed Dec 23 2026 Piotr Balwierz <piotr.balwierz@genomika.ai> - 1.39.1-1
 - Update to 1.39.1: fixes for wrong results in filters, sorting, regions,
   quoted text, AnnData, SQLite, R matrices and pileups, and for crashes of vvg
