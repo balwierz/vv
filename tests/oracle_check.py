@@ -315,6 +315,37 @@ def select_means_the_same_when_sorted(rng):
 
 
 @case(needs=("pyarrow",))
+def first_and_last_rows(rng):
+    """--sort with -n and --tail give the ends of the whole result, from a
+    file read once (CSV in several batches) and one read anywhere (Parquet)."""
+    import pyarrow.parquet as pq
+    t = random_table(rng, 3000)
+    pq.write_table(t, path("ends.parquet"), row_group_size=rng.choice([70, 400, 5000]))
+    n = 90000
+    with open(path("ends.csv"), "w") as f:
+        f.write("k,s,row,pad\n")
+        f.writelines("%d,%s,%d,%s\n" % (rng.randint(0, 50), rng.choice("abc"), i, "p" * 400) for i in range(n))
+    runs = [("ends.parquet", ["--sort", "s", "--sort", "i:desc", "--select", "row,f"]),
+            ("ends.parquet", ["--sort", "f:desc", "--filter", "i > 0"]),
+            ("ends.parquet", ["--sort", "s"]),
+            ("ends.csv", ["--sort", "k", "--select", "2-3"]),
+            ("ends.csv", ["--sort", "s:desc", "--sort", "k", "--select", "row", "--filter", "k > 25"])]
+    for name, args in runs:
+        whole = ok("--tsv", "--no-header", *args, path(name)).splitlines()
+        for k in (1, 40, 2500, 10**6):
+            same(ok("--tsv", "--no-header", *args, "-n", str(k), path(name)).splitlines(), whole[:k],
+                 "%s -n %d %s" % (name, k, args))
+    for name in ("ends.parquet", "ends.csv"):
+        for args in ([], ["--filter", "row != 5"]):
+            whole = ok("--tsv", "--no-header", "--select", "row", *args, path(name)).splitlines()
+            for k in (1, 300, 41000):
+                for cap in ("1", "2", "64"):
+                    same(ok("--tsv", "--no-header", "--select", "row", *args, "--tail", str(k), path(name),
+                            env={"VV_STREAM_BATCH_CAP": cap}).splitlines(), whole[-k:],
+                         "%s --tail %d cap %s %s" % (name, k, cap, args))
+
+
+@case(needs=("pyarrow",))
 def sorts_every_type(rng):
     """Integers past 2^53, uint64 past int64, NaN, decimals, categoricals of
     numbers, times: ordered by value, stable, NaN then nulls last."""

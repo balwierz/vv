@@ -2364,6 +2364,9 @@ if [ -f "$DATA/tiny.temporal.parquet" ]; then
     TEMP_HM=$("$VV" --heatmap --image-mode ascii "$DATA/tiny.temporal.parquet" 2>&1)
     refute_contains "heatmap_accepts_temporal_cols" "$TEMP_HM" "no numeric columns"
 fi
+# --heatmap draws --filter's rows and --select's columns.
+HM_OUT=$("$VV" --heatmap --image-mode ascii --select Start,End --filter 'Start >= 1000' "$DATA/tiny.parquet" 2>&1 | head -1)
+assert_contains "heatmap_filter_select" "$HM_OUT" "18 rows × 2 cols  range [1100, 11200]"
 SELECT_OUT=$("$VV" --tsv --no-header --select Chromosome,Score "$DATA/tiny.lociss" \
              | head -1)
 assert_eq_file_inline "select_two_cols" "$SELECT_OUT" "chr1	0.5"

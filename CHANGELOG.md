@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   instead of 7.4 s and 580 MB instead of 750 MB as TSV. `--expand` reads each
   packed cell once, not once per key (120 keys, 20,000 records: 4.5 s to
   0.1 s).
+- `--sort` with `-n`, and in the table view, holds only the rows it shows, and
+  of a Parquet file reads the other columns only for those: the last 10 rows
+  by position of GENCODE (2.2 M rows, 26 columns) take 0.08 s and 0.2 GB instead of 1.7 s
+  and 4.8 GB. `--tail` and `--sample` read only the columns `--select` names,
+  and `--tail` of a VCF with 2,504 samples takes 0.35 s instead of 6.4 s.
 - A run that prints and exits holds 4 batches of a file it reads front to
   back, not 64: `--tsv` of a 3.2 M-record BAM needs 210 MB instead of 990 MB.
 

@@ -759,20 +759,59 @@ static std::string read_error(const TabularSource& src) {
     return st.ok() ? "" : shorten_reader_error(st.ToString());
 }
 
+// The columns the run still reads once its rows are chosen: --select's, or a
+// matrix tab's first columns the table view shows (cfg.max_cols set without
+// -c, see main), and the --sort keys, in file order. Every column when no
+// option narrows them, for --value-counts, and for the viewers (`project`
+// false).
+static std::vector<int> columns_needed(const TabularSource& src, const Config& cfg, bool project) {
+    const auto schema = src.schema();
+    const int n = schema->num_fields();
+    std::vector<char> want((size_t)n, 1);
+    if (project && cfg.unique_cols.empty() &&
+        (!cfg.select_cols.empty() || (cfg.max_cols > 0 && !cfg.max_cols_set))) {
+        std::vector<std::string> unknown;
+        const std::vector<int> sel = select_field_indices(src, cfg, &unknown, true);
+        if (unknown.empty()) {      // else every column; the output reports it
+            std::fill(want.begin(), want.end(), 0);
+            for (int i : sel) want[(size_t)i] = 1;
+            auto key = [&](const std::string& name) {
+                for (int i = 0; i < n; ++i)
+                    if (schema->field(i)->name() == name) { want[(size_t)i] = 1; break; }
+            };
+            if (!cfg.sort_col.empty()) key(cfg.sort_col);
+            for (const auto& k : cfg.sort_then) key(k.col);
+        }
+    }
+    std::vector<int> cols;
+    for (int i = 0; i < n; ++i) if (want[(size_t)i]) cols.push_back(i);
+    return cols;
+}
+
+// `cfg`'s --filter over `cols` of `src`. "" or the message.
+static std::string open_rows(RowStream& in, TabularSource& src, const Config& cfg, std::vector<int> cols,
+                             FilterExpr* fx) {
+    if (!cfg.filter_expr.empty()) {
+        std::string err;
+        if (!parse_filter_expr(cfg.filter_expr, *src.schema(), fx, &err)) return "--filter: " + err;
+    }
+    in.open(src, std::move(cols), fx);
+    return "";
+}
+
 // --sample N: N rows chosen uniformly without replacement (reservoir
 // sampling, Algorithm R, over the rows the filter keeps), in source order.
 // The rows in the sample are copied out of each chunk as it is read, so
 // memory holds the sample, not the source.
 std::string build_sample(std::unique_ptr<TabularSource>& src,
-                          const Config& cfg) {
+                          const Config& cfg, bool project) {
     int N = cfg.sample_n;
     if (N <= 0) return "";
 
-    // Every column, so the user can still --select after.
-    Config every;
-    every.filter_expr = cfg.filter_expr;
+    const auto schema = src->schema();
+    FilterExpr fx;
     RowStream in;
-    if (auto e = in.open(*src, every, true); !e.empty()) return e;
+    if (auto e = open_rows(in, *src, cfg, columns_needed(*src, cfg, project), &fx); !e.empty()) return e;
 
     // Each sampled row: its index among the kept rows, the piece holding a
     // copy of it, and its row there (piece -1: still in the current chunk).
@@ -843,13 +882,15 @@ std::string build_sample(std::unique_ptr<TabularSource>& src,
     for (auto& p : res) rows.push_back(offs[(size_t)p.piece] + p.row);
     auto sampled = gather_table(**all, rows);
     if (!sampled.ok()) return "--sample: gather failed: " + sampled.status().ToString();
-    src = std::make_unique<MemoryTableSource>(*sampled,
+    auto mem = std::make_unique<MemoryTableSource>(*sampled,
         "<sample of " + old_path + ">",
         M <= N ? "Sampled rows: " + std::to_string(M) + " / " + std::to_string(M) +
                  " (smaller than --sample N)"
                : "Sampled rows: " + std::to_string(N) + " / " + std::to_string(M) +
                  " (uniform random)",
         hidden_from_src);
+    mem->keep_schema(schema, in.columns());
+    src = std::move(mem);
     return "";
 }
 
@@ -858,14 +899,14 @@ std::string build_sample(std::unique_ptr<TabularSource>& src,
 // them (with --filter, only the filter's columns); a stream keeps the last
 // chunks that cover N rows as it goes.
 std::string build_tail(std::unique_ptr<TabularSource>& src,
-                        const Config& cfg) {
+                        const Config& cfg, bool project) {
     int N = cfg.tail_rows;
     if (N <= 0) return "";
 
-    Config every;
-    every.filter_expr = cfg.filter_expr;
+    const auto schema = src->schema();
+    FilterExpr fx;
     RowStream in;
-    if (auto e = in.open(*src, every, true); !e.empty()) return e;
+    if (auto e = open_rows(in, *src, cfg, columns_needed(*src, cfg, project), &fx); !e.empty()) return e;
 
     std::deque<std::shared_ptr<arrow::Table>> kept;
     int64_t kept_rows = 0, M = 0;   // M: every row the filter keeps
@@ -879,6 +920,39 @@ std::string build_tail(std::unique_ptr<TabularSource>& src,
         }
         M = kept_rows;
         for (int i = 0; i <= c; ++i) M += in.count(i);
+    } else if (!in.filter()) {
+        // Only the last chunks are turned into tables: one waits until the
+        // next is there (a stream holds at least two), and is dropped unread
+        // when that one alone has the N rows.
+        std::deque<std::pair<int, int64_t>> waiting;     // chunk, rows; after those kept
+        const size_t may_wait = stream_batch_cap() > 1 ? 1 : 0;
+        auto convert = [&] {
+            const auto [c, n] = waiting.front();
+            waiting.pop_front();
+            kept_rows -= n;
+            if (auto tbl = in.read(c)) {
+                kept_rows += tbl->num_rows();
+                kept.push_back(std::move(tbl));
+            }
+        };
+        for (int c = 0; ; ++c) {
+            src->ensure(c);
+            if (c >= src->num_chunks()) break;
+            const int64_t n = src->chunk_meta(c).num_rows;
+            M += n;
+            kept_rows += n;
+            waiting.emplace_back(c, n);
+            while (!kept.empty() && kept_rows - kept.front()->num_rows() >= N) {
+                kept_rows -= kept.front()->num_rows();
+                kept.pop_front();
+            }
+            while (kept.empty() && waiting.size() > 1 && kept_rows - waiting.front().second >= N) {
+                kept_rows -= waiting.front().second;
+                waiting.pop_front();
+            }
+            while (waiting.size() > may_wait) convert();
+        }
+        while (!waiting.empty()) convert();
     } else {
         while (auto tbl = in.next()) {
             kept_rows += tbl->num_rows();
@@ -906,10 +980,12 @@ std::string build_tail(std::unique_ptr<TabularSource>& src,
     int64_t take = std::min<int64_t>(N, kept_rows);
     auto tail = master->Slice(kept_rows - take, take);
 
-    src = std::make_unique<MemoryTableSource>(tail,
+    auto mem = std::make_unique<MemoryTableSource>(tail,
         "<tail of " + old_path + ">",
         "Tail rows: " + std::to_string(take) + " / " + std::to_string(M),
         hidden_from_src);
+    mem->keep_schema(schema, in.columns());
+    src = std::move(mem);
     return "";
 }
 
@@ -1037,6 +1113,117 @@ bool sort_rows_by_columns(TabularSource& src, const std::vector<std::pair<int, b
     return true;
 }
 
+// The first `keep` rows of build_sort's order, without holding the others.
+// Where any chunk can be read again, the keys are read and sorted first and
+// the other columns only of the chunks the rows come from. A stream is read
+// once: the best rows so far are kept and sorted again with the new ones each
+// time as many have come in. Earlier rows stay in front, so ties keep the
+// file's order.
+static std::string sort_first_rows(std::unique_ptr<TabularSource>& src, const std::vector<int>& out_cols,
+                                   const std::vector<std::pair<int, bool>>& keys, const FilterExpr& fx,
+                                   int64_t keep, const std::string& sorted_by) {
+    const auto schema = src->schema();
+    // The first `keep` positions of a table with the key columns at `at`.
+    auto best = [&](const std::vector<arrow::ArrayVector>& cols, const std::vector<size_t>& at) {
+        std::vector<std::pair<arrow::ArrayVector, bool>> by;
+        for (size_t k = 0; k < keys.size(); ++k) by.push_back({cols[at[k]], keys[k].second});
+        std::vector<int64_t> order = stable_sort_order(by);
+        if ((int64_t)order.size() > keep) order.resize((size_t)keep);
+        return order;
+    };
+    auto columns_of = [](const std::vector<std::shared_ptr<arrow::Table>>& parts, size_t n) {
+        std::vector<arrow::ArrayVector> cols(n);
+        for (const auto& t : parts)
+            for (size_t k = 0; k < n; ++k)
+                for (const auto& ch : t->column((int)k)->chunks()) cols[k].push_back(ch);
+        return cols;
+    };
+    auto place = [](const std::vector<int>& in, int col) {
+        return (size_t)(std::find(in.begin(), in.end(), col) - in.begin());
+    };
+
+    RowStream in;
+    std::shared_ptr<arrow::Table> rows;
+    int64_t N = 0;
+    std::vector<size_t> at;
+    if (src->random_access()) {
+        std::vector<int> key_cols;
+        for (const auto& k : keys)
+            if (place(key_cols, k.first) == key_cols.size()) key_cols.push_back(k.first);
+        for (const auto& k : keys) at.push_back(place(key_cols, k.first));
+        in.open(*src, key_cols, &fx);
+        std::vector<std::shared_ptr<arrow::Table>> parts;
+        std::vector<std::pair<int64_t, int>> first;      // first position, chunk
+        while (auto t = in.next()) {
+            first.push_back({N, in.chunk() - 1});
+            N += t->num_rows();
+            parts.push_back(std::move(t));
+        }
+        const std::vector<int64_t> order = best(columns_of(parts, key_cols.size()), at);
+        parts.clear();
+        // The wanted rows chunk by chunk, then put in order.
+        std::vector<int64_t> by_place(order.size());
+        std::iota(by_place.begin(), by_place.end(), 0);
+        std::sort(by_place.begin(), by_place.end(),
+                  [&](int64_t x, int64_t y) { return order[(size_t)x] < order[(size_t)y]; });
+        std::vector<int64_t> back(order.size());         // order position → row gathered
+        in.open(*src, out_cols, &fx);
+        size_t f = 0;
+        for (size_t i = 0; i < by_place.size();) {
+            while (f + 1 < first.size() && first[f + 1].first <= order[(size_t)by_place[i]]) ++f;
+            const int64_t end = f + 1 < first.size() ? first[f + 1].first : N;
+            std::vector<int64_t> local;
+            for (; i < by_place.size() && order[(size_t)by_place[i]] < end; ++i) {
+                back[(size_t)by_place[i]] = (int64_t)i;
+                local.push_back(order[(size_t)by_place[i]] - first[f].first);
+            }
+            const auto t = in.read(first[f].second);
+            if (!t) break;                               // noted; reported below
+            auto g = gather_table(*t, local);
+            if (!g.ok()) return "--sort: gather failed: " + g.status().ToString();
+            parts.push_back(*g);
+        }
+        if (auto e = read_error(*src); !e.empty()) return e;
+        if (!parts.empty()) {
+            auto t = arrow::ConcatenateTables(parts);
+            if (t.ok()) t = gather_table(**t, back);
+            if (!t.ok()) return "--sort: gather failed: " + t.status().ToString();
+            rows = *t;
+        }
+    } else {
+        for (const auto& k : keys) at.push_back(place(out_cols, k.first));
+        in.open(*src, out_cols, &fx);
+        std::vector<std::shared_ptr<arrow::Table>> parts;
+        int64_t held = 0, best_rows = 0;
+        auto compact = [&]() -> arrow::Status {
+            ARROW_ASSIGN_OR_RAISE(auto t, arrow::ConcatenateTables(parts));
+            ARROW_ASSIGN_OR_RAISE(t, gather_table(*t, best(columns_of(parts, out_cols.size()), at)));
+            held = best_rows = t->num_rows();
+            parts.assign(1, std::move(t));
+            return arrow::Status::OK();
+        };
+        while (auto t = in.next()) {
+            held += t->num_rows();
+            parts.push_back(std::move(t));
+            if (held < keep || held - best_rows < best_rows) continue;
+            if (auto st = compact(); !st.ok()) return "--sort: gather failed: " + st.ToString();
+        }
+        N = in.rows();
+        if (auto e = read_error(*src); !e.empty()) return e;
+        if (!parts.empty()) {
+            if (auto st = compact(); !st.ok()) return "--sort: gather failed: " + st.ToString();
+            rows = parts[0];
+        }
+    }
+    if (!rows) rows = empty_table(in.schema());
+    auto mem = std::make_unique<MemoryTableSource>(rows, "<sorted " + src->path() + ">",
+        sorted_by + "  |  Rows: " + std::to_string(N), src->hidden_for_display());
+    mem->keep_schema(schema, out_cols);
+    mem->set_total_rows(N);
+    src = std::move(mem);
+    return "";
+}
+
 // --sort COL[:asc|:desc] (repeated: further keys): stable-sort the (filtered)
 // rows by those columns and
 // replace `src` with a MemoryTableSource so every downstream view / export
@@ -1045,9 +1232,10 @@ bool sort_rows_by_columns(TabularSource& src, const std::vector<std::pair<int, b
 // but with `project` (an export, where --select names what is written) only
 // the selected columns and the sort column, and each column is gathered
 // straight from the chunks read and released once gathered. The order is
-// stable_sort_positions', as in the interactive `s` sort.
+// stable_sort_positions', as in the interactive `s` sort. With `keep` only
+// that many rows are kept (sort_first_rows).
 std::string build_sort(std::unique_ptr<TabularSource>& src,
-                        const Config& cfg, bool project) {
+                        const Config& cfg, bool project, int64_t keep) {
     auto schema = src->schema();
     int n_fields = schema->num_fields();
     // The keys: (field index, descending), the first deciding.
@@ -1061,6 +1249,9 @@ std::string build_sort(std::unique_ptr<TabularSource>& src,
         if (idx < 0) return "--sort: unknown column '" + k.col + "'";
         keys.push_back({idx, k.desc});
     }
+    std::string sorted_by = "Sorted by ";
+    for (const auto& k : named)
+        sorted_by += (&k == &named[0] ? "" : ", ") + k.col + (k.desc ? " (desc)" : "");
 
     FilterExpr fx;
     if (!cfg.filter_expr.empty()) {
@@ -1068,22 +1259,11 @@ std::string build_sort(std::unique_ptr<TabularSource>& src,
         if (!parse_filter_expr(cfg.filter_expr, *schema, &fx, &ferr)) return "--filter: " + ferr;
     }
 
-    // The columns of the result, in schema order: --select's, or a matrix
-    // tab's first columns the table view shows (cfg.max_cols set without -c,
-    // see main), plus the keys.
-    std::vector<int> out_cols;
-    if (project && (!cfg.select_cols.empty() || (cfg.max_cols > 0 && !cfg.max_cols_set))) {
-        std::vector<std::string> unknown;
-        std::vector<int> sel = select_field_indices(*src, cfg, &unknown, true);
-        if (unknown.empty()) {   // else keep every column; the writer reports it
-            std::vector<char> want((size_t)n_fields, 0);
-            for (int i : sel) want[(size_t)i] = 1;
-            for (const auto& k : keys) want[(size_t)k.first] = 1;
-            for (int i = 0; i < n_fields; ++i) if (want[(size_t)i]) out_cols.push_back(i);
-        }
-    }
-    const bool all = out_cols.empty();
-    if (all) for (int i = 0; i < n_fields; ++i) out_cols.push_back(i);
+    // The columns of the result, in file order.
+    const std::vector<int> out_cols = columns_needed(*src, cfg, project);
+    const bool all = (int)out_cols.size() == n_fields;
+
+    if (keep > 0) return sort_first_rows(src, out_cols, keys, fx, keep, sorted_by);
 
     // Each result column's chunks, as read.
     std::vector<arrow::ArrayVector> cols(out_cols.size());
@@ -1126,12 +1306,7 @@ std::string build_sort(std::unique_ptr<TabularSource>& src,
 
     auto mem = std::make_unique<MemoryTableSource>(sorted,
         "<sorted " + old_path + ">",
-        "Sorted by " + [&] {
-            std::string by;
-            for (const auto& k : named) by += (by.empty() ? "" : ", ") + k.col + (k.desc ? " (desc)" : "");
-            return by;
-        }() +
-        "  |  Rows: " + std::to_string(N),
+        sorted_by + "  |  Rows: " + std::to_string(N),
         hidden_from_src);
     if (!all) mem->keep_schema(schema, out_cols);
     src = std::move(mem);

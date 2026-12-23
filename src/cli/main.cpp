@@ -759,11 +759,26 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
         if (!derr.empty()) { report(cfg.path, derr); return 1; }
     }
 
+    const bool tables_viewer = tui_wanted(cfg) && !src->is_text();
+    // A matrix tab holds every gene (62,710 columns): the table and vertical
+    // views print its first kMatrixViewCols data columns, as -c would, unless
+    // --select or -c chooses (print_table notes the rest). Set before
+    // --sample, --tail and --sort, which then read only those columns.
+    if (!tables_viewer && src->is_matrix_tab() && cfg.select_cols.empty() && !cfg.max_cols_set &&
+        !cfg.delimiter && cfg.parquet_out.empty() && cfg.arrow_out.empty() && !cfg.json_array &&
+        !cfg.json_lines && !cfg.md && !cfg.describe && cfg.unique_cols.empty() && !cfg.count &&
+        !cfg.schema_only && !cfg.stats_only && !cfg.info && !cfg.heatmap && !cfg.validate) {
+        const auto sch = src->schema();
+        const bool label = sch->num_fields() > 0 && sch->field(0)->type()->id() == arrow::Type::STRING;
+        if (sch->num_fields() > kMatrixViewCols + (label ? 1 : 0))
+            cfg.max_cols = kMatrixViewCols + (label ? 1 : 0);
+    }
+
     // --sample N: reservoir-sample N rows, then fall through to normal output.
     // build_sample applies --filter while reading, so clear it afterwards so
     // the rendering layer doesn't redo the work.
     if (cfg.sample_n > 0) {
-        std::string err = build_sample(src, cfg);
+        std::string err = build_sample(src, cfg, /*project=*/!tables_viewer);
         if (!err.empty() && reread(*src)) return kReread;
         if (!err.empty()) { report(cfg.path, err); return 1; }
         cfg.filter_expr.clear();
@@ -783,7 +798,7 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
                                    cfg.unique_cols.empty();
     if (cfg.tail_rows > 0 && !text_tail_streams) {
         bool was_text = src->is_text();
-        std::string err = build_tail(src, cfg);
+        std::string err = build_tail(src, cfg, /*project=*/!tables_viewer);
         if (!err.empty() && reread(*src)) return kReread;
         if (!err.empty()) { report(cfg.path, err); return 1; }
         if (was_text)
@@ -872,7 +887,7 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
     // (TuiStart) rather than a baked-in view; validate them here so a typo is
     // reported instead of silently ignored.
     TuiStart tui_start;
-    const bool tui_view = tui_wanted(cfg) && !src->is_text();
+    const bool tui_view = tables_viewer;
     if (tui_view) {
         if (!cfg.select_cols.empty()) {
             std::vector<std::string> unknown;
@@ -897,24 +912,14 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
         if (si < 0) { report(cfg.path, "--sort: unknown column '" + cfg.sort_col + "'"); return 1; }
     }
 
-    // A matrix tab holds every gene (62,710 columns): the table and vertical
-    // views print its first kMatrixViewCols data columns, as -c would, unless
-    // --select or -c chooses (print_table notes the rest). Set before --sort,
-    // which then reads only those columns.
-    if (!tui_view && src->is_matrix_tab() && cfg.select_cols.empty() && !cfg.max_cols_set &&
-        !cfg.delimiter && cfg.parquet_out.empty() && cfg.arrow_out.empty() && !cfg.json_array &&
-        !cfg.json_lines && !cfg.md && !cfg.describe && cfg.unique_cols.empty() && !cfg.count &&
-        !cfg.schema_only && !cfg.stats_only && !cfg.info && !cfg.heatmap && !cfg.validate) {
-        const auto sch = src->schema();
-        const bool label = sch->num_fields() > 0 && sch->field(0)->type()->id() == arrow::Type::STRING;
-        if (sch->num_fields() > kMatrixViewCols + (label ? 1 : 0))
-            cfg.max_cols = kMatrixViewCols + (label ? 1 : 0);
-    }
-
     // --sort COL: materialise + stable-sort the rows, then fall through to the
     // normal view / export path (which now sees a pre-sorted MemoryTableSource).
     if (!cfg.sort_col.empty() && !tui_sorts) {
-        std::string err = build_sort(src, cfg, /*project=*/!tui_view);
+        // Only the rows the output shows: -n's, for a table 10 without it.
+        const bool table = !cfg.delimiter && !cfg.json_array && !cfg.json_lines && !cfg.md &&
+                           cfg.parquet_out.empty() && cfg.arrow_out.empty();
+        const int64_t keep = !tui_view && (table || cfg.head_rows_set) ? cfg.head_rows : 0;
+        std::string err = build_sort(src, cfg, /*project=*/!tui_view, keep);
         if (!err.empty() && reread(*src)) return kReread;
         if (!err.empty()) { report(cfg.path, err); return 1; }
         cfg.filter_expr.clear();   // applied during the sort's materialisation

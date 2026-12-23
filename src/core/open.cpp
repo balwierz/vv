@@ -1211,8 +1211,7 @@ static ColumnNeed csv_column_need(const Config& cfg) {
                           cfg.describe || !cfg.unique_cols.empty() || cfg.distinct;
     if (!scripted || cfg.interactive) return n;
     if (cfg.schema_only || cfg.list_columns || cfg.list_tabs || cfg.flatten || !cfg.expand_col.empty() ||
-        cfg.heatmap || cfg.validate || cfg.stats_only || cfg.info || cfg.contigs || cfg.sample_n > 0 ||
-        cfg.tail_rows_set)
+        cfg.heatmap || cfg.validate || cfg.stats_only || cfg.info || cfg.contigs)
         return n;
     auto plain = [](std::string t, std::string* out) {
         while (!t.empty() && (t.front() == ' ' || t.front() == '\t')) t.erase(t.begin());

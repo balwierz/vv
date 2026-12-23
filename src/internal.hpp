@@ -1378,6 +1378,7 @@ protected:
     bool                              is_text_ = false;
     bool                              region_applied_ = false;
     std::shared_ptr<arrow::Schema>    full_schema_;   // keep_schema(): else null
+    int64_t                           total_rows_ = -1;
     std::vector<int>                  place_;         // its columns' places in table_, -1: not held
 
 public:
@@ -1389,6 +1390,8 @@ public:
         for (size_t k = 0; k < held.size(); ++k) place_[(size_t)held[k]] = (int)k;
         full_schema_ = std::move(full);
     }
+    // The rows of the whole result when the table holds its first ones alone.
+    void set_total_rows(int64_t n) { total_rows_ = n; }
     // Set when this table was derived from a plain-text source (--tail on a
     // .log), so the frontends keep rendering it as text rather than as a
     // one-column table.
@@ -1416,7 +1419,7 @@ public:
     std::shared_ptr<arrow::Schema> schema() const override {
         return full_schema_ ? full_schema_ : table_->schema();
     }
-    int64_t total_rows() const override { return table_->num_rows(); }
+    int64_t total_rows() const override { return total_rows_ >= 0 ? total_rows_ : table_->num_rows(); }
     int     num_chunks() const override { return 1; }
     ChunkMeta chunk_meta(int) const override {
         return {0, table_->num_rows()};
@@ -1757,17 +1760,19 @@ std::string print_stats_only(TabularSource& src, const Config& cfg);
 
 std::string print_unique(TabularSource& src, const Config& cfg);
 
+// `project`: hold only the columns the rest of the run reads (--select, the
+// --sort keys), for a run that is not a viewer.
 std::string build_sample(std::unique_ptr<TabularSource>& src,
-                          const Config& cfg);
+                          const Config& cfg, bool project = false);
 
 std::string build_tail(std::unique_ptr<TabularSource>& src,
-                        const Config& cfg);
+                        const Config& cfg, bool project = false);
 
 // project: keep only the columns --select names (and the sort column), for
 // a caller whose output is limited to them by name (an export); the TUI's
 // start view refers to columns by index, so it keeps the full schema.
 std::string build_sort(std::unique_ptr<TabularSource>& src,
-                        const Config& cfg, bool project = false);
+                        const Config& cfg, bool project = false, int64_t keep = 0);
 
 std::string build_distinct(std::unique_ptr<TabularSource>& src,
                            Config& cfg);
