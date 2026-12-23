@@ -148,12 +148,16 @@ public:
     // cancels it and queues behind it, so one source never has two readers.
     // Emit recomputeStarted/Finished/Canceled for a progress indicator. The
     // GUI uses these; cancelRecompute() aborts.
-    void    setFilterAsync(const FilterExpr& expr);
+    // `text`: the expression as written (filterText()). A canceled job
+    // leaves the filter and sort keys the rows shown were computed with.
+    void    setFilterAsync(const FilterExpr& expr, const QString& text = {});
+    QString filterText() const { return hasFilter_ ? filterText_ : QString(); }
     void    clearFilterAsync();
     void    sortAsyncByDisplayColumn(int displayCol, Qt::SortOrder order);
     void    sortAsyncByKeys(std::vector<SortKey> keys);   // empty clears
     void    cancelRecompute();
     bool    isComputing() const { return computing_; }
+    bool    isReordering() const { return computing_ && pendingJob_ == Job::Order; }   // a filter / sort
 
     // Async find: scans the whole view off the UI thread (same blank-while-
     // computing discipline as the filter/sort path) and builds a sorted list of
@@ -478,6 +482,15 @@ private:
     std::vector<SortKey> sortKeys_;          // empty = file order
     FilterExpr           filter_;
     bool                 hasFilter_ = false;
+    QString              filterText_;
+    // What order_ was computed with: cancelRecompute() returns to it.
+    struct Applied {
+        std::vector<SortKey> keys;
+        FilterExpr           filter;
+        bool                 hasFilter = false;
+        QString              text;
+    };
+    Applied              applied_;
 
     QRegularExpression   searchRe_;
     bool                 hasSearch_ = false;

@@ -44,7 +44,7 @@ private:
         QWidget*                       page = nullptr;
         TableView*                     view = nullptr;
         ArrowTableModel*               model = nullptr;
-        QString                        filter;   // as applied
+        QString                        filter;   // as applied, or to apply once loaded
     };
     void build(int i);
     void applyFilter();

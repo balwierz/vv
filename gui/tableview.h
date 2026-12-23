@@ -16,6 +16,8 @@ class TableView : public QTableView {
 public:
     explicit TableView(QWidget* parent = nullptr);
     void setModel(QAbstractItemModel* model) override;
+    // Hides QTableView's: the frozen columns follow the header installed.
+    void setHorizontalHeader(QHeaderView* h);
     // Freeze the first `n` visible columns in on-screen order; 0 unfreezes.
     void setFrozenColumns(int n);
     int  frozenColumns() const { return frozen_; }
@@ -38,6 +40,7 @@ protected:
     void updateGeometries() override;
 
 private:
+    void follow(QHeaderView* h);   // its resized, hidden and moved sections
     void sync();            // the overlay's columns, order, widths, geometry
     void place();           // its geometry and vertical scroll
     int  frozenWidth() const;

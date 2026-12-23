@@ -913,6 +913,7 @@ void ArrowTableModel::rebuildOrder() {
     });
     identity_ = !hasFilter_ && v.empty();
     order_ = std::make_shared<std::vector<int64_t>>(std::move(v));
+    applied_ = {sortKeys_, filter_, hasFilter_, filterText_};
     refreshMeta();
 }
 
@@ -947,11 +948,11 @@ void ArrowTableModel::clearFilter() {
 }
 
 // ── Async filter/sort: compute order_ on a worker, swap in on completion ──────
-void ArrowTableModel::setFilterAsync(const FilterExpr& expr) {
-    filter_ = expr; hasFilter_ = true; startRecompute();
+void ArrowTableModel::setFilterAsync(const FilterExpr& expr, const QString& text) {
+    filter_ = expr; hasFilter_ = true; filterText_ = text; startRecompute();
 }
 void ArrowTableModel::clearFilterAsync() {
-    hasFilter_ = false; filter_ = FilterExpr{}; startRecompute();
+    hasFilter_ = false; filter_ = FilterExpr{}; filterText_.clear(); startRecompute();
 }
 void ArrowTableModel::sortAsyncByDisplayColumn(int displayCol, Qt::SortOrder order) {
     std::vector<SortKey> keys;
@@ -1013,6 +1014,7 @@ void ArrowTableModel::onRecomputeDone(uint64_t id, std::vector<int64_t> result, 
     beginResetModel();
     identity_ = !pendingHasFilter_ && result.empty();
     order_ = std::make_shared<std::vector<int64_t>>(std::move(result));
+    applied_ = {sortKeys_, filter_, hasFilter_, filterText_};
     clearChunkCache();
     invalidateFind();                        // match positions are view-relative
     computing_ = false;
@@ -1026,6 +1028,12 @@ void ArrowTableModel::cancelRecompute() {
     if (cancel_) cancel_->store(true);       // the job stops at its next chunk
     ++jobId_;                                // and its result is dropped
     beginResetModel();                       // restore the prior view (order_ unchanged)
+    if (pendingJob_ == Job::Order) {
+        sortKeys_   = applied_.keys;
+        filter_     = applied_.filter;
+        hasFilter_  = applied_.hasFilter;
+        filterText_ = applied_.text;
+    }
     computing_ = false;
     pendingJob_ = Job::None;
     endResetModel();

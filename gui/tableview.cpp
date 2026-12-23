@@ -32,7 +32,16 @@ TableView::TableView(QWidget* parent)
     connect(overlay_->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int v) {
         if (overlay_->isVisible()) verticalScrollBar()->setValue(v);
     });
-    QHeaderView* h = horizontalHeader();
+    follow(horizontalHeader());
+}
+
+void TableView::setHorizontalHeader(QHeaderView* h) {
+    QTableView::setHorizontalHeader(h);   // deletes the one before
+    follow(h);
+    if (frozen_) syncTimer_->start();
+}
+
+void TableView::follow(QHeaderView* h) {
     connect(h, &QHeaderView::sectionResized, this, [this](int logical, int oldSize, int newSize) {
         if (!frozen_) return;
         if (oldSize == 0 || newSize == 0) { syncTimer_->start(); return; }   // hidden / shown

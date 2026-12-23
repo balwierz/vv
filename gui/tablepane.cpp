@@ -156,6 +156,18 @@ void VvTablePane::build(int i) {
             view->horizontalHeader()->setSortIndicatorShown(!next.empty());
             if (!next.empty()) view->horizontalHeader()->setSortIndicator(section, next.front().order);
         });
+    connect(model, &ArrowTableModel::ready, this, [this, i] {
+        if (!filter_ || tabs_[(size_t)i].filter.isEmpty()) return;
+        if (i == pane_->currentIndex()) applyFilter();
+        else tabs_[(size_t)i].filter.clear();
+    });
+    connect(model, &ArrowTableModel::recomputeCanceled, this, [this, i, model, view] {
+        tabs_[(size_t)i].filter = model->filterText();
+        if (filter_ && i == pane_->currentIndex()) filter_->setText(model->filterText());
+        const auto& keys = model->sortKeys();
+        view->horizontalHeader()->setSortIndicatorShown(keys.size() == 1);
+        if (keys.size() == 1) view->horizontalHeader()->setSortIndicator(keys.front().col, keys.front().order);
+    });
     t.page->layout()->addWidget(view);
     t.view = view;
     t.model = model;
@@ -168,6 +180,10 @@ void VvTablePane::applyFilter() {
     const QString text = filter_->text().trimmed();
     message_->hide();
     filter_->setStyleSheet({});
+    if (!t.model->isReady()) {   // no schema to read it against yet: build() applies it
+        t.filter = text;
+        return;
+    }
     if (text.isEmpty()) {
         t.filter.clear();
         t.model->clearFilterAsync();
@@ -183,7 +199,7 @@ void VvTablePane::applyFilter() {
     }
     if (refuseFullPass(t.model, tr("Filtering"))) return;
     t.filter = text;
-    t.model->setFilterAsync(fx);
+    t.model->setFilterAsync(fx, text);
 }
 
 bool VvTablePane::refuseFullPass(ArrowTableModel* m, const QString& what) {

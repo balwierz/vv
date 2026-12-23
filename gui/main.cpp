@@ -487,8 +487,7 @@ public:
         FilterExpr fx; std::string e;
         if (!parse_filter_expr(expr.toStdString(), *m->schema(), &fx, &e))
             return -2;
-        filterText_[m] = expr;
-        m->setFilterAsync(fx);
+        m->setFilterAsync(fx, expr);
         for (int guard = 0; m->isComputing() && guard < 2000000; ++guard)
             QCoreApplication::processEvents();
         return (int)m->viewRows();
@@ -821,6 +820,7 @@ private:
         });
         // The schema and the first rows arrive from the owner thread.
         connect(model, &ArrowTableModel::ready, this, [this, model] {
+            if (waiting_.contains(model)) applyWaiting(model);
             if (model != activeModel()) return;
             syncFileControls();           // the tab's traits came with its schema
             refreshStatus();
@@ -923,12 +923,12 @@ private:
         connect(model, &ArrowTableModel::recomputeFinished, this,
                 [this, model](qint64){ onRecomputeFinished(model); });
         connect(model, &ArrowTableModel::recomputeCanceled, this,
-                [this]{ onRecomputeStopped(); });
+                [this, model]{ onRecomputeStopped(model); });
         // A canceled pass over a stream keeps what it read: read the file
         // again to let it go (the tabs keep their view).
         connect(model, &ArrowTableModel::heldAfterCancel, this, [this, fileId](qint64 bytes) {
             // Not inside the model's own signal: the reload deletes it.
-            QTimer::singleShot(0, this, [this, fileId, bytes] {
+            whenNoPopup([this, fileId, bytes] {
                 if (!reloadFile(fileId)) return;
                 statusBar()->showMessage(tr("Canceled; the %1 of rows it had read were let go")
                     .arg(QLocale().formattedDataSize(bytes, 1, QLocale::DataSizeTraditionalFormat)), 6000);
@@ -986,7 +986,7 @@ private:
             models_.erase(models_.begin() + i);
         }
         tabs_->removeTab(i);
-        if (m) { tabOrigin_.remove(m); filterText_.remove(m); statsCache_.remove(m); keepCol_.remove(m); }
+        if (m) { tabOrigin_.remove(m); waiting_.remove(m); statsCache_.remove(m); keepCol_.remove(m); }
         if (m && m == statsModel_) cancelColumnStats();
         jsonTabs_.erase(w);   // a JSON tree tab: its model, document and temporary copy
         zoomWidths_.remove(w);
@@ -1148,31 +1148,35 @@ private:
     void headerMenu(ArrowTableModel* model, TableView* view, QHeaderView* h, const QPoint& p) {
         const int section = h->logicalIndexAt(p);
         QMenu menu(this);
+        // The tab can be replaced while the menu is open.
+        auto add = [&, m = QPointer(model), v = QPointer(view)](const QString& text, auto fn) {
+            QAction* a = menu.addAction(text);
+            connect(a, &QAction::triggered, this, [m, v, fn] { if (m && v) fn(); });
+            return a;
+        };
         if (section >= 0) {
-            connect(menu.addAction(tr("Sort &Ascending")), &QAction::triggered, this,
+            add(tr("Sort &Ascending"),
                     [=, this] { sortByColumn(model, view, section, Qt::AscendingOrder); });
-            connect(menu.addAction(tr("Sort &Descending")), &QAction::triggered, this,
+            add(tr("Sort &Descending"),
                     [=, this] { sortByColumn(model, view, section, Qt::DescendingOrder); });
         }
         if (section >= 0 && !model->sortKeys().empty() && model->sortColumn() != section) {
-            connect(menu.addAction(tr("Then Sort Ascending")), &QAction::triggered, this,
+            add(tr("Then Sort Ascending"),
                     [=, this] { addSortKey(model, view, section, Qt::AscendingOrder); });
-            connect(menu.addAction(tr("Then Sort Descending")), &QAction::triggered, this,
+            add(tr("Then Sort Descending"),
                     [=, this] { addSortKey(model, view, section, Qt::DescendingOrder); });
         }
-        QAction* clr = menu.addAction(tr("Clear &Sort"));
-        clr->setEnabled(model->sortColumn() >= 0);
-        connect(clr, &QAction::triggered, this, [=, this] { clearSortOf(model, view); });
+        add(tr("Clear &Sort"), [=, this] { clearSortOf(model, view); })->setEnabled(model->sortColumn() >= 0);
         if (section >= 0) {
             menu.addSeparator();
-            connect(menu.addAction(tr("&Hide Column")), &QAction::triggered, this,
+            add(tr("&Hide Column"),
                     [=, this] { view->setColumnHidden(section, true); refreshColumnsMenu(); });
             // Coloured bases / qualities can be turned off for the column.
             if (auto* sd = dynamic_cast<SequenceDelegate*>(view->itemDelegateForColumn(section))) {
-                QAction* plain = menu.addAction(sd->kind() == SequenceDelegate::Kind::Bases      ? tr("Plain Bases")
+                const QString plain = (sd->kind() == SequenceDelegate::Kind::Bases      ? tr("Plain Bases")
                                                 : sd->kind() == SequenceDelegate::Kind::Residues ? tr("Plain Residues")
                                                                                                  : tr("Plain Qualities"));
-                connect(plain, &QAction::triggered, this, [view, section] {
+                add(plain, [view, section] {
                     view->setItemDelegateForColumn(section, nullptr);
                     // The ruler counts fixed-width characters: gone with them.
                     if (auto* th = dynamic_cast<TypedHeaderView*>(view->horizontalHeader()))
@@ -1184,11 +1188,11 @@ private:
             int upTo = 0;
             for (int vis = 0; vis <= view->horizontalHeader()->visualIndex(section); ++vis)
                 upTo += !view->isColumnHidden(view->horizontalHeader()->logicalIndex(vis));
-            connect(menu.addAction(upTo == 1 ? tr("&Freeze This Column") : tr("&Freeze Columns up to Here")),
-                    &QAction::triggered, this, [this, view, upTo] { setFrozenColumns(view, upTo); });
+            add(upTo == 1 ? tr("&Freeze This Column") : tr("&Freeze Columns up to Here"),
+                [this, view, upTo] { setFrozenColumns(view, upTo); });
             if (view->frozenColumns() > 0)
-                connect(menu.addAction(tr("&Unfreeze Columns")), &QAction::triggered, this,
-                        [this, view] { setFrozenColumns(view, 0); });
+                add(tr("&Unfreeze Columns"),
+                    [this, view] { setFrozenColumns(view, 0); });
             // The field reference's entry for this column, when it has one.
             const QString name = model->headerData(section, Qt::Horizontal, Qt::DisplayRole).toString();
             if (const QString anchor = HelpDialog::anchorFor(name); !anchor.isEmpty())
@@ -2188,7 +2192,7 @@ private:
         ArrowTableModel* m = i < (int)models_.size() ? models_[(size_t)i] : nullptr;
         QTableView* v = i < (int)views_.size() ? views_[(size_t)i] : nullptr;
         if (!m || !v || !m->isReady()) return s;
-        if (m->hasFilter()) s.filter = filterText_.value(m);
+        s.filter = m->filterText();
         for (const auto& k : m->sortKeys())
             s.sort.append({m->columnName(k.col), k.order == Qt::DescendingOrder});
         auto* h = v->horizontalHeader();
@@ -2243,12 +2247,12 @@ private:
             st.filter.clear();
             st.sort.clear();
         }
-        if (!st.filter.isEmpty()) {
+        // A filter typed while the tab was loading is newer than the state's.
+        if (!st.filter.isEmpty() && !m->hasFilter()) {
             FilterExpr fx;
             std::string err;
             if (parse_filter_expr(st.filter.toStdString(), *m->schema(), &fx, &err)) {
-                filterText_[m] = st.filter;
-                m->setFilterAsync(fx);
+                m->setFilterAsync(fx, st.filter);
                 recompute = true;
                 if (m == activeModel()) filterEdit_->setText(st.filter);
             }
@@ -2348,14 +2352,19 @@ private:
             if (!changedFiles_.contains(f.id)) { changedFiles_.insert(f.id); any = true; }
         }
         if (any) syncFileControls();
-        if (!reload.isEmpty()) QTimer::singleShot(0, this, [this, reload] { reloadChangedFiles(reload); });
+        if (!reload.isEmpty()) whenNoPopup([this, reload] { reloadChangedFiles(reload); });
+    }
+    // Run `fn`, which replaces tabs, from the event loop once no menu or
+    // dialog is open: they hold the tab they were opened on.
+    void whenNoPopup(std::function<void()> fn, int ms = 0) {
+        QTimer::singleShot(ms, this, [this, fn = std::move(fn)]() mutable {
+            if (QApplication::activePopupWidget() || QApplication::activeModalWidget()) whenNoPopup(std::move(fn), 200);
+            else fn();
+        });
     }
     // Reload each of `ids` that still differs from its stamp. One that cannot
     // be read gets the bar.
     void reloadChangedFiles(const QList<int>& ids) {
-        // A dialog may be asking about a tab that a reload replaces: these
-        // files are found again at the next check (the window's activation).
-        if (QApplication::activeModalWidget()) return;
         bool bar = false;
         for (int id : ids) {
             const OpenFile* f = fileById(id);
@@ -3225,7 +3234,8 @@ private:
         updateColumnLocation();
     }
     QString activeFilterText(ArrowTableModel* m) const {
-        return m->hasFilter() ? filterText_.value(m) : QString();
+        if (const auto w = waiting_.constFind(m); w != waiting_.cend() && !w->filter.isEmpty()) return w->filter;
+        return m->filterText();
     }
     void cancelColumnStats() {
         if (statsProg_) statsProg_->cancel = true;
@@ -3526,7 +3536,10 @@ private:
             if (!confirmFullPass(m, tr("Sorting by %1").arg(names.join(QStringLiteral(", "))))) return;
         }
         m->sortAsyncByKeys(keys);
-        if (!v) return;
+        if (v) showSortKeys(m, v);
+    }
+    static void showSortKeys(ArrowTableModel* m, QTableView* v) {
+        const auto& keys = m->sortKeys();
         QHeaderView* h = v->horizontalHeader();
         h->setSortIndicatorShown(keys.size() == 1);
         if (keys.size() == 1) h->setSortIndicator(keys.front().col, keys.front().order);
@@ -3685,9 +3698,14 @@ private:
         auto* m = activeModel();
         if (!m) return;
         QString text = filterEdit_->text().trimmed();
+        if (!m->isReady()) {   // no schema to read it against yet: applyWaiting()
+            waiting_[m].filter = text;
+            filterEdit_->setStyleSheet({});
+            statusBar()->showMessage(tr("The filter is applied once the tab has loaded"), 4000);
+            return;
+        }
         if (text.isEmpty()) {
             filterEdit_->setStyleSheet({});
-            filterText_.remove(m);
             m->clearFilterAsync();   // status updates on recomputeFinished
             return;
         }
@@ -3704,9 +3722,20 @@ private:
             statusBar()->showMessage(tr("The filter was not applied"), 4000);
             return;
         }
-        filterText_[m] = text;
-        m->setFilterAsync(fx);       // runs off the UI thread; result on finish
+        m->setFilterAsync(fx, text);       // runs off the UI thread; result on finish
         rememberFilter(text);
+    }
+    // What was entered in the Filter and Find boxes while `m` was loading (or,
+    // for Find, being filtered or sorted), once it can be done. Only for the
+    // tab on screen: elsewhere it is dropped.
+    void applyWaiting(ArrowTableModel* m) {
+        const Waiting w = waiting_.take(m);
+        if (m != activeModel()) return;
+        if (!w.filter.isEmpty()) {
+            filterEdit_->setText(w.filter);
+            applyFilter();
+        }
+        if (w.find) doFind(w.forward);      // waits again behind that filter
     }
 
     // The settings key of the active tab's format family ("alignments",
@@ -3883,7 +3912,14 @@ private:
         if (JsonTab* jt = activeJsonTab()) { doJsonFind(jt, forward); return; }
         auto* m = activeModel();
         auto* v = activeView();
-        if (!m || !v || m->isComputing()) return;   // a worker already owns src_
+        if (!m || !v) return;
+        if (!m->isReady() || m->isReordering()) {
+            Waiting& w = waiting_[m];
+            w.find = !findEdit_->text().isEmpty();
+            w.forward = forward;
+            return;
+        }
+        if (m->isComputing()) return;        // a find already runs
         QString pat = findEdit_->text();
         if (pat.isEmpty()) { m->clearSearch(); return; }
         QRegularExpression re(pat, QRegularExpression::CaseInsensitiveOption);
@@ -4154,7 +4190,7 @@ public:
         s.samples = QString::fromStdString(fo.samples);
         s.matrix  = QString::fromStdString(fo.matrix);
         s.types   = QString::fromStdString(fo.types);
-        if (m->hasFilter()) s.filter = filterText_.value(m);
+        s.filter = m->filterText();
         for (const auto& k : m->sortKeys())
             s.sort.append({m->columnName(k.col), k.order == Qt::DescendingOrder});
         // Hidden columns: name the visible ones. --select takes an exact name
@@ -4267,6 +4303,102 @@ public:
         t.start();
         while (t.elapsed() < 800) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         return QStringLiteral("loading=%1 tabs=%2").arg(loading ? 1 : 0).arg(tabs_->count());
+    }
+    // Window self-test: show tab `i` and at once, while its schema is read,
+    // enter a filter and a find. Then the rows, the filter and the cell found.
+    QString earlyInputForTest(int i, const QString& filter, const QString& find) {
+        tabs_->setCurrentIndex(i);
+        const auto* m0 = activeModel();
+        const bool loading = m0 && !m0->isReady();
+        filterEdit_->setText(filter);
+        applyFilter();
+        findEdit_->setText(find);
+        doFind(true);
+        waitIdleForTest();
+        auto* m = activeModel();
+        if (!m) return QStringLiteral("no table");
+        const QModelIndex at = activeView()->currentIndex();
+        ArrowTableModel::SyncReads now(m);
+        return QStringLiteral("loading=%1 rows=%2 filter=%3 found=%4").arg(loading ? 1 : 0).arg(m->rowCount())
+            .arg(m->filterText(), at.isValid() ? m->data(at, Qt::DisplayRole).toString() : QString());
+    }
+    // Window self-test: filter by `first`, then start a filter by `second`
+    // and a sort, and cancel: what the box, the header and the view state say.
+    QString cancelStateForTest(const QString& first, const QString& second) {
+        waitIdleForTest();
+        auto* m = activeModel();
+        auto* v = activeView();
+        if (!m || !v) return QStringLiteral("no table");
+        useFilter(first);
+        waitIdleForTest();
+        std::promise<void> gate;
+        m->postToOwnerForTest([f = gate.get_future().share()] { f.wait(); });
+        useFilter(second);
+        setSortKeys(m, v, {{0, Qt::AscendingOrder}}, /*ask=*/false);
+        m->cancelRecompute();
+        gate.set_value();
+        waitIdleForTest();
+        const TabViewState st = captureViewState(tabs_->currentIndex());
+        return QStringLiteral("rows=%1 box=%2 state=%3 keys=%4 mark=%5").arg(m->rowCount())
+            .arg(filterEdit_->text(), st.filter).arg(st.sort.size())
+            .arg(v->horizontalHeader()->isSortIndicatorShown() ? 1 : 0);
+    }
+    // Window self-test, after freezeForTest: the frozen columns after a
+    // resize, a zoom, a hide and a move in the table's header.
+    QString freezeFollowForTest() {
+        auto* v = dynamic_cast<TableView*>(activeView());
+        if (!v || !v->frozenColumns()) return QStringLiteral("nothing frozen");
+        auto same = [v] {
+            QElapsedTimer t;
+            t.start();
+            while (t.elapsed() < 150) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            int vis = 0;
+            for (; vis < v->horizontalHeader()->count(); ++vis)
+                if (!v->isColumnHidden(v->horizontalHeader()->logicalIndex(vis))) break;
+            const int c = v->horizontalHeader()->logicalIndex(vis);
+            return v->frozenLogical().value(0, -1) == c && v->frozenView()->columnWidth(c) == v->columnWidth(c) ? 1 : 0;
+        };
+        const int c = v->frozenLogical().value(0);
+        v->setColumnWidth(c, v->columnWidth(c) + 37);
+        QString out = QStringLiteral("resize=%1").arg(same());
+        setZoom(150);
+        out += QStringLiteral(" zoom=%1").arg(same());
+        v->setColumnHidden(c, true);
+        out += QStringLiteral(" hide=%1").arg(same());
+        v->horizontalHeader()->moveSection(v->horizontalHeader()->count() - 1, 0);
+        return out + QStringLiteral(" move=%1").arg(same());
+    }
+    // Window self-test: the file changes (`line` appended) while a header's
+    // menu is open and files are read again by themselves. The tab is
+    // replaced after the menu closes, not under it.
+    QString menuReloadForTest(const QString& line) {
+        waitIdleForTest();
+        const QPointer<ArrowTableModel> m(activeModel());
+        auto* v = dynamic_cast<TableView*>(activeView());
+        const OpenFile* f = activeFile();
+        if (!m || !v || !f) return QStringLiteral("no table");
+        reloadChanged_ = true;
+        const QString path = f->path;
+        show();
+        bool open = false, kept = false;
+        QTimer::singleShot(100, this, [&] {
+            QFile file(path);
+            if (file.open(QIODevice::Append)) file.write((line + QLatin1Char('\n')).toUtf8());
+            file.close();
+            checkChangedFiles();
+            QTimer::singleShot(600, this, [&] {
+                open = QApplication::activePopupWidget() != nullptr;
+                kept = !m.isNull();
+                if (auto* p = QApplication::activePopupWidget()) p->close();
+            });
+        });
+        headerMenu(m, v, v->horizontalHeader(), QPoint(5, 5));
+        QElapsedTimer t;
+        t.start();
+        while (m && t.elapsed() < 5000) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        waitIdleForTest();
+        return QStringLiteral("open=%1 kept=%2 replaced=%3 rows=%4").arg(open ? 1 : 0).arg(kept ? 1 : 0)
+            .arg(m ? 0 : 1).arg(activeModel() ? activeModel()->rowCount() : -1);
     }
     // The self-test reads values right after an action; with reads on the
     // owner thread, pump events until every built tab has its schema, no job
@@ -4537,7 +4669,7 @@ public:
             filterEdit_->setText(o.filter);
             applyFilter(/*ask=*/false);
             settle(m);
-            if (!filterText_.contains(m))
+            if (!m->hasFilter())
                 errs << tr("--filter: %1").arg(statusBar()->currentMessage());
         }
         if (m && !o.sort.isEmpty())
@@ -4929,7 +5061,7 @@ private:
             view->selectionModel()->select(idx, QItemSelectionModel::ClearAndSelect);
             view->setCurrentIndex(idx);
         }
-        QMenu menu(view);
+        QMenu menu(this);
         QAction* copyCell = menu.addAction(tr("&Copy"));
         copyCell->setShortcut(QKeySequence::Copy);
         connect(copyCell, &QAction::triggered, this, [this]{ copySelection(); });
@@ -4946,11 +5078,19 @@ private:
             const QString what = cellFilterLabel(m, cells);
             menu.addSeparator();
             connect(menu.addAction(tr("&Filter to %1").arg(what)), &QAction::triggered, this,
-                    [this, m, cells] { applyCellFilter(m, cells, false); });
+                    [this, tab = QPointer(m), cells, at = QPersistentModelIndex(idx)] {
+                        if (tab && at.isValid()) applyCellFilter(tab, cells, false);
+                    });
             connect(menu.addAction(tr("&Exclude %1").arg(what)), &QAction::triggered, this,
-                    [this, m, cells] { applyCellFilter(m, cells, true); });
+                    [this, tab = QPointer(m), cells, at = QPersistentModelIndex(idx)] {
+                        if (tab && at.isValid()) applyCellFilter(tab, cells, true);
+                    });
             connect(menu.addAction(tr("Column &Statistics")), &QAction::triggered, this,
-                    [this, view, idx] { view->setCurrentIndex(idx); showColumnTab(); });
+                    [this, tab = QPointer(view), at = QPersistentModelIndex(idx)] {
+                        if (!tab || !at.isValid()) return;
+                        tab->setCurrentIndex(at);
+                        showColumnTab();
+                    });
             if (const OpenFile* f = activeFile(); f && m)
                 addGgAction(menu, f, rowLocus(m, idx.row(), f->feat.format));
             menu.addSeparator();
@@ -5309,6 +5449,7 @@ private:
         if (colTimer_) colTimer_->start();
         progress_->setVisible(false);
         cancelBtn_->setVisible(false);
+        if (waiting_.contains(m)) QTimer::singleShot(0, this, [this, m = QPointer(m)] { if (m) applyWaiting(m); });
         if (m != activeModel()) return;
         if (m->hasFilter())
             statusBar()->showMessage(tr("filter: %1 / %2 rows  —  %3")
@@ -5318,8 +5459,16 @@ private:
         else
             refreshStatus();
     }
-    void onRecomputeStopped() {           // canceled
+    // Canceled: the rows are the ones from before, and so are the Filter box
+    // and the header's sort marks.
+    void onRecomputeStopped(ArrowTableModel* m) {
         computingModel_ = nullptr;
+        waiting_.remove(m);
+        if (m == activeModel()) {
+            filterEdit_->setText(m->filterText());
+            filterEdit_->setStyleSheet({});
+        }
+        if (auto* v = viewOf(m)) showSortKeys(m, v);
         progress_->setVisible(false);
         cancelBtn_->setVisible(false);
         statusBar()->showMessage(tr("canceled"), 2000);
@@ -5453,7 +5602,9 @@ private:
     QMap<ArrowTableModel*, StatsCache>    statsCache_;
     struct TabOrigin { QString path; bool primary = true; QString expand; bool reopen = true; };
     QMap<ArrowTableModel*, TabOrigin>     tabOrigin_;    // file + first-tab flag
-    QMap<ArrowTableModel*, QString>       filterText_;   // applied --filter text
+    // Entered while the tab was busy; see applyWaiting().
+    struct Waiting { QString filter; bool find = false, forward = true; };
+    QHash<ArrowTableModel*, Waiting>      waiting_;
     // Export View As…: one export at a time, on a worker thread.
     QAction*                              exportAction_   = nullptr;
     QFutureWatcher<QString>*              exportWatcher_  = nullptr;
@@ -6526,6 +6677,19 @@ int main(int argc, char** argv) {
             std::printf("cells %s\n", win.cellsForTest(QString::fromLocal8Bit(ce)).toUtf8().constData());
         if (const char* cl = std::getenv("VVG_CLOSE_LOADING"); cl && *cl)
             std::printf("close-loading %s\n", win.closeLoadingForTest(std::atoi(cl)).toUtf8().constData());
+        // Input on a busy tab: VVG_EARLY="<tab>;<filter>;<find>" with
+        // VVG_TEST_READ_DELAY_MS, VVG_CANCEL_STATE="<filter>;<filter>",
+        // VVG_MENU_RELOAD=<line>.
+        if (const char* ea = std::getenv("VVG_EARLY"); ea && *ea) {
+            const QStringList q = QString::fromLocal8Bit(ea).split(QLatin1Char(';'));
+            std::printf("early %s\n", win.earlyInputForTest(q.value(0).toInt(), q.value(1), q.value(2)).toUtf8().constData());
+        }
+        if (const char* cs = std::getenv("VVG_CANCEL_STATE"); cs && *cs) {
+            const QStringList q = QString::fromLocal8Bit(cs).split(QLatin1Char(';'));
+            std::printf("cancel-state %s\n", win.cancelStateForTest(q.value(0), q.value(1)).toUtf8().constData());
+        }
+        if (const char* mr = std::getenv("VVG_MENU_RELOAD"); mr && *mr)
+            std::printf("menu-reload %s\n", win.menuReloadForTest(QString::fromLocal8Bit(mr)).toUtf8().constData());
         // Optional superseded-jobs check: VVG_RACE="<filter>" (raceForTest).
         if (const char* rc = std::getenv("VVG_RACE"); rc && *rc)
             std::printf("race %s\n", win.raceForTest(QString::fromLocal8Bit(rc)).toUtf8().constData());
@@ -6553,6 +6717,8 @@ int main(int argc, char** argv) {
             const QStringList q = QString::fromLocal8Bit(fz).split(QLatin1Char(','));
             std::printf("freeze %s\n", win.freezeForTest(q.value(0).toInt(), q.value(1, QStringLiteral("420")).toInt())
                                            .toUtf8().constData());
+            if (const char* ff = std::getenv("VVG_FREEZE_FOLLOW"); ff && *ff)
+                std::printf("freeze-follow %s\n", win.freezeFollowForTest().toUtf8().constData());
         }
         // Optional session checks: VVG_REOPEN_CLOSED=<tab> closes that tab
         // and reopens it; VVG_SESSION_SAVE=1 saves the session as closing the

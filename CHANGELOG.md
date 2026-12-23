@@ -86,6 +86,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   integer column with every digit.
 - `--csv` of one column writes an empty value as `""`: CSV readers skip the
   blank line it was.
+- **vvg: Filter or Find entered while a tab loads** is applied once it has
+  loaded; the filter crashed vvg (and the file managers' preview), and the
+  find reported no match. A find entered during a filter or sort follows it.
+- vvg: a file that changes on disk while a context menu is open is read again
+  after the menu closes; choosing from the menu crashed.
+- vvg: frozen columns follow a column's resize, hide and move and the zoom.
+- vvg: canceling a filter or sort leaves the previous one in the Filter box,
+  the header, exports and *Copy Command*; they took the canceled one.
 
 ## [1.39.0] - 2026-12-07
 
