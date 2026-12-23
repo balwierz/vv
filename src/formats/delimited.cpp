@@ -364,15 +364,60 @@ static std::string cut_fields(const std::string& in, int n) {
     return out;
 }
 
+// The records of a piece of delimited text that starts at a record's start.
+// With `quoting`, a double quote at the start of a field opens a quoted field
+// and `""` inside one is a literal quote (Arrow's parser has the same rules: a
+// quote anywhere else is text), so a newline inside quotes ends no record.
+struct RecordScan {
+    size_t last_end = std::string_view::npos;   // the last newline that ends a record
+    size_t longest = 0;                         // bytes of the longest complete record
+    bool   quoted_newline = false;
+    bool   open_quote = false;                  // the text ends inside a quoted field
+};
+static RecordScan scan_records(std::string_view s, char delim, bool quoting) {
+    RecordScan r;
+    size_t start = 0, pos = 0;
+    while (pos <= s.size()) {
+        size_t q = quoting ? s.find('"', pos) : std::string_view::npos;
+        const size_t stop = q == std::string_view::npos ? s.size() : q;
+        while (pos < stop) {
+            const void* nl = std::memchr(s.data() + pos, '\n', stop - pos);
+            if (!nl) break;
+            r.last_end = (size_t)(static_cast<const char*>(nl) - s.data());
+            r.longest = std::max(r.longest, r.last_end - start);
+            start = pos = r.last_end + 1;
+        }
+        if (q == std::string_view::npos) break;
+        if (q > 0 && s[q - 1] != delim && s[q - 1] != '\n') { pos = q + 1; continue; }
+        size_t c = q + 1;
+        for (;;) {
+            c = s.find('"', c);
+            if (c == std::string_view::npos || c + 1 >= s.size() || s[c + 1] != '"') break;
+            c += 2;
+        }
+        const size_t end = c == std::string_view::npos ? s.size() : c;
+        if (std::memchr(s.data() + q, '\n', end - q)) r.quoted_newline = true;
+        if (c == std::string_view::npos) { r.open_quote = true; break; }
+        pos = c + 1;
+    }
+    return r;
+}
+// How far a quoted field may run before its opening quote is taken for text.
+constexpr size_t kMaxQuotedField = (size_t)64 << 20;
+
 // Parses delimited text on several threads. Arrow's StreamingReader parses
 // its blocks one after another; this reader cuts the (decoded) stream into
-// blocks at the last newline before `block` bytes — a record longer than
+// blocks at the last record end before `block` bytes — a record longer than
 // that extends its block to its end — and parses up to `threads` of them at
 // once, each by a single-threaded StreamingReader over the block's bytes
 // with the column names and every column's type given (no inference), so
 // each block reads exactly as the serial reader would read it. Batches come
-// out in file order. Like Arrow's own chunker with newlines_in_values off,
-// it takes a newline inside a quoted field for the end of a record.
+// out in file order. Whether a newline ends a record or stands in a quoted
+// field is found by reading every quote up to it; that is left to the parsing
+// threads: a block is cut at its last newline, the thread that parses it
+// checks that it does not end inside quotes, and the first one that does is
+// cut again, with everything read after it, one record end at a time from
+// there on (`exact_`; from the start when the sample has such a newline).
 // `skip_first` drops the header row at the start of the first block.
 class ParallelCsvReader : public arrow::RecordBatchReader {
 public:
@@ -381,10 +426,10 @@ public:
                       std::shared_ptr<arrow::Schema> schema,
                       arrow::csv::ReadOptions ropts, arrow::csv::ParseOptions popts,
                       arrow::csv::ConvertOptions copts, int64_t block, int threads,
-                      bool skip_first, int cut = 0)
+                      bool skip_first, int cut = 0, bool exact = false)
         : input_(std::move(input)), schema_(std::move(schema)), ropts_(std::move(ropts)),
           popts_(std::move(popts)), copts_(std::move(copts)), block_(block),
-          threads_(std::max(1, threads)), skip_first_(skip_first), cut_(cut) {
+          threads_(std::max(1, threads)), skip_first_(skip_first), cut_(cut), exact_(exact) {
         ropts_.column_names.clear();
         for (const auto& f : schema_->fields()) ropts_.column_names.push_back(f->name());
         ropts_.autogenerate_column_names = false;
@@ -402,7 +447,7 @@ public:
         }
     }
     ~ParallelCsvReader() override {
-        for (auto& f : inflight_) if (f.valid()) f.wait();
+        for (auto& b : inflight_) if (b.result.valid()) b.result.wait();
     }
     std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
 
@@ -412,8 +457,21 @@ public:
         while (ready_.empty()) {
             ARROW_RETURN_NOT_OK(fill());
             if (inflight_.empty()) return arrow::Status::OK();     // end of the stream
-            arrow::Result<Batches> r = inflight_.front().get();
+            const bool open_quote = inflight_.front().wait_open_quote();
+            if (open_quote && !exact_) {
+                // Not a record's end: this block and those after it again.
+                std::string again;
+                for (auto& b : inflight_) { b.result.wait(); again += *b.data; }
+                skip_first_ = inflight_.front().first;
+                inflight_.clear();
+                carry_ = again + carry_;
+                exact_ = true;
+                continue;
+            }
+            arrow::Result<Batches> r = inflight_.front().result.get();
+            auto spent = std::move(inflight_.front().data);
             inflight_.pop_front();
+            if (spent && spent.use_count() == 1) spare_.push_back(std::move(*spent));
             if (!r.ok()) {
                 // Arrow numbers rows within the block ("Row #26108: "), which
                 // means nothing to the reader; the serial reader's message
@@ -438,35 +496,46 @@ public:
 private:
     // Keep `threads_` blocks being parsed.
     arrow::Status fill() {
-        while (!eof_ && (int)inflight_.size() < threads_) {
-            std::string chunk = std::move(carry_);
+        while ((!eof_ || !carry_.empty()) && (int)inflight_.size() < threads_) {
+            std::string chunk;
+            if (!spare_.empty()) { chunk = std::move(spare_.back()); spare_.pop_back(); }
+            chunk.assign(carry_);
             carry_.clear();
-            auto more = [&](int64_t want) -> arrow::Status {
-                ARROW_ASSIGN_OR_RAISE(auto b, input_->Read(want));
-                if (b->size() == 0) eof_ = true;
-                else chunk.append(reinterpret_cast<const char*>(b->data()), (size_t)b->size());
-                return arrow::Status::OK();
-            };
-            while (!eof_ && (int64_t)chunk.size() < block_)
-                ARROW_RETURN_NOT_OK(more(block_ - (int64_t)chunk.size()));
-            if (!eof_) {
-                size_t nl = chunk.rfind('\n');
-                while (nl == std::string::npos && !eof_) {      // a record longer than the block
-                    ARROW_RETURN_NOT_OK(more(block_));
-                    nl = chunk.rfind('\n');
+            for (size_t want = (size_t)block_;; want *= 2) {    // doubled for a longer record
+                while (!eof_ && chunk.size() < want) {
+                    ARROW_ASSIGN_OR_RAISE(auto b, input_->Read((int64_t)(want - chunk.size())));
+                    if (b->size() == 0) eof_ = true;
+                    else chunk.append(reinterpret_cast<const char*>(b->data()), (size_t)b->size());
                 }
-                if (nl != std::string::npos && !eof_) {
-                    carry_ = chunk.substr(nl + 1);
-                    chunk.resize(nl + 1);
-                }
+                if (eof_ && chunk.size() <= want) break;
+                const std::string_view head(chunk.data(), std::min(want, chunk.size()));
+                size_t nl = std::string_view::npos;
+                if (exact_ && popts_.quoting)
+                    nl = scan_records(head, popts_.delimiter, true).last_end;
+                if (!exact_ || !popts_.quoting || (nl == std::string_view::npos && want > kMaxQuotedField))
+                    nl = head.rfind('\n');
+                if (nl == std::string_view::npos) continue;
+                carry_.assign(chunk, nl + 1, std::string::npos);
+                chunk.resize(nl + 1);
+                break;
             }
             if (chunk.empty()) continue;
             arrow::csv::ReadOptions ro = ropts_;
+            Block blk;
+            blk.first = skip_first_;
             if (skip_first_) { ro.skip_rows = 1; skip_first_ = false; }
             ro.block_size = (int32_t)std::min<int64_t>((int64_t)chunk.size() + 1, INT32_MAX);
             auto data = std::make_shared<std::string>(std::move(chunk));
-            inflight_.push_back(std::async(std::launch::async,
-                [data, ro, po = popts_, co = copts_, cut = cut_]() mutable -> arrow::Result<Batches> {
+            const bool check = popts_.quoting && !exact_ && !(eof_ && carry_.empty());
+            blk.data = data;
+            blk.open_quote = std::make_shared<bool>(false);
+            blk.result = std::async(std::launch::async,
+                [data, ro, po = popts_, co = copts_, cut = cut_, check,
+                 open_quote = blk.open_quote]() mutable -> arrow::Result<Batches> {
+                    if (check && scan_records(*data, po.delimiter, true).open_quote) {
+                        *open_quote = true;
+                        return Batches{};
+                    }
                     if (cut > 0) {
                         *data = cut_fields(*data, cut);
                         ro.block_size = (int32_t)std::min<int64_t>((int64_t)data->size() + 1, INT32_MAX);
@@ -484,7 +553,8 @@ private:
                         out.push_back(std::move(b));
                     }
                     return out;
-                }));
+                });
+            inflight_.push_back(std::move(blk));
         }
         return arrow::Status::OK();
     }
@@ -500,7 +570,16 @@ private:
     int                                     cut_;      // > 0: lines cut to that many fields
     bool                                    eof_ = false;
     std::string                             carry_;
-    std::deque<std::future<arrow::Result<Batches>>> inflight_;
+    bool                                    exact_;    // cut at record ends only
+    struct Block {
+        std::future<arrow::Result<Batches>> result;
+        std::shared_ptr<std::string>        data;        // its text, to cut again
+        std::shared_ptr<bool>               open_quote;  // it ended inside quotes
+        bool                                first = false;
+        bool wait_open_quote() const { result.wait(); return *open_quote; }
+    };
+    std::deque<Block>                       inflight_;
+    std::vector<std::string>                spare_;    // buffers of parsed blocks
     std::deque<std::shared_ptr<arrow::RecordBatch>> ready_;
     arrow::Status                           status_;
 };
@@ -535,28 +614,38 @@ struct BadRowLog {
     ~BadRowLog() { if (out) std::fclose(out); }
 };
 
-// The fields of a delimited line: delimiters outside double quotes, plus one.
-static int count_fields(std::string_view line, char delim, bool quoted) {
-    if (!quoted || line.find('"') == std::string_view::npos)
-        return 1 + (int)std::count(line.begin(), line.end(), delim);
-    int n = 1;
-    bool inq = false;
-    for (char c : line) {
-        if (quoted && c == '"') inq = !inq;
-        else if (c == delim && !inq) ++n;
+// The position after each field of a delimited record (its delimiter, or the
+// end), quotes as in scan_records: calls f(position) until it returns false.
+template <class F>
+static void each_field_end(std::string_view rec, char delim, bool quoted, F&& f) {
+    size_t pos = 0;
+    for (;;) {
+        if (quoted && pos < rec.size() && rec[pos] == '"') {
+            size_t c = pos + 1;
+            for (;;) {
+                c = rec.find('"', c);
+                if (c == std::string_view::npos || c + 1 >= rec.size() || rec[c + 1] != '"') break;
+                c += 2;
+            }
+            pos = c == std::string_view::npos ? rec.size() : c + 1;
+        }
+        const size_t d = rec.find(delim, pos);
+        if (!f(d == std::string_view::npos ? rec.size() : d) || d == std::string_view::npos) return;
+        pos = d + 1;
     }
+}
+static int count_fields(std::string_view rec, char delim, bool quoted) {
+    int n = 0;
+    each_field_end(rec, delim, quoted, [&](size_t) { ++n; return true; });
     return n;
 }
 
-// The line cut to its first `fields` fields.
-static void cut_to_fields(std::string* line, char delim, bool quoted, int fields) {
-    bool inq = false;
-    int n = 1;
-    for (size_t k = 0; k < line->size(); ++k) {
-        const char c = (*line)[k];
-        if (quoted && c == '"') inq = !inq;
-        else if (c == delim && !inq && ++n > fields) { line->resize(k); return; }
-    }
+// The record cut to its first `fields` fields.
+static void cut_to_fields(std::string* rec, char delim, bool quoted, int fields) {
+    int n = 0;
+    size_t end = rec->size();
+    each_field_end(*rec, delim, quoted, [&](size_t e) { end = e; return ++n < fields; });
+    rec->resize(end);
 }
 
 // --on-bad-row skip / null: every data line's field count checked against
@@ -580,14 +669,51 @@ class FieldCountStream : public arrow::io::InputStream {
     std::string  out_buf_;
     size_t       out_pos_    = 0;
     bool         inner_done_ = false;
+    std::deque<std::string> ahead_;    // lines read past an unclosed quote
+
+    // The next physical line; false at the end of the stream.
+    bool next_line(std::string* line) {
+        if (!ahead_.empty()) {
+            *line = std::move(ahead_.front());
+            ahead_.pop_front();
+            return true;
+        }
+        if (inner_done_) return false;
+        const bool ok = lr_.read_line(line);
+        if (!ok) inner_done_ = true;
+        return ok || !line->empty();
+    }
+    // out_buf_ ends inside a quoted field: append the lines it goes on over.
+    // Only when that gives a record of the expected width; otherwise the quote
+    // is a stray one, the line stands alone and the lines after it are kept.
+    void join_quoted() {
+        std::string rec = out_buf_, line;
+        std::vector<std::string> used;
+        for (bool open = true; open;) {
+            if (rec.size() > kMaxQuotedField || !next_line(&line)) break;
+            rec += '\n';
+            rec += line;
+            used.push_back(line);
+            if (line.find('"') != std::string::npos) open = scan_records(rec, delim_, true).open_quote;
+            if (open) continue;
+            const int n = count_fields(rec, delim_, true);
+            if (expected_ >= 0 && n != expected_ && !(short_only_ && n > expected_)) break;
+            out_buf_ = std::move(rec);
+            if (line_ > 0) line_ += (int64_t)used.size();
+            return;
+        }
+        ahead_.insert(ahead_.begin(), std::make_move_iterator(used.begin()), std::make_move_iterator(used.end()));
+    }
 
     bool refill() {
         out_pos_ = 0;
         for (;;) {
-            const bool ok = lr_.read_line(&out_buf_);
-            if (!ok && out_buf_.empty()) { inner_done_ = true; return false; }
-            if (!ok) inner_done_ = true;
+            out_buf_.clear();
+            if (!next_line(&out_buf_)) return false;
             const int64_t this_line = line_ > 0 ? line_++ : 0;
+            if (quoted_ && expected_ != 0 && out_buf_.find('"') != std::string::npos &&
+                scan_records(out_buf_, delim_, true).open_quote)
+                join_quoted();
             if (out_buf_.empty() || (comment_ && out_buf_[0] == comment_)) {
                 // GFF3's FASTA section: no more feature lines to check.
                 if (comment_ == '#' && out_buf_.rfind("##FASTA", 0) == 0) expected_ = 0;
@@ -599,7 +725,6 @@ class FieldCountStream : public arrow::io::InputStream {
             if (n == expected_ || (short_only_ && n > expected_)) break;
             log_->note(this_line, out_buf_);
             if (!pad_) {                                    // skip
-                if (inner_done_) { out_buf_.clear(); return false; }
                 continue;
             }
             if (n < expected_) out_buf_.append((size_t)(expected_ - n), delim_);
@@ -627,7 +752,7 @@ public:
         int64_t total = 0;
         while (n > 0) {
             if (out_pos_ >= out_buf_.size()) {
-                if (inner_done_ || !refill()) break;
+                if (!refill()) { out_buf_.clear(); break; }
             }
             const int64_t take = std::min(n, (int64_t)(out_buf_.size() - out_pos_));
             std::memcpy(p, out_buf_.data() + out_pos_, (size_t)take);
@@ -1185,7 +1310,7 @@ class DelimitedSource : public TabularSource {
     // the columns it uses are converted once the types are known (the reader's
     // schema is then those); `full_out` gets every column's name and type.
     static arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>
-    make_reader(std::shared_ptr<arrow::io::InputStream> input, char delim,
+    make_reader(std::shared_ptr<arrow::io::InputStream> input, char delim, bool quoting,
                 bool autogen_names, const std::vector<std::string>& col_names,
                 const std::vector<std::string>& force_string_cols = {},
                 bool strings_nullable = false,
@@ -1216,6 +1341,7 @@ class DelimitedSource : public TabularSource {
             ropts.autogenerate_column_names = autogen_names;
         auto popts = arrow::csv::ParseOptions::Defaults();
         popts.delimiter = delim;
+        popts.quoting = quoting;
         auto copts = arrow::csv::ConvertOptions::Defaults();
         // Missing values in string columns. Arrow only nulls a string cell when
         // strings_can_be_null is set; otherwise a bare NA / NULL / empty field
@@ -1273,14 +1399,14 @@ class DelimitedSource : public TabularSource {
                 buf.append(reinterpret_cast<const char*>(b->data()), (size_t)b->size());
             }
             const bool eof = (int64_t)buf.size() < sample;
-            const size_t cut = eof ? buf.size() : buf.rfind('\n');
+            RecordScan rs = scan_records(buf, delim, quoting);
+            if (rs.last_end == std::string::npos) rs.last_end = buf.rfind('\n');
+            // Arrow cuts its blocks at any newline unless told that values
+            // may hold one.
+            popts.newlines_in_values = quoting;
+            const size_t cut = eof ? buf.size() : rs.last_end;
             if (cut != std::string::npos && cut > 0) {
-                size_t longest = 0, prev = 0;
-                for (size_t pos = buf.find('\n'); pos != std::string::npos && pos <= cut;
-                     pos = buf.find('\n', pos + 1)) {
-                    longest = std::max(longest, pos - prev);
-                    prev = pos + 1;
-                }
+                const size_t longest = rs.longest;
                 const int64_t small = std::clamp<int64_t>(16 * (int64_t)longest + 1, 2 << 20, sample);
                 bool pinned = !col_names.empty();
                 for (const auto& n : col_names) pinned = pinned && copts.column_types.count(n);
@@ -1336,7 +1462,7 @@ class DelimitedSource : public TabularSource {
                     }
                     return std::shared_ptr<arrow::RecordBatchReader>(std::make_shared<ParallelCsvReader>(
                         std::move(input), arrow::schema(std::move(pinned_fields)), ropts, popts, copts,
-                        small, parse_threads, header, cut_to_fields));
+                        small, parse_threads, header, cut_to_fields, rs.quoted_newline));
                 }
             }
             input = std::make_shared<PrependInputStream>(std::move(buf), std::move(input));
@@ -1644,7 +1770,7 @@ public:
         std::shared_ptr<arrow::io::RandomAccessFile> raw;
         std::shared_ptr<arrow::io::InputStream> in;
         if (!open_stream(path_, has_compression_suffix(path_), &raw, &in).empty()) return 0;
-        const bool quoted = kind_ == DelimKind::CSV;
+        const bool quoted = quoted_fields();
         const bool comments = kind_ != DelimKind::CSV && kind_ != DelimKind::TSV;
         LineReader lr(in);
         std::string line;
@@ -1654,17 +1780,15 @@ public:
             if (!row.empty()) {
                 if (line == row || (row.size() >= 64 && line.rfind(row, 0) == 0)) return n;
             } else if (n > 1 && !(comments && !line.empty() && line[0] == '#')) {
-                std::string f = line;
-                cut_to_fields(&f, delimiter_, quoted, col + 1);   // field `col` ends f
+                std::string_view field;             // field `col`
                 size_t start = 0;
-                bool inq = false;
                 int seen = 0;
-                for (size_t i = 0; i < f.size() && seen < col; ++i) {
-                    if (quoted && f[i] == '"') inq = !inq;
-                    else if (f[i] == delimiter_ && !inq && ++seen == col) start = i + 1;
-                }
-                if (seen == col) {
-                    std::string_view field(f.data() + start, f.size() - start);
+                each_field_end(line, delimiter_, quoted, [&](size_t end) {
+                    if (seen++ == col) { field = std::string_view(line).substr(start, end - start); return false; }
+                    start = end + 1;
+                    return true;
+                });
+                if (seen > col) {
                     if (quoted && field.size() >= 2 && field.front() == '"' && field.back() == '"')
                         field = field.substr(1, field.size() - 2);
                     if (field == value) return n;
@@ -1755,6 +1879,15 @@ public:
         }
         return 0;
     }
+    // Whether double quotes enclose fields: in CSV and plain TSV, and in the
+    // tables spreadsheets and R write (GCT, mutation MAF). In SAM, VCF, GFF,
+    // BED, PAF, pileup, pairs, BEDPE and BLAST a quote is an ordinary
+    // character (a base quality of 1, a GFF attribute): taken for the start of
+    // a quoted field, it joined the record with the ones after it.
+    bool quoted_fields() const {
+        return (kind_ == DelimKind::CSV || kind_ == DelimKind::TSV) &&
+               (dialect_ == TsvDialect::None || dialect_ == TsvDialect::Gct || dialect_ == TsvDialect::Maf);
+    }
     // --on-bad-row skip / null: check each line's field count (see
     // FieldCountStream); `first` is the stream's first line, to number the
     // file's lines from. A region query reads records, not file lines: none.
@@ -1763,7 +1896,7 @@ public:
                                                          char comment, const std::string& first) {
         if (!bad_log_ || region_applied_) return in;
         const int64_t line = first.empty() ? 1 : physical_line_of(path_, is_gz, first);
-        return std::make_shared<FieldCountStream>(std::move(in), delimiter_, kind_ == DelimKind::CSV, expected,
+        return std::make_shared<FieldCountStream>(std::move(in), delimiter_, quoted_fields(), expected,
                                                   short_only, comment, on_bad_row_ == "null", line, bad_log_);
     }
     static std::string first_line_of(const std::string& put_back) {
@@ -2164,7 +2297,7 @@ private:
             if (self->mtx_field_ == "integer") col_types.push_back({"value", arrow::int64()});
             if (self->mtx_field_ == "real")    col_types.push_back({"value", arrow::float64()});
         }
-        auto r = make_reader(input, self->delimiter_, autogen, col_names,
+        auto r = make_reader(input, self->delimiter_, self->quoted_fields(), autogen, col_names,
                              force_string, strings_nullable, col_types, &self->gate_,
                              extra_nulls, self->parse_threads_, self->cut_fields_,
                              self->need_.active ? &self->need_ : nullptr, &self->full_schema_,
@@ -2266,7 +2399,7 @@ private:
                         if (!err.empty()) return err;
                         input2 = self->guard_fields(std::move(input2), is_gz, -1, false, 0, "");
                     }
-                    auto r2 = make_reader(input2, self->delimiter_,
+                    auto r2 = make_reader(input2, self->delimiter_, self->quoted_fields(),
                                           /*autogen=*/true, {}, force2,
                                           /*strings_nullable=*/true, {}, &gate2, {}, 1, 0,
                                           self->need_.active ? &self->need_ : nullptr, &self->full_schema_,

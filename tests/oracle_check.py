@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""vv against independent readers of the same data.
+
+    oracle_check.py VV SCRATCH_DIR [SEED]
+
+Generates awkward but valid files from a seed and compares what vv reads,
+filters, sorts and exports with Python's csv module, pyarrow, and samtools /
+bcftools when they are installed. Each case_* function is one check; a failure
+prints the command, the first difference and the seed.
+"""
+import csv
+import io
+import os
+import random
+import shutil
+import subprocess
+import sys
+
+VV, SCRATCH = sys.argv[1], sys.argv[2]
+SEED = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+CASES = []
+
+
+def case(needs=()):
+    def add(f):
+        CASES.append((f, needs))
+        return f
+    return add
+
+
+def path(name):
+    return os.path.join(SCRATCH, name)
+
+
+def run(*args, stdin=None, env=None):
+    r = subprocess.run([VV, *args], input=stdin, capture_output=True, timeout=60,
+                       env=dict(os.environ, **(env or {})))
+    return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+
+
+def ok(*args, **kw):
+    rc, out, err = run(*args, **kw)
+    assert rc == 0, "exit %d from vv %s\n%s" % (rc, " ".join(args), err)
+    return out
+
+
+def same(got, want, what):
+    if got == want:
+        return
+    for i, (g, w) in enumerate(zip(got, want)):
+        if g != w:
+            raise AssertionError("%s: row %d: got %r, want %r" % (what, i, g, w))
+    raise AssertionError("%s: %d rows, want %d" % (what, len(got), len(want)))
+
+
+def rows_of(text, delim="\t"):
+    return list(csv.reader(io.StringIO(text, newline=""), delimiter=delim))
+
+
+# ── Quotes ───────────────────────────────────────────────────────────────────
+
+@case()
+def quotes_are_text_in_genomic_formats(rng):
+    """A `"` in SAM qualities, VCF ids / INFO, BED names, GFF attributes, PAF
+    names, pileup qualities and pairs ids is an ordinary character."""
+    q = lambda: "".join(rng.choice('"#$%I') for _ in range(8))
+    n = 300
+    files = {
+        "q.sam": ("@SQ\tSN:chr1\tLN:100000\n", lambda i: ["r%d" % i, "0", "chr1", str(i + 1), "60", "8M", "*",
+                                                          "0", "0", "ACGTACGT", q()], 10),
+        "q.vcf": ("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+                  lambda i: ["chr1", str(i + 1), q(), "A", "C", ".", "PASS", q()], 2),
+        "q.bed": ("", lambda i: ["chr1", str(i), str(i + 5), q()], 3),
+        "q.gff3": ("##gff-version 3\n", lambda i: ["chr1", "s", "gene", str(i + 1), str(i + 9), ".", "+", ".",
+                                                   q()], 8),
+        "q.paf": ("", lambda i: [q(), "100", "0", "9", "+", "t%d" % i, "100", "0", "9", "9", "9", "60"], 0),
+        "q.pileup": ("", lambda i: ["chr1", str(i + 1), "A", "8", "........", q()], 5),
+        "q.pairs": ("## pairs format v1.0\n#columns: readID chr1 pos1 chr2 pos2 strand1 strand2\n",
+                    lambda i: [q(), "chr1", str(i + 1), "chr2", str(i + 7), "+", "-"], 0),
+    }
+    for name, (head, make, col) in files.items():
+        recs = [make(i) for i in range(n)]
+        with open(path(name), "w") as f:
+            f.write(head + "".join("\t".join(r) + "\n" for r in recs))
+        for extra in ([], ["--on-bad-row", "skip"]):
+            rc, out, err = run("--ndjson", *extra, path(name))
+            assert rc == 0, name + ": " + err
+            import json
+            got = [str(list(json.loads(l).values())[col]) for l in out.splitlines()]
+            same(got, [r[col] for r in recs], name + " " + " ".join(extra))
+
+
+@case()
+def quoted_newlines(rng):
+    """Newlines, delimiters and quotes inside quoted fields, on every path: one
+    and several threads, small blocks, field counting, a pipe."""
+    texts = ["plain", "with, comma", "a\ttab", 'he said "hi"', "one\ntwo\nthree", '"\n"', "x" * 3000 + "\ny", ""]
+    for ext, delim in (("csv", ","), ("tsv", "\t")):
+        recs = [[str(i), rng.choice(texts), "k%d" % i] for i in range(4000)]
+        name = path("nl." + ext)
+        with open(name, "w", newline="") as f:
+            w = csv.writer(f, delimiter=delim, lineterminator="\n")
+            w.writerow(["id", "text", "key"])
+            w.writerows(recs)
+        for extra in ([], ["-@", "1"], ["-@", "8"], ["--on-bad-row", "skip"], ["--on-bad-row", "null"]):
+            same(rows_of(ok("--csv", "--no-header", *extra, name), ","), recs, " ".join(["nl." + ext] + extra))
+        with open(name, "rb") as f:
+            same(rows_of(ok("--csv", "--no-header", "-d", delim, "-", stdin=f.read()), ","), recs, "stdin " + ext)
+
+
+@case()
+def quoted_newline_after_the_sample(rng):
+    """The first quoted newline comes after the 16 MiB the types are read from."""
+    name = path("late.csv")
+    line = 'some, "plain" text ' + "x" * 60
+    recs = [[str(i), line if i < 200000 or i % 40 else "a\nb\n" * 300, str(i * 2)] for i in range(260000)]
+    with open(name, "w", newline="") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(["id", "text", "v"])
+        w.writerows(recs)
+    for extra in ([], ["-@", "1"], ["--on-bad-row", "skip"]):
+        same(rows_of(ok("--csv", "--no-header", *extra, name), ","), recs, " ".join(["late.csv"] + extra))
+    os.remove(name)
+
+
+@case()
+def stray_quote_is_counted_not_swallowing(rng):
+    """--on-bad-row skip: a field that opens a quote nothing closes costs its
+    own line; the lines after it are kept."""
+    name = path("stray.tsv")
+    with open(name, "w") as f:
+        f.write("a\tb\tc\n" + "".join("%d\t%s\t%d\n" % (i, '"x' if i == 500 else "y", i) for i in range(1000)))
+    out = ok("--tsv", "--no-header", "--select", "a", "--on-bad-row", "skip", name)
+    same(out.split(), [str(i) for i in range(1000) if i != 500], "stray quote")
+
+
+# ── samtools / bcftools ──────────────────────────────────────────────────────
+
+@case(needs=("samtools",))
+def sam_text_as_samtools(rng):
+    out = subprocess.run(["samtools", "view", path("q.sam")], capture_output=True, text=True, check=True).stdout
+    same(rows_of(ok("--tsv", "--no-header", path("q.sam"))),
+         [l.split("\t")[:11] for l in out.splitlines()], "samtools view")
+
+
+@case(needs=("bcftools",))
+def vcf_text_as_bcftools(rng):
+    with open(path("b.vcf"), "w") as f:
+        f.write('##fileformat=VCFv4.2\n##contig=<ID=chr1>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n')
+        for i in range(500):
+            f.write("chr1\t%d\t%s\tA\t%s\t.\t.\t.\n" % (i + 1, rng.choice(["rs1", ".", '"x']), rng.choice("CGT")))
+    out = subprocess.run(["bcftools", "query", "-f", "%CHROM\t%POS\t%ID\t%REF\t%ALT\n", path("b.vcf")],
+                         capture_output=True, text=True, check=True)
+    same(rows_of(ok("--tsv", "--no-header", "--select", "1-5", path("b.vcf"))),
+         [l.split("\t") for l in out.stdout.splitlines()], "bcftools query")
+
+
+# ── Filters, sorts and exports against pyarrow ───────────────────────────────
+
+def random_table(rng, n):
+    import pyarrow as pa
+    maybe = lambda v: None if rng.random() < 0.05 else v
+    return pa.table({
+        "i": pa.array([maybe(rng.randint(-50, 50)) for _ in range(n)], pa.int32()),
+        "big": pa.array([maybe(rng.randint(-2**40, 2**40)) for _ in range(n)], pa.int64()),
+        "f": pa.array([maybe(rng.choice([0.5, 1.25, -3.0, 1e-9, rng.random()])) for _ in range(n)], pa.float64()),
+        "s": pa.array([maybe(rng.choice(["chr1", "chr2", "chrX", "", "a b", "é"])) for _ in range(n)]),
+        "row": pa.array(range(n), pa.int64()),
+    })
+
+
+OPS = {"==": lambda a, b: a == b, "!=": lambda a, b: a != b, "<": lambda a, b: a < b,
+       "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b}
+
+
+@case(needs=("pyarrow",))
+def filters_as_python(rng):
+    import pyarrow.parquet as pq
+    t = random_table(rng, 3000)
+    pq.write_table(t, path("f.parquet"), row_group_size=500)
+    rows = t.to_pylist()
+    for _ in range(40):
+        groups, text = [], []
+        for _ in range(rng.randint(1, 2)):
+            atoms, parts = [], []
+            for _ in range(rng.randint(1, 2)):
+                col = rng.choice(["i", "big", "f", "s"])
+                op = rng.choice(list(OPS) if col != "s" else ["==", "!="])
+                v = next(r[col] for r in rng.sample(rows, 50) if r[col] is not None)
+                lit = '"%s"' % v if col == "s" else repr(v)
+                atoms.append((col, op, v))
+                parts.append("%s %s %s" % (col, op, lit))
+            groups.append(atoms)
+            text.append(" AND ".join(parts))
+        expr = " OR ".join(text)
+        want = [str(r["row"]) for r in rows
+                if any(all(r[c] is not None and OPS[o](r[c], v) for c, o, v in g) for g in groups)]
+        same(ok("--tsv", "--no-header", "--select", "row", "--filter", expr, path("f.parquet")).split(), want, expr)
+        assert ok("--count", "--filter", expr, path("f.parquet")).strip() == str(len(want)), expr
+
+
+@case(needs=("pyarrow",))
+def sorts_as_python(rng):
+    import pyarrow.parquet as pq
+    t = random_table(rng, 2000)
+    pq.write_table(t, path("s.parquet"), row_group_size=300)
+    rows = t.to_pylist()
+    for col in ("i", "big", "f", "s"):
+        for desc in (False, True):
+            have = [r for r in rows if r[col] is not None]
+            key = (lambda r: r[col].encode()) if col == "s" else (lambda r: r[col])
+            want = [str(r["row"]) for r in sorted(have, key=key, reverse=desc)]
+            if desc:            # stable: equal keys stay in file order
+                want = []
+                for k in sorted({key(r) for r in have}, reverse=True):
+                    want += [str(r["row"]) for r in have if key(r) == k]
+            want += [str(r["row"]) for r in rows if r[col] is None]
+            arg = col + (":desc" if desc else "")
+            same(ok("--tsv", "--no-header", "--select", "row", "--sort", arg, path("s.parquet")).split(), want,
+                 "--sort " + arg)
+
+
+@case(needs=("pyarrow",))
+def exports_round_trip(rng):
+    import pyarrow.feather as feather
+    import pyarrow.parquet as pq
+    t = random_table(rng, 1000)
+    pq.write_table(t, path("e.parquet"))
+    ok("--parquet", path("e2.parquet"), path("e.parquet"))
+    assert pq.read_table(path("e2.parquet")).to_pydict() == t.to_pydict(), "--parquet"
+    ok("--arrow", path("e2.arrow"), path("e.parquet"))
+    assert feather.read_table(path("e2.arrow")).to_pydict() == t.to_pydict(), "--arrow"
+    got = rows_of(ok("--csv", "--no-header", "--select", "f,s", path("e.parquet")), ",")
+    want = [[v for v in (r["f"], r["s"])] for r in t.to_pylist()]
+    for g, w in zip(got, want):
+        assert (float(g[0]) if g[0] else None) == w[0], (g, w)
+
+
+def available(need):
+    if need == "pyarrow":
+        try:
+            import pyarrow  # noqa: F401
+            return True
+        except ImportError:
+            return False
+    return shutil.which(need) is not None
+
+
+def main():
+    failed = passed = 0
+    for f, needs in CASES:
+        missing = [n for n in needs if not available(n)]
+        if missing:
+            print("  skip  %s (needs: %s)" % (f.__name__, " ".join(missing)))
+            continue
+        try:
+            f(random.Random("%s-%d" % (f.__name__, SEED)))
+            passed += 1
+        except Exception as e:  # noqa: BLE001 - every case reports, then the next runs
+            failed += 1
+            print("  FAIL  %s (seed %d): %s: %s" % (f.__name__, SEED, type(e).__name__, str(e)[:600]))
+    print("oracle: %d cases passed, %d failed" % (passed, failed))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -6,6 +6,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- A double quote in SAM, VCF, GFF, BED, PAF, mpileup, pairs, BEDPE and BLAST
+  text is an ordinary character. A field that began with one (a base quality
+  of 1, for instance) was read as a quoted field: records were joined or lost
+  characters, or the read failed. CSV, plain TSV, GCT and MAF keep quoted
+  fields.
+- CSV / TSV: a newline inside a quoted field no longer ends the row where the
+  reader cuts its input into blocks (`Expected N columns, got M`), and
+  `--on-bad-row skip` / `null`, the viewer's default, no longer drops such
+  rows or, in TSV, rows with a quoted tab.
+
 ## [1.39.0] - 2026-12-07
 
 ### Added

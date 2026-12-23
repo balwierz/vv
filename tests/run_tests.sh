@@ -85,6 +85,12 @@ run_case() {
     fi
 }
 
+# vv against Python's csv module, pyarrow, samtools and bcftools on files made
+# from a seed (VV_ORACLE_SEED, default 1).
+if command -v python3 >/dev/null 2>&1; then
+    bg_check oracle python3 "$HERE/oracle_check.py" "$VV" "$(bg_dir oracle)" "${VV_ORACLE_SEED:-1}"
+fi
+
 echo "── TSV export ─────────────────────────────────────────────"
 run_case parquet_tsv  --tsv --no-header "$DATA/tiny.parquet"
 run_case bed_tsv      --tsv --no-header "$DATA/tiny.bed"
