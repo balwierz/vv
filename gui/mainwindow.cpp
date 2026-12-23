@@ -109,7 +109,7 @@ MainWindow::MainWindow(std::vector<std::unique_ptr<TabularSource>> sources) {
     connect(tabs_, &TabPane::currentChanged, this, [this](int i) { onCurrentTab(i); });
     // Tabs of one file share a colour: a line under them in the tab bar
     // (with two files or more) and a square by the file's name in the strip.
-    tabs_->setGroups([this](int i) { return tabFile_.value(tabs_->widget(i), 0); },
+    tabs_->setGroups([this](int i) { return fileOfTab(i); },
                      [this](int id) { return fileColor(id); });
     tabs_->tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(tabs_->tabBar(), &QWidget::customContextMenuRequested, this,
@@ -262,8 +262,8 @@ double MainWindow::digitAdvance(const QWidget* w) {
 // size) times `ratio`. The exact width is kept beside the rounded one a
 // section was given, so zooming in and back out returns every width that
 // was not dragged meanwhile to the pixel.
-int MainWindow::scaledWidth(QObject* view, int key, int now, double ratio) {
-    auto& kept = zoomWidths_[view];
+int MainWindow::scaledWidth(Tab* t, int key, int now, double ratio) {
+    auto& kept = t->zoomWidths;
     const auto it = kept.constFind(key);
     const double exact = (it != kept.cend() && it->first == now ? it->second : (double)now) * ratio;
     const int w = std::max(1, (int)std::lround(exact));
@@ -271,21 +271,22 @@ int MainWindow::scaledWidth(QObject* view, int key, int now, double ratio) {
     return w;
 }
 
-void MainWindow::scaleColumnWidths(TableView* view, ArrowTableModel* model, double ratio) {
+void MainWindow::scaleColumnWidths(Tab* t, double ratio) {
+    TableView* view = t->view;
     QHeaderView* hh = view->horizontalHeader();
-    if (model && model->columnWindowed()) {
+    if (t->model->columnWindowed()) {
         // The columns sized one by one (autosizeColumns, sizeWindowColumns);
         // the tens of thousands of others share the default width.
         const QBitArray sized = view->property("vvSized").toBitArray();
         std::vector<std::pair<int, int>> widths;
         for (int c = 0; c < sized.size() && c < hh->count(); ++c)
             if (sized.testBit(c) && !hh->isSectionHidden(c)) widths.push_back({c, hh->sectionSize(c)});
-        view->setDefaultColumnWidth(scaledWidth(view, -1, hh->defaultSectionSize(), ratio));
-        for (const auto& [c, w] : widths) hh->resizeSection(c, scaledWidth(view, c, w, ratio));
+        view->setDefaultColumnWidth(scaledWidth(t, -1, hh->defaultSectionSize(), ratio));
+        for (const auto& [c, w] : widths) hh->resizeSection(c, scaledWidth(t, c, w, ratio));
         return;
     }
     for (int c = 0; c < hh->count(); ++c)
-        if (!hh->isSectionHidden(c)) hh->resizeSection(c, scaledWidth(view, c, hh->sectionSize(c), ratio));
+        if (!hh->isSectionHidden(c)) hh->resizeSection(c, scaledWidth(t, c, hh->sectionSize(c), ratio));
 }
 
 // VVG_MIN_ROW_PX: the self-test's stand-in for a style whose header
@@ -300,7 +301,9 @@ int MainWindow::testMinRowPx() {
 
 // A table's fonts, row height and row cap at the zoom level. `rescale`:
 // its columns were sized under the previous font and follow the change.
-void MainWindow::styleTable(TableView* view, ArrowTableModel* model, bool rescale) {
+void MainWindow::styleTable(Tab* t, bool rescale) {
+    TableView* view = t->view;
+    ArrowTableModel* model = t->model;
     const double before = digitAdvance(view);
     for (QWidget* w : std::initializer_list<QWidget*>{
              view, view->horizontalHeader(), view->verticalHeader(), view->frozenView(),
@@ -322,25 +325,26 @@ void MainWindow::styleTable(TableView* view, ArrowTableModel* model, bool rescal
     const int want = compact ? fh + 2
         : rowSpacing_ == QLatin1String("roomy") ? (int)std::lround(1.3 * std::max(fh + 6, floor)) : fh + 6;
     const auto capFor = [](int rowPx) { return (int64_t)std::numeric_limits<int>::max() / rowPx - 1; };
-    if (model) model->setMaxViewRows(std::min(model->maxViewRows(), capFor(std::max(want, floor))));
+    model->setMaxViewRows(std::min(model->maxViewRows(), capFor(std::max(want, floor))));
     view->setRowHeight(want, minPx);
-    if (model) model->setMaxViewRows(capFor(std::max(vh->defaultSectionSize(), vh->minimumSectionSize())));
+    model->setMaxViewRows(capFor(std::max(vh->defaultSectionSize(), vh->minimumSectionSize())));
     const double after = digitAdvance(view);
-    if (rescale && before > 0 && after != before) scaleColumnWidths(view, model, after / before);
+    if (rescale && before > 0 && after != before) scaleColumnWidths(t, after / before);
     // A sequence column's ruler counts characters of the new font.
     if (auto* th = dynamic_cast<TypedHeaderView*>(view->horizontalHeader()))
         for (int c : th->rulerColumns())
             th->setRuler(c, SequenceDelegate::charAdvance(view), SequenceDelegate::inset(view));
 }
 
-void MainWindow::styleTree(QTreeView* view, bool rescale) {
+void MainWindow::styleTree(Tab* t, bool rescale) {
+    QTreeView* view = t->json->view;
     const double before = digitAdvance(view);
     setZoomedFont(view);
     setZoomedFont(view->header());
     const double after = digitAdvance(view);
     if (!rescale || before <= 0 || after == before) return;
     for (int c : {(int)JsonTreeModel::Key, (int)JsonTreeModel::Type})
-        view->setColumnWidth(c, scaledWidth(view, c, view->columnWidth(c), after / before));
+        view->setColumnWidth(c, scaledWidth(t, c, view->columnWidth(c), after / before));
 }
 
 // The Details panel: its three pages, and the Row page's row height (the
@@ -356,9 +360,10 @@ void MainWindow::styleDetails() {
 }
 
 void MainWindow::applyDataFont() {
-    for (size_t i = 0; i < views_.size(); ++i)
-        if (auto* tv = qobject_cast<TableView*>(views_[i])) styleTable(tv, models_[i], true);
-    for (auto& [page, jt] : jsonTabs_) styleTree(jt->view, true);
+    for (const auto& t : tabList_) {
+        if (t->view) styleTable(t.get(), true);
+        else if (t->json) styleTree(t.get(), true);
+    }
     styleDetails();
 }
 
@@ -460,7 +465,7 @@ void MainWindow::buildMenus() {
                                 [this] { closeTab(tabs_->currentIndex()); });
     closeFileAct_ = makeAction(tr("Close &File"), QKeySequence(QStringLiteral("Ctrl+Shift+W")),
         tr("Close every tab of the current tab's file"), [this] {
-            if (int id = tabFile_.value(tabs_->currentWidget(), 0)) closeFile(id);
+            if (int id = fileOfTab(tabs_->currentIndex())) closeFile(id);
             else closeTab(tabs_->currentIndex());
         });
     QAction* quit = makeAction(tr("&Quit"), QKeySequence::Quit, {}, [] { QApplication::quit(); });
@@ -588,7 +593,7 @@ void MainWindow::buildMenus() {
     connect(smoothAct_, &QAction::toggled, this, [this](bool on) {
         smoothScroll_ = on;
         saveSetting(QStringLiteral("smoothScroll"), on);
-        for (auto* v : views_) if (v) applyScrollMode(v);
+        for (const auto& t : tabList_) if (t->view) applyScrollMode(t->view);
     });
     reopenClosedAct_ = makeAction(tr("Reopen Closed &Tab"), QKeySequence(QStringLiteral("Ctrl+Shift+T")),
         tr("Open the last closed tab again, with its filter, sort and columns"),
@@ -862,14 +867,14 @@ void MainWindow::changeEvent(QEvent* e) {
     QMainWindow::changeEvent(e);
 }
 
-QTableView*     MainWindow::activeView()  const {
-    return views_.empty() ? nullptr
-                          : views_[std::max(0, tabs_->currentIndex())];
+MainWindow::Tab* MainWindow::tabAt(int i) const {
+    return i >= 0 && i < (int)tabList_.size() ? tabList_[(size_t)i].get() : nullptr;
 }
 
-ArrowTableModel* MainWindow::activeModel() const {
-    return models_.empty() ? nullptr
-                           : models_[std::max(0, tabs_->currentIndex())];
+MainWindow::Tab* MainWindow::tabOf(const QObject* o) const {
+    for (const auto& t : tabList_)
+        if (o && (t->page == o || t->model == o)) return t.get();
+    return nullptr;
 }
 
 void MainWindow::buildDetailDock() {
@@ -938,7 +943,8 @@ void MainWindow::setMemoryLimits(qint64 load, qint64 rows, qint64 bytes) {
     saveSetting(QStringLiteral("limits/loadBytes"), load);
     saveSetting(QStringLiteral("limits/passRows"), rows);
     saveSetting(QStringLiteral("limits/passBytes"), bytes);
-    for (auto* m : models_) if (m) m->setLoadBudget(std::max<qint64>(load, m->loadedBytes()));
+    for (const auto& t : tabList_)
+        if (auto* m = t->model) m->setLoadBudget(std::max<qint64>(load, m->loadedBytes()));
     syncFileControls();
 }
 
@@ -994,12 +1000,14 @@ void MainWindow::applySettings(const UiSettings& s) {
     if (s.alternatingRows != was.alternatingRows) {
         alternatingRows_ = s.alternatingRows;
         saveSetting(QStringLiteral("ui/alternatingRows"), s.alternatingRows);
-        for (QTableView* v : views_) {
-            if (!v) continue;
-            v->setAlternatingRowColors(alternatingRows_);
-            if (auto* tv = qobject_cast<TableView*>(v)) tv->frozenView()->setAlternatingRowColors(alternatingRows_);
+        for (const auto& t : tabList_) {
+            if (t->view) {
+                t->view->setAlternatingRowColors(alternatingRows_);
+                t->view->frozenView()->setAlternatingRowColors(alternatingRows_);
+            } else if (t->json) {
+                t->json->view->setAlternatingRowColors(alternatingRows_);
+            }
         }
-        for (auto& [page, jt] : jsonTabs_) jt->view->setAlternatingRowColors(alternatingRows_);
     }
     if (s.columnTypes != was.columnTypes) typesAct_->setChecked(s.columnTypes);
     if (s.menuBar != was.menuBar && showMenuBarAct_->isEnabled()) showMenuBarAct_->setChecked(s.menuBar);
@@ -1009,7 +1017,7 @@ void MainWindow::applySettings(const UiSettings& s) {
         digitGrouping_ = s.digitGrouping;
         saveSetting(QStringLiteral("cells/digitGrouping"), s.digitGrouping);
         set_digit_separator(separatorFor(digitGrouping_));
-        for (auto* m : models_) if (m) m->refreshText();
+        for (const auto& t : tabList_) if (t->model) t->model->refreshText();
         detailRow_ = -1;                           // the Row page shows the cells' text
         if (auto* v = activeView()) updateDetail(v->selectionModel()->currentIndex());
     }

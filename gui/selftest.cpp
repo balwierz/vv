@@ -100,11 +100,18 @@ static bool checkVvCommand() {
     return ok;
 }
 
+// The first JSON tree tab, made current; null when there is none.
+MainWindow::JsonTab* MainWindow::showJsonTabForTest() {
+    for (const auto& t : tabList_)
+        if (t->json) { tabs_->setCurrentWidget(t->page); return t->json.get(); }
+    return nullptr;
+}
+
 // Self-test: Find in the JSON tree tab, wait for the scan, print the
 // selected path and the number of highlighted rows on screen.
 void MainWindow::jsonFindForTest(const QString& q, bool forward) {
     JsonTab* jt = activeJsonTab();
-    if (!jt && !jsonTabs_.empty()) { tabs_->setCurrentWidget(jsonTabs_.begin()->first); jt = activeJsonTab(); }
+    if (!jt) jt = showJsonTabForTest();
     if (!jt) { std::printf("json-find: no tree tab\n"); return; }
     findEdit_->setText(q);
     doJsonFind(jt, forward);
@@ -121,10 +128,7 @@ void MainWindow::jsonFindForTest(const QString& q, bool forward) {
 // and print it; with `table`, open the records there as a table tab.
 void MainWindow::jsonTreeForTest(const QString& path, bool table) {
     JsonTab* jt = activeJsonTab();
-    if (!jt && !jsonTabs_.empty()) {
-        tabs_->setCurrentWidget(jsonTabs_.begin()->first);
-        jt = activeJsonTab();
-    }
+    if (!jt) jt = showJsonTabForTest();
     if (!jt) { std::printf("json-tree: no tree tab\n"); return; }
     QModelIndex at = jt->model->index(0, 0);
     jt->view->expand(at);
@@ -154,8 +158,8 @@ void MainWindow::jsonTreeForTest(const QString& path, bool table) {
 void MainWindow::dumpTabDims() {
     materializeAllTabs();
     waitIdleForTest();
-    for (auto* m : models_)
-        if (m) std::printf("tab '%s' rows=%d cols=%d footer=%s\n",
+    for (const auto& t : tabList_)
+        if (auto* m = t->model) std::printf("tab '%s' rows=%d cols=%d footer=%s\n",
                     m->tabLabel().c_str(),
                     m->rowCount(), m->displayColumnCount(),
                     m->footer().toStdString().c_str());
@@ -258,7 +262,7 @@ QString MainWindow::waitColumnStatsForTest() {
         QThread::msleep(5);
     }
     auto* m = activeModel();
-    if (m && !tabOrigin_.value(m).reopen && !colPanel_->summary()) {
+    if (m && !activeTab()->reopen && !colPanel_->summary()) {
         computeColumnStatsHere();
         return QStringLiteral("(here) ") + colPanel_->describeForTest();
     }
@@ -542,8 +546,8 @@ void MainWindow::waitIdleForTest() {
     QElapsedTimer t;
     t.start();
     auto busy = [this] {
-        for (auto* m : models_)
-            if (m && (!m->isReady() || m->isComputing() || m->hasPendingReads())) return true;
+        for (const auto& t : tabList_)
+            if (const auto* m = t->model; m && (!m->isReady() || m->isComputing() || m->hasPendingReads())) return true;
         return false;
     };
     do QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
@@ -552,7 +556,7 @@ void MainWindow::waitIdleForTest() {
 
 int  MainWindow::builtTabsForTest() const {
     int n = 0;
-    for (auto* m : models_) n += m != nullptr;
+    for (const auto& t : tabList_) n += t->model != nullptr;
     return n;
 }
 
@@ -1386,7 +1390,7 @@ void MainWindow::dumpViewStatesForTest() {
     for (int i = 0; i < tabs_->count(); ++i) materializeTab(i, false);
     waitIdleForTest();
     for (int i = 0; i < tabs_->count(); ++i) {
-        if (auto* m = i < (int)models_.size() ? models_[(size_t)i] : nullptr)
+        if (auto* m = tabAt(i) ? tabAt(i)->model : nullptr)
             for (int g = 0; m->isComputing() && g < 2000000; ++g) QCoreApplication::processEvents();
         const TabViewState st = captureViewState(i);
         QStringList keys;
@@ -1510,7 +1514,7 @@ void MainWindow::dumpTabLabelsForTest() {
     waitIdleForTest();
     QHash<int, int> order;
     for (int i = 0; i < tabs_->count(); ++i) {
-        const int id = tabFile_.value(tabs_->widget(i), 0);
+        const int id = fileOfTab(i);
         if (id && !order.contains(id)) order.insert(id, order.size() + 1);
         std::printf("tab %s|%d\n", tabs_->tabText(i).toUtf8().constData(), order.value(id, 0));
     }

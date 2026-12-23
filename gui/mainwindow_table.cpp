@@ -97,7 +97,7 @@ bool MainWindow::cursorColumn(TableView** v, ArrowTableModel** m, int* col) cons
 void MainWindow::sortCursorColumn(Qt::SortOrder ord, bool add) {
     TableView* v; ArrowTableModel* m; int col;
     if (!cursorColumn(&v, &m, &col)) return;
-    keepCol_[m] = col;
+    activeTab()->keepCol = col;
     if (add && !m->sortKeys().empty()) addSortKey(m, v, col, ord);
     else sortByColumn(m, v, col, ord);
 }
@@ -122,7 +122,7 @@ void MainWindow::hideCursorColumn() {
     if (m->rowCount() > 0)
         v->selectionModel()->setCurrentIndex(m->index(std::min(row, m->rowCount() - 1), next),
                                              QItemSelectionModel::ClearAndSelect);
-    else keepCol_[m] = next;
+    else activeTab()->keepCol = next;
     refreshColumnsMenu();
 }
 
@@ -166,14 +166,14 @@ void MainWindow::fitCursorColumn() {
         w = std::max(w, (seq ? (int)t.size() * ch : v->fontMetrics().horizontalAdvance(t)) + 2 * ch);
     }
     v->horizontalHeader()->resizeSection(col, std::min(w, std::max(8 * ch, v->viewport()->width())));
-    zoomWidths_[v].remove(col);
+    activeTab()->zoomWidths.remove(col);
 }
 
 // Every column sized again as when the tab opened.
 void MainWindow::resetColumnWidths() {
     TableView* v; ArrowTableModel* m; int col;
     if (!cursorColumn(&v, &m, &col)) return;
-    zoomWidths_.remove(v);
+    activeTab()->zoomWidths.clear();
     autosizeColumns(v, m, maxColumnChars_);
 }
 
@@ -200,7 +200,7 @@ void MainWindow::goToColumn(int col) {
         const int row = v->currentIndex().isValid() ? v->currentIndex().row() : std::max(0, v->rowAt(0));
         v->selectionModel()->setCurrentIndex(m->index(row, col), QItemSelectionModel::ClearAndSelect);
     } else {
-        keepCol_[m] = col;
+        activeTab()->keepCol = col;
     }
     showCursorColumn();
     v->setFocus();
@@ -289,14 +289,14 @@ void MainWindow::setFrozenColumns(QTableView* v, int n) {
 }
 
 bool MainWindow::statsOnRequest(ArrowTableModel* m) const {
-    return m->fullPassCost(tabOrigin_.value(m).path, statsAutoRows_, passBytes_).over;
+    return m->fullPassCost(pathOf(m), statsAutoRows_, passBytes_).over;
 }
 
 // Before a sort, filter or find of `m` that reads every row of its file:
 // over the limits the user is asked first. `what` names the job
 // ("Sorting by QNAME"). False: the view stays as it is.
 bool MainWindow::confirmFullPass(ArrowTableModel* m, const QString& what) {
-    const QString path = tabOrigin_.value(m).path;
+    const QString path = pathOf(m);
     const auto c = m->fullPassCost(path, passRows_, passBytes_);
     if (!c.over) return true;
     ++passAsked_;
@@ -334,7 +334,8 @@ int MainWindow::currentColumn(QTableView* v) const {
                                                 : QModelIndex();
     if (cur.isValid()) return cur.column();
     auto* m = qobject_cast<ArrowTableModel*>(v->model());
-    return m ? keepCol_.value(m, 0) : 0;
+    const Tab* t = tabOf(m);
+    return t ? t->keepCol.value_or(0) : 0;
 }
 
 // A windowed tab (ArrowTableModel::columnWindowed) reads the columns on
@@ -424,7 +425,7 @@ void MainWindow::showCursorColumn() {
 }
 
 QString MainWindow::activeFilterText(ArrowTableModel* m) const {
-    if (const auto w = waiting_.constFind(m); w != waiting_.cend() && !w->filter.isEmpty()) return w->filter;
+    if (const Tab* t = tabOf(m); t && t->waiting && !t->waiting->filter.isEmpty()) return t->waiting->filter;
     return m->filterText();
 }
 
@@ -458,13 +459,13 @@ void MainWindow::refreshColumnStats(bool force) {
         colPanel_->showNote(title, tr("Waiting for the table's filter or sort to finish…"));
         return;
     }
-    auto it = statsCache_.find(m);
-    if (it != statsCache_.end() && it->filter == filter) {
-        auto s = it->bySrcCol.find(sc);
-        if (s != it->bySrcCol.end()) {
+    const Tab* t = activeTab();
+    if (t->stats && t->stats->filter == filter) {
+        auto s = t->stats->bySrcCol.find(sc);
+        if (s != t->stats->bySrcCol.end()) {
             colPanel_->showSummary(s->second, m->summableDigits(col),
                                    m->schema()->field(sc)->type(),
-                                   statsScope(m, *it, s->second));
+                                   statsScope(m, *t->stats, s->second));
             return;
         }
     }
@@ -473,7 +474,7 @@ void MainWindow::refreshColumnStats(bool force) {
         showColumnStatsProgress();
         return;
     }
-    if (!tabOrigin_.value(m).reopen) {
+    if (!t->reopen) {
         cancelColumnStats();
         colPanel_->showNote(title,
             tr("This tab was read from a pipe or from a node of a JSON document, so it "
@@ -487,7 +488,7 @@ void MainWindow::refreshColumnStats(bool force) {
         const QString size = rows >= 0
             ? tr("This table has %L1 rows.").arg(rows)
             : tr("This file is %1.").arg(QLocale().formattedDataSize(
-                  QFileInfo(tabOrigin_.value(m).path).size()));
+                  QFileInfo(t->path).size()));
         colPanel_->showNote(title,
             size + QLatin1Char(' ') +
             tr("Statistics read every row of the column, so on a table this large "
@@ -506,7 +507,7 @@ void MainWindow::computeColumnStatsRequested() {
     auto* m = activeModel();
     auto* v = activeView();
     if (!m || !v || m->isComputing() || m->displayColumnCount() == 0) return;
-    if (!tabOrigin_.value(m).reopen) { computeColumnStatsHere(); return; }
+    if (!activeTab()->reopen) { computeColumnStatsHere(); return; }
     const int col = std::min(currentColumn(v), m->displayColumnCount() - 1);
     cancelColumnStats();
     startColumnStats(m, col, activeFilterText(m), /*cursorOnly=*/true);
@@ -594,15 +595,16 @@ void MainWindow::onColumnStatsDone() {
     statsFutures_.erase(std::remove_if(statsFutures_.begin(), statsFutures_.end(),
                                        [](const QFuture<StatsResult>& f) { return f.isFinished(); }),
                         statsFutures_.end());
-    if (!m || std::find(models_.begin(), models_.end(), m) == models_.end()) return;
+    Tab* t = tabOf(m);
+    if (!t) return;
     if (!r.error.empty()) {
         if (m == activeModel())
             colPanel_->showNote(tr("Column"), tr("Cannot summarise this tab: %1")
                                                   .arg(QString::fromStdString(r.error)));
         return;
     }
-    StatsCache& c = statsCache_[m];
-    if (c.filter != filter) c = StatsCache{};
+    if (!t->stats || t->stats->filter != filter) t->stats.emplace();
+    StatsCache& c = *t->stats;
     c.filter    = filter;
     c.totalRows = r.totalRows;
     c.limit     = r.limit;
@@ -623,8 +625,7 @@ void MainWindow::computeColumnStatsHere() {
     const bool ok = m->summarize(cols, &sums, &err);
     QApplication::restoreOverrideCursor();
     if (!ok) { colPanel_->showNote(tr("Column"), tr("Cannot summarise this tab: %1").arg(err)); return; }
-    StatsCache& c = statsCache_[m];
-    c = StatsCache{};
+    StatsCache& c = activeTab()->stats.emplace();
     c.filter    = activeFilterText(m);
     c.totalRows = m->totalRows();
     c.limit     = m->previewLimit();
@@ -743,9 +744,13 @@ void MainWindow::showSortKeys(ArrowTableModel* m, QTableView* v) {
 }
 
 QTableView* MainWindow::viewOf(ArrowTableModel* m) const {
-    for (size_t i = 0; i < models_.size(); ++i)
-        if (models_[i] == m) return views_[i];
-    return nullptr;
+    const Tab* t = tabOf(m);
+    return t ? t->view : nullptr;
+}
+
+QString MainWindow::pathOf(ArrowTableModel* m) const {
+    const Tab* t = tabOf(m);
+    return t ? t->path : QString();
 }
 
 // The Details dock, on its Column tab.
@@ -760,7 +765,9 @@ void MainWindow::applyFilter(bool ask) {
     if (!m) return;
     QString text = filterEdit_->text().trimmed();
     if (!m->isReady()) {   // no schema to read it against yet: applyWaiting()
-        waiting_[m].filter = text;
+        Tab* t = activeTab();
+        if (!t->waiting) t->waiting.emplace();
+        t->waiting->filter = text;
         filterEdit_->setStyleSheet({});
         statusBar()->showMessage(tr("The filter is applied once the tab has loaded"), 4000);
         return;
@@ -791,7 +798,9 @@ void MainWindow::applyFilter(bool ask) {
 // for Find, being filtered or sorted), once it can be done. Only for the
 // tab on screen: elsewhere it is dropped.
 void MainWindow::applyWaiting(ArrowTableModel* m) {
-    const Waiting w = waiting_.take(m);
+    Tab* t = tabOf(m);
+    if (!t || !t->waiting) return;
+    const Waiting w = *std::exchange(t->waiting, std::nullopt);
     if (m != activeModel()) return;
     if (!w.filter.isEmpty()) {
         filterEdit_->setText(w.filter);
@@ -936,7 +945,9 @@ void MainWindow::doFind(bool forward) {
     auto* v = activeView();
     if (!m || !v) return;
     if (!m->isReady() || m->isReordering()) {
-        Waiting& w = waiting_[m];
+        Tab* t = activeTab();
+        if (!t->waiting) t->waiting.emplace();
+        Waiting& w = *t->waiting;
         w.find = !findEdit_->text().isEmpty();
         w.forward = forward;
         return;
@@ -1157,12 +1168,13 @@ bool MainWindow::specForModel(ArrowTableModel* m, QTableView* v, VvCommandSpec* 
     if (!m || !v) return false;
     VvCommandSpec& s = *out;
     s = VvCommandSpec{};
-    const TabOrigin o = tabOrigin_.value(m);
-    s.path = o.path.contains(QLatin1String("://")) ? o.path : QFileInfo(o.path).absoluteFilePath();
-    if (!o.primary) s.tab = QString::fromStdString(m->tabLabel());
+    const Tab* t = tabOf(m);
+    if (!t) return false;
+    s.path = t->path.contains(QLatin1String("://")) ? t->path : QFileInfo(t->path).absoluteFilePath();
+    if (!t->primary) s.tab = QString::fromStdString(m->tabLabel());
     // The format options of the tab's file (none for a table made from a
     // JSON tree node).
-    const OpenFile* f = fileById(tabFile_.value(v, 0));
+    const OpenFile* f = fileById(t->fileId);
     const FileOptions fo = f ? f->opts : FileOptions{};
     s.region  = QString::fromStdString(fo.region);
     s.index   = QString::fromStdString(fo.index);
@@ -1173,7 +1185,7 @@ bool MainWindow::specForModel(ArrowTableModel* m, QTableView* v, VvCommandSpec* 
     s.tags    = QString::fromStdString(fo.tags);
     s.gtStats = fo.gtStats;
     s.contigs = fo.contigs;
-    s.expand  = o.expand;
+    s.expand  = t->expand;
     s.samples = QString::fromStdString(fo.samples);
     s.matrix  = QString::fromStdString(fo.matrix);
     s.types   = QString::fromStdString(fo.types);
@@ -1534,7 +1546,7 @@ void MainWindow::onRecomputeFinished(ArrowTableModel* m) {
     if (colTimer_) colTimer_->start();
     progress_->setVisible(false);
     cancelBtn_->setVisible(false);
-    if (waiting_.contains(m)) QTimer::singleShot(0, this, [this, m = QPointer(m)] { if (m) applyWaiting(m); });
+    if (const Tab* t = tabOf(m); t && t->waiting) QTimer::singleShot(0, this, [this, m = QPointer(m)] { if (m) applyWaiting(m); });
     if (m != activeModel()) return;
     if (m->hasFilter())
         statusBar()->showMessage(tr("filter: %1 / %2 rows  —  %3")
@@ -1549,7 +1561,7 @@ void MainWindow::onRecomputeFinished(ArrowTableModel* m) {
 // and the header's sort marks.
 void MainWindow::onRecomputeStopped(ArrowTableModel* m) {
     computingModel_ = nullptr;
-    waiting_.remove(m);
+    if (Tab* t = tabOf(m)) t->waiting.reset();
     if (m == activeModel()) {
         filterEdit_->setText(m->filterText());
         filterEdit_->setStyleSheet({});

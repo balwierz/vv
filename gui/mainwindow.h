@@ -101,6 +101,7 @@
 #include <set>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -134,8 +135,8 @@ public:
 
     void openPaths(const QStringList& paths_in, bool quiet = false);
     int tabCount() const { return tabs_->count(); }
-    int firstTabRows() const { return models_.empty() || !models_.front() ? 0 : models_.front()->rowCount(); }
-    int firstTabCols() const { return models_.empty() || !models_.front() ? 0 : models_.front()->columnCount(); }
+    int firstTabRows() const { const Tab* t = tabAt(0); return t && t->model ? t->model->rowCount() : 0; }
+    int firstTabCols() const { const Tab* t = tabAt(0); return t && t->model ? t->model->columnCount() : 0; }
     // Open JSON documents as tables instead of trees (vv's table flags given).
     void setJsonAsTable(bool on) { jsonAsTable_ = on; }
     // Headless mode (window self-test): route would-be modal dialogs to stderr
@@ -144,6 +145,7 @@ public:
 
 private:
     struct JsonTab;                       // a JSON tree tab (defined below)
+    struct Tab;                           // an open tab (defined below)
     struct OpenFile {                     // an open file and its format options
         int         id = 0;
         QString     path;
@@ -155,21 +157,18 @@ private:
     };
 
     void onCurrentTab(int i);
-    static std::string src_label(ArrowTableModel* m);
 
     void applyScrollMode(QTableView* view) const;
 
-    ArrowTableModel* addSourceTab(std::unique_ptr<TabularSource> src, const QString& origin,
-                                  bool primary, const QString& expand = QString(),
-                                  std::shared_ptr<SourceOwner> owner = {}, int fileId = 0,
-                                  bool now = false, int at = -1);
+    Tab* addSourceTab(std::unique_ptr<TabularSource> src, const QString& origin,
+                      bool primary, const QString& expand = QString(),
+                      std::shared_ptr<SourceOwner> owner = {}, int fileId = 0,
+                      bool now = false, int at = -1);
 
     void materializeTab(int i, bool makeCurrent = true);
     void materializeAllTabs();
 
-    ArrowTableModel* buildTab(std::unique_ptr<TabularSource> src, const QString& origin,
-                              bool primary, const QString& expand,
-                              std::shared_ptr<SourceOwner> owner, int at, int fileId);
+    void buildTab(Tab* t, std::unique_ptr<TabularSource> src);
 
     void closeTab(int i, bool keepFile = false);
 
@@ -218,11 +217,11 @@ private:
     bool plainDataFont() const { return zoom_ == 100 && fontChoice_ == QLatin1String("system"); }
     void setZoomedFont(QWidget* w) const;
     static double digitAdvance(const QWidget* w);
-    int scaledWidth(QObject* view, int key, int now, double ratio);
-    void scaleColumnWidths(TableView* view, ArrowTableModel* model, double ratio);
+    static int scaledWidth(Tab* t, int key, int now, double ratio);
+    void scaleColumnWidths(Tab* t, double ratio);
     static int testMinRowPx();
-    void styleTable(TableView* view, ArrowTableModel* model, bool rescale);
-    void styleTree(QTreeView* view, bool rescale);
+    void styleTable(Tab* t, bool rescale);
+    void styleTree(Tab* t, bool rescale);
     void styleDetails();
     void applyDataFont();
     void setZoom(int pct);
@@ -262,7 +261,7 @@ private:
     void setFrozenColumns(QTableView* v, int n);
     TabViewState captureViewState(int i) const;
     void applyViewState(ArrowTableModel* m, QTableView* v, TabViewState st);
-    void placePendingCursor(ArrowTableModel* m, QTableView* v);
+    void placePendingCursor(Tab* t);
 
     bool reloadFile(int id);
 
@@ -300,7 +299,7 @@ private:
 
     OpenFile* fileById(int id);
     const OpenFile* fileById(int id) const;
-    const OpenFile* activeFile() const { return fileById(tabFile_.value(tabs_->currentWidget(), 0)); }
+    const OpenFile* activeFile() const { return fileById(fileOfTab(tabs_->currentIndex())); }
 
     static QString cachedIndexPath(const QString& path);
     static QString knownIndex(const QString& path);
@@ -329,8 +328,8 @@ protected:
     void changeEvent(QEvent* e) override;
 
 private:
-    QTableView*     activeView()  const;
-    ArrowTableModel* activeModel() const;
+    QTableView*      activeView() const { const Tab* t = activeTab(); return t ? t->view : nullptr; }
+    ArrowTableModel* activeModel() const { const Tab* t = activeTab(); return t ? t->model : nullptr; }
 
     void buildDetailDock();
 
@@ -416,6 +415,7 @@ private:
                      bool ask = true);
     static void showSortKeys(ArrowTableModel* m, QTableView* v);
     QTableView* viewOf(ArrowTableModel* m) const;
+    QString pathOf(ArrowTableModel* m) const;      // its file, "" for none
 
     void buildToolbar();
 
@@ -528,17 +528,43 @@ private:
             if (finder) finder->waitForFinished();
         }
     };
-    std::map<QWidget*, std::unique_ptr<JsonTab>> jsonTabs_;
-    // Tabs not shown yet: placeholder widget -> the source and how it opened.
-    struct PendingTab {
-        std::unique_ptr<TabularSource> src;
-        QString                        origin;
-        bool                           primary = true;
-        QString                        expand;
-        std::shared_ptr<SourceOwner>   owner;
-        int                            fileId = 0;
+    // Entered while the tab was busy; see applyWaiting().
+    struct Waiting { QString filter; bool find = false, forward = true; };
+    // One tab, and everything the window keeps for it. Its page is a
+    // placeholder until it is first shown (materializeTab), then a table
+    // (view, model) or a JSON tree (json).
+    struct Tab {
+        QWidget*                       page = nullptr;    // the page in tabs_
+        int                            fileId = 0;        // OpenFile::id, 0 for none
+        // How it opened. `reopen`: it can be opened again from `path` (not
+        // stdin / a FIFO, not a table made from a JSON-tree node).
+        QString                        path;
+        bool                           primary = true;    // the file's first tab
+        QString                        expand;            // the --expand column it shows
+        bool                           reopen = true;
+        std::shared_ptr<SourceOwner>   owner;             // the thread its file is read on
+        // Not shown yet: the unread source, the view state to give it.
+        std::unique_ptr<TabularSource> source;
+        std::optional<TabViewState>    state;
+        // A table.
+        TableView*                     view  = nullptr;
+        ArrowTableModel*               model = nullptr;
+        std::optional<Waiting>         waiting;
+        std::optional<int>             keepCol;           // cursor column across a model reset
+        std::optional<QPair<qint64, int>> cursor;         // row, column to go to once loaded
+        std::optional<StatsCache>      stats;             // the Column page's results
+        // A JSON tree: its model, document and temporary copy.
+        std::unique_ptr<JsonTab>       json;
+        // Column (-1: the default width) -> (width given, its exact value).
+        QHash<int, QPair<int, double>> zoomWidths;
     };
-    std::map<QWidget*, PendingTab>               pending_;
+    std::vector<std::unique_ptr<Tab>> tabList_;           // in tab order
+    Tab* tabAt(int i) const;                              // null when out of range
+    Tab* activeTab() const { return tabAt(std::max(0, tabs_->currentIndex())); }
+    Tab* tabOf(const QObject* pageOrModel) const;         // null for none
+    int  fileOfTab(int i) const { const Tab* t = tabAt(i); return t ? t->fileId : 0; }
+    // Put `t` at tab index `at` (-1: last) under `label`.
+    void insertTab(std::unique_ptr<Tab> t, int at, const QString& label);
     bool jsonAsTable_ = false;
 
     JsonTab* activeJsonTab() const;
@@ -599,8 +625,6 @@ private:
     QHash<QString, QStringList>    recentFilters_;          // family key -> newest first
     QHash<QString, QVariantMap>    savedFilters_;           // family key -> name -> expression
     QStringListModel*              filterHistModel_ = nullptr;   // the Filter box's completions
-    QHash<QWidget*, TabViewState>  pendingState_;           // placeholder -> state to give it
-    QHash<ArrowTableModel*, QPair<qint64, int>> pendingCursor_;   // row, column once loaded
     QHash<int, FileStamp>          stamps_;                 // file id -> size / mtime when read
     QSet<int>                      changedFiles_;           // changed on disk since
     QFileSystemWatcher*            watcher_    = nullptr;
@@ -621,10 +645,8 @@ private:
     bool                           pendingFindForward_ = true;
     QString                        lastDir_;
     bool                           headless_ = false;   // suppress modal dialogs
-    // The open files and their format options; each tab maps to its file
-    // (tabFile_: tab widget -> OpenFile::id, 0 for a tab of no file).
+    // The open files and their format options (Tab::fileId names one).
     std::vector<OpenFile>          files_;
-    QHash<QWidget*, int>           tabFile_;
     int                            nextFileId_ = 1;
     FileOptions                    newFileOptions_;   // a file's options when it opens
     // The toolbar row and the menus (buildMenus / buildToolbar).
@@ -658,22 +680,15 @@ private:
     QAction*     smoothAct_      = nullptr;
     QAction*     settingsAct_    = nullptr;
     int          detailRowPx_    = 30;    // the Row page's row height at 100%
-    // view -> column (-1: the default width) -> (width given, its exact value)
-    QHash<QObject*, QHash<int, QPair<int, double>>> zoomWidths_;
     int          compactLevel_   = 0;
     struct IconAction { QAction* action; const char* themeName; Glyph glyph; };
     std::vector<IconAction> iconActions_;
-    std::vector<QTableView*>       views_;
-    std::vector<ArrowTableModel*>  models_;
-    // reopen: the tab can be opened again from `path` (not stdin / a FIFO, not
-    // a table made from a JSON-tree node).
     QMenu*                                viewMenu_  = nullptr;
     QDockWidget*                          detailsDock_ = nullptr;
     QTabWidget*                           detailTabs_  = nullptr;   // Row | Column
     ColumnPanel*                          colPanel_  = nullptr;
     DetailsTree*                          filePanel_ = nullptr;   // Details ▸ File
     QTimer*                               colTimer_  = nullptr;   // debounces cursor moves
-    QHash<ArrowTableModel*, int>          keepCol_;   // cursor column across a model reset
     QTimer*                               statsPoll_ = nullptr;   // progress of a scan
     QFutureWatcher<StatsResult>*          statsWatcher_ = nullptr;
     QList<QFuture<StatsResult>>           statsFutures_;          // joined on close
@@ -681,12 +696,6 @@ private:
     QPointer<ArrowTableModel>             statsModel_;
     QString                               statsFilter_;
     std::vector<int>                      statsCols_;
-    QMap<ArrowTableModel*, StatsCache>    statsCache_;
-    struct TabOrigin { QString path; bool primary = true; QString expand; bool reopen = true; };
-    QMap<ArrowTableModel*, TabOrigin>     tabOrigin_;    // file + first-tab flag
-    // Entered while the tab was busy; see applyWaiting().
-    struct Waiting { QString filter; bool find = false, forward = true; };
-    QHash<ArrowTableModel*, Waiting>      waiting_;
     // Export View As…: one export at a time, on a worker thread.
     QAction*                              exportAction_   = nullptr;
     QFutureWatcher<QString>*              exportWatcher_  = nullptr;
@@ -705,6 +714,7 @@ public:
     // What the VVG_* variables drive (runWindowSelfTest). Each acts as the
     // user would, waits until the window is idle and returns or prints what
     // it shows.
+    JsonTab* showJsonTabForTest();
     void jsonFindForTest(const QString& q, bool forward);
     void jsonTreeForTest(const QString& path, bool table);
     void dumpTabDims();

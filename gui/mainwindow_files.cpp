@@ -106,56 +106,65 @@ void MainWindow::onCurrentTab(int i) {
         updateDetail(v->selectionModel()->currentIndex());
 }
 
-std::string MainWindow::src_label(ArrowTableModel* m) {
-    return m->tabLabel();
+void MainWindow::insertTab(std::unique_ptr<Tab> t, int at, const QString& label) {
+    if (at < 0 || at > tabs_->count()) at = tabs_->count();
+    QWidget* page = t->page;
+    // First here: a first tab becomes current at once, and is then built.
+    tabList_.insert(tabList_.begin() + at, std::move(t));
+    tabs_->insertTab(at, page, label);
 }
 
 // A tab for `src`. Unless `now`, it is a placeholder that keeps the source
 // unread: its model and view are built when the tab is first shown
 // (materializeTab), so opening a file of many tabs reads only the one
-// displayed, and closing a tab never shown reads nothing. Returns the
-// model when built now. `fileId`: the open file it belongs to (files_; 0
-// for none); `at`: the tab index to insert at (-1 appends).
-ArrowTableModel* MainWindow::addSourceTab(std::unique_ptr<TabularSource> src, const QString& origin,
+// displayed, and closing a tab never shown reads nothing. `fileId`: the open
+// file it belongs to (files_; 0 for none); `at`: the tab index to insert at
+// (-1 appends).
+MainWindow::Tab* MainWindow::addSourceTab(std::unique_ptr<TabularSource> src, const QString& origin,
                                           bool primary, const QString& expand,
                                           std::shared_ptr<SourceOwner> owner, int fileId,
                                           bool now, int at) {
-    if (!owner) owner = std::make_shared<SourceOwner>();
-    if (now) return buildTab(std::move(src), origin, primary, expand, std::move(owner), at, fileId);
-    auto* ph = new QWidget(tabs_);
     const QString label = QString::fromStdString(src->tab_label());   // reads no data
-    pending_[ph] = PendingTab{std::move(src), origin, primary, expand, std::move(owner), fileId};
-    tabFile_[ph] = fileId;
-    if (at < 0 || at > tabs_->count()) at = tabs_->count();
-    views_.insert(views_.begin() + at, nullptr);
-    models_.insert(models_.begin() + at, nullptr);
-    tabs_->insertTab(at, ph, label);   // the first tab added becomes current → built
-    return nullptr;
+    const QFileInfo ofi(origin);
+    auto t = std::make_unique<Tab>();
+    t->fileId  = fileId;
+    t->path    = origin;
+    t->primary = primary;
+    t->expand  = expand;
+    // A URL can be opened again too (a region query re-opens the files).
+    t->reopen  = origin != QLatin1String("-") &&
+                 (ofi.isFile() || ofi.isDir() || origin.contains(QLatin1String("://")));
+    t->owner   = owner ? std::move(owner) : std::make_shared<SourceOwner>();
+    if (now) {
+        buildTab(t.get(), std::move(src));
+    } else {
+        t->page = new QWidget(tabs_);
+        t->source = std::move(src);
+    }
+    Tab* raw = t.get();
+    insertTab(std::move(t), at, label);
+    return raw;
 }
 
 // Build the model and view of placeholder tab `i` in its place.
 void MainWindow::materializeTab(int i, bool makeCurrent) {
-    QWidget* ph = tabs_->widget(i);
-    auto it = pending_.find(ph);
-    if (it == pending_.end()) return;
-    PendingTab p = std::move(it->second);
-    pending_.erase(it);
-    tabFile_.remove(ph);
+    Tab* t = tabAt(i);
+    if (!t || !t->source) return;
+    QWidget* placeholder = t->page;
     {
         QSignalBlocker b(tabs_);
+        const QString label = tabs_->label(i);
         tabs_->removeTab(i);
-        views_.erase(views_.begin() + i);
-        models_.erase(models_.begin() + i);
-        ArrowTableModel* m = buildTab(std::move(p.src), p.origin, p.primary, p.expand,
-                                      std::move(p.owner), i, p.fileId);
-        if (auto st = pendingState_.find(ph); st != pendingState_.end()) {
-            applyViewState(m, views_[(size_t)i], *st);
-            pendingState_.erase(st);
+        buildTab(t, std::move(t->source));
+        tabs_->insertTab(i, t->page, label);
+        if (t->state) {
+            const TabViewState st = *std::exchange(t->state, std::nullopt);
+            applyViewState(t->model, t->view, st);
         }
         if (makeCurrent) tabs_->setCurrentIndex(i);
     }
     relabelTabs();
-    ph->deleteLater();
+    placeholder->deleteLater();
 }
 
 // Build every placeholder tab (the self-test's tab dump reports them all).
@@ -166,25 +175,21 @@ void MainWindow::materializeAllTabs() {
     tabs_->setCurrentIndex(cur);
 }
 
-// Build one model+view tab from a source and wire sort + detail-pane;
-// appended, or inserted at tab index `at`.
-ArrowTableModel* MainWindow::buildTab(std::unique_ptr<TabularSource> src, const QString& origin,
-                                      bool primary, const QString& expand,
-                                      std::shared_ptr<SourceOwner> owner, int at, int fileId) {
-    auto* model = new ArrowTableModel(std::move(src), this, std::move(owner), /*async=*/true);
-    const QFileInfo ofi(origin);
-    // A URL can be opened again too (a region query re-opens the files).
-    const bool reopenable = origin != QLatin1String("-") &&
-        (ofi.isFile() || ofi.isDir() || origin.contains(QLatin1String("://")));
-    tabOrigin_[model] = TabOrigin{origin, primary, expand, reopenable};
+// Build `t`'s model and view from `src`, its page from now on, and wire sort
+// and the detail pane.
+void MainWindow::buildTab(Tab* t, std::unique_ptr<TabularSource> src) {
+    const int fileId = t->fileId;
+    auto* model = new ArrowTableModel(std::move(src), this, t->owner, /*async=*/true);
     auto* view  = new TableView(tabs_);
+    t->page = t->view = view;
+    t->model = model;
     auto* header = new TypedHeaderView(view);
     header->setSectionsClickable(true);
     header->setHighlightSections(true);
     header->setShowTypes(showTypes_);
     view->setHorizontalHeader(header);
     // The font at the zoom level, the row height and the row cap.
-    styleTable(view, model, /*rescale=*/false);
+    styleTable(t, /*rescale=*/false);
     for (QWidget* vp : {view->viewport(), view->frozenView()->viewport()})
         vp->installEventFilter(this);       // Ctrl+wheel zooms
     model->setLoadBudget(loadBudget_);
@@ -206,8 +211,8 @@ ArrowTableModel* MainWindow::buildTab(std::unique_ptr<TabularSource> src, const 
         autosizeColumns(view, model, maxColumnChars_);
     });
     // The schema and the first rows arrive from the owner thread.
-    connect(model, &ArrowTableModel::ready, this, [this, model] {
-        if (waiting_.contains(model)) applyWaiting(model);
+    connect(model, &ArrowTableModel::ready, this, [this, t, model] {
+        if (t->waiting) applyWaiting(model);
         if (model != activeModel()) return;
         syncFileControls();           // the tab's traits came with its schema
         refreshStatus();
@@ -244,8 +249,8 @@ ArrowTableModel* MainWindow::buildTab(std::unique_ptr<TabularSource> src, const 
     // The frozen columns' header (TableView's overlay) does the same.
     for (QHeaderView* hh : {view->horizontalHeader(), view->frozenView()->horizontalHeader()}) {
         hh->setSectionsClickable(true);
-        connect(hh, &QHeaderView::sectionClicked, this, [this, view, model](int section) {
-            keepCol_[model] = section;
+        connect(hh, &QHeaderView::sectionClicked, this, [this, t, view, model](int section) {
+            t->keepCol = section;
             headerSortClick(model, view, section,
                             QGuiApplication::keyboardModifiers() & Qt::ShiftModifier);
         });
@@ -260,14 +265,14 @@ ArrowTableModel* MainWindow::buildTab(std::unique_ptr<TabularSource> src, const 
     // A filter, sort or find resets the model twice (blank, then the new
     // order), and a reset drops the view's cursor. Keep its column: the
     // cursor comes back in it, on the top row, once the job is done.
-    connect(model, &QAbstractItemModel::modelAboutToBeReset, this, [this, view, model] {
+    connect(model, &QAbstractItemModel::modelAboutToBeReset, this, [t, view] {
         const QModelIndex cur = view->currentIndex();
-        if (cur.isValid() && !keepCol_.contains(model)) keepCol_[model] = cur.column();
+        if (cur.isValid() && !t->keepCol) t->keepCol = cur.column();
     });
-    connect(model, &QAbstractItemModel::modelReset, this, [this, view, model] {
-        if (!model->isComputing() && pendingCursor_.contains(model)) { placePendingCursor(model, view); return; }
-        if (model->isComputing() || !keepCol_.contains(model)) return;
-        const int col = keepCol_.take(model);
+    connect(model, &QAbstractItemModel::modelReset, this, [this, t, view, model] {
+        if (!model->isComputing() && t->cursor) { placePendingCursor(t); return; }
+        if (model->isComputing() || !t->keepCol) return;
+        const int col = *std::exchange(t->keepCol, std::nullopt);
         if (col < model->columnCount() && model->rowCount() > 0)
             view->selectionModel()->setCurrentIndex(
                 model->index(std::max(0, view->rowAt(0)), col),
@@ -323,68 +328,43 @@ ArrowTableModel* MainWindow::buildTab(std::unique_ptr<TabularSource> src, const 
     });
     connect(model, &ArrowTableModel::findReady, this,
             [this, model](qint64 n){ onFindReady(model, n); });
-
-    const QString label = QString::fromStdString(src_label(model));
-    tabFile_[view] = fileId;
-    if (at < 0) {
-        views_.push_back(view);
-        models_.push_back(model);
-        tabs_->addTab(view, label);
-    } else {
-        views_.insert(views_.begin() + at, view);
-        models_.insert(models_.begin() + at, model);
-        tabs_->insertTab(at, view, label);
-    }
-    return model;
 }
 
 // Close tab `i`. Its file is closed with its last tab, unless `keepFile`
 // (reopenFile replaces the file's tabs).
 void MainWindow::closeTab(int i, bool keepFile) {
     if (i < 0 || i >= tabs_->count()) return;
-    // views_/models_ are kept index-aligned with the tab order.
     if (!keepFile) rememberClosedTab(i);
-    ArrowTableModel* m = (i < (int)models_.size()) ? models_[i] : nullptr;
-    QWidget* w = tabs_->widget(i);
-    const int fileId = tabFile_.take(w);
-    if (fileId && !keepFile && std::none_of(tabFile_.cbegin(), tabFile_.cend(),
-                                            [fileId](int f) { return f == fileId; })) {
-        if (const OpenFile* gone = fileById(fileId); gone && watcher_) watcher_->removePath(gone->path);
-        stamps_.remove(fileId);
-        changedFiles_.remove(fileId);
+    // Out of the list first: removing the current tab makes another current,
+    // and showing that one for the first time builds it at its index.
+    const std::unique_ptr<Tab> t = std::move(tabList_[(size_t)i]);
+    tabList_.erase(tabList_.begin() + i);
+    if (t->fileId && !keepFile && tabsOfFile(t->fileId) == 0) {
+        if (const OpenFile* gone = fileById(t->fileId); gone && watcher_) watcher_->removePath(gone->path);
+        stamps_.remove(t->fileId);
+        changedFiles_.remove(t->fileId);
         files_.erase(std::remove_if(files_.begin(), files_.end(),
-                                    [fileId](const OpenFile& f) { return f.id == fileId; }),
+                                    [&t](const OpenFile& f) { return f.id == t->fileId; }),
                      files_.end());
     }
     // A tab never shown: its source is destroyed on its file's owner
     // thread, where its sibling tabs (sharing its handles) are read.
-    pendingState_.remove(w);
-    if (auto pit = pending_.find(w); pit != pending_.end()) {
-        auto owner = pit->second.owner;
-        std::shared_ptr<TabularSource> dead = std::move(pit->second.src);
-        owner->post([dead]() mutable { dead.reset(); });
-        pending_.erase(pit);
-    }
-    // Erase this tab's entries first: removing the current tab makes
-    // another current, and showing a placeholder for the first time
-    // (materializeTab) inserts its model at that tab's index.
-    if (i < (int)views_.size()) {
-        views_.erase(views_.begin() + i);
-        models_.erase(models_.begin() + i);
+    if (t->source) {
+        std::shared_ptr<TabularSource> dead = std::move(t->source);
+        t->owner->post([dead]() mutable { dead.reset(); });
     }
     tabs_->removeTab(i);
-    if (m) { tabOrigin_.remove(m); waiting_.remove(m); statsCache_.remove(m); keepCol_.remove(m); }
+    ArrowTableModel* m = t->model;
     if (m && m == statsModel_) cancelColumnStats();
-    jsonTabs_.erase(w);   // a JSON tree tab: its model, document and temporary copy
-    zoomWidths_.remove(w);
-    if (m == pendingFindModel_) pendingFindModel_ = nullptr;
-    if (m == computingModel_) {   // its worker is cancelled+joined in ~ArrowTableModel
+    t->json.reset();              // its search reads the document: stopped first
+    if (m && m == pendingFindModel_) pendingFindModel_ = nullptr;
+    if (m && m == computingModel_) {   // its worker is cancelled+joined in ~ArrowTableModel
         computingModel_ = nullptr;
         if (progress_)  progress_->setVisible(false);
         if (cancelBtn_) cancelBtn_->setVisible(false);
     }
-    delete w;   // QTableView (detaches from its model)
-    delete m;   // model is parented to MainWindow; free it now
+    delete t->page;   // a TableView detaches from its model
+    delete m;         // the model is parented to MainWindow; free it now
     if (!keepFile) {
         relabelTabs();
         updateTitle();
@@ -540,19 +520,19 @@ void MainWindow::applySequenceDelegates(ArrowTableModel* m, QTableView* v, int f
 // Close every tab of file `id`.
 void MainWindow::closeFile(int id) {
     for (int i = tabs_->count() - 1; i >= 0; --i)
-        if (tabFile_.value(tabs_->widget(i), 0) == id) closeTab(i);
+        if (fileOfTab(i) == id) closeTab(i);
 }
 
 int MainWindow::tabsOfFile(int id) const {
     int n = 0;
-    for (int i = 0; i < tabs_->count(); ++i) n += tabFile_.value(tabs_->widget(i), 0) == id;
+    for (int i = 0; i < tabs_->count(); ++i) n += fileOfTab(i) == id;
     return n;
 }
 
 int MainWindow::filesWithTabs() const {
     QSet<int> ids;
     for (int i = 0; i < tabs_->count(); ++i)
-        if (int id = tabFile_.value(tabs_->widget(i), 0)) ids.insert(id);
+        if (int id = fileOfTab(i)) ids.insert(id);
     return ids.size();
 }
 
@@ -570,7 +550,7 @@ void MainWindow::relabelTabs() {
     const bool several = filesWithTabs() >= 2;
     int prev = -1;
     for (int i = 0; i < tabs_->count(); ++i) {
-        const int id = tabFile_.value(tabs_->widget(i), 0);
+        const int id = fileOfTab(i);
         const QString label = tabs_->label(i);
         const OpenFile* f = id ? fileById(id) : nullptr;
         QString text = label;
@@ -591,7 +571,7 @@ void MainWindow::tabMenu(const QPoint& pos) {
     const int i = tabs_->tabBar()->tabAt(pos);
     if (i < 0) return;
     QWidget* w = tabs_->widget(i);
-    const int id = tabFile_.value(w, 0);
+    const int id = fileOfTab(i);
     const OpenFile* f = id ? fileById(id) : nullptr;
     QMenu menu(this);
     connect(menu.addAction(tr("Close Tab")), &QAction::triggered, this,
@@ -741,12 +721,12 @@ FileOptions MainWindow::withQuery(FileOptions o, const QString& region, bool ncb
 // The view state of tab `i` (a tab never shown: the state it is waiting
 // to be given, or none).
 TabViewState MainWindow::captureViewState(int i) const {
-    QWidget* w = tabs_->widget(i);
-    if (auto st = pendingState_.find(w); st != pendingState_.end()) return *st;
+    const Tab* t = tabAt(i);
+    if (t && t->state) return *t->state;
     TabViewState s;
     s.label = tabs_->label(i);
-    ArrowTableModel* m = i < (int)models_.size() ? models_[(size_t)i] : nullptr;
-    QTableView* v = i < (int)views_.size() ? views_[(size_t)i] : nullptr;
+    ArrowTableModel* m = t ? t->model : nullptr;
+    QTableView* v = t ? t->view : nullptr;
     if (!m || !v || !m->isReady()) return s;
     s.filter = m->filterText();
     for (const auto& k : m->sortKeys())
@@ -784,6 +764,8 @@ void MainWindow::applyViewState(ArrowTableModel* m, QTableView* v, TabViewState 
         });
         return;
     }
+    Tab* t = tabOf(m);
+    if (!t) return;
     QHash<QString, int> byName;
     for (int c = m->columnCount() - 1; c >= 0; --c) byName.insert(m->columnName(c), c);   // the first wins
     auto colOf = [&byName](const QString& name) { return byName.value(name, -1); };
@@ -797,7 +779,7 @@ void MainWindow::applyViewState(ArrowTableModel* m, QTableView* v, TabViewState 
     // A filter or sort reads every row: on a large file it is not
     // re-applied unasked (at start, on Reload or Reopen Closed Tab).
     if ((!st.filter.isEmpty() || !st.sort.isEmpty()) &&
-        m->fullPassCost(tabOrigin_.value(m).path, passRows_, passBytes_).over) {
+        m->fullPassCost(t->path, passRows_, passBytes_).over) {
         statusBar()->showMessage(
             tr("%1: the filter and sort were not applied again; on this file they read every row")
                 .arg(QString::fromStdString(m->tabLabel())), 8000);
@@ -819,19 +801,19 @@ void MainWindow::applyViewState(ArrowTableModel* m, QTableView* v, TabViewState 
         if (int c = colOf(name); c >= 0) keys.push_back({c, desc ? Qt::DescendingOrder : Qt::AscendingOrder});
     if (!keys.empty()) { setSortKeys(m, v, std::move(keys), /*ask=*/false); recompute = true; }
     if (const int c = colOf(st.curColumn); c >= 0) {
-        pendingCursor_[m] = {st.curRow, c};
-        if (!recompute) placePendingCursor(m, v);
+        t->cursor = {st.curRow, c};
+        if (!recompute) placePendingCursor(t);
     }
     if (m == activeModel()) refreshColumnsMenu();
 }
 
 // The cursor a view state asked for, once the tab's rows are there.
-void MainWindow::placePendingCursor(ArrowTableModel* m, QTableView* v) {
-    auto it = pendingCursor_.find(m);
-    if (it == pendingCursor_.end() || m->isComputing() || m->rowCount() == 0) return;
-    const auto [row, col] = *it;
-    pendingCursor_.erase(it);
-    keepCol_.remove(m);
+void MainWindow::placePendingCursor(Tab* t) {
+    ArrowTableModel* m = t->model;
+    TableView* v = t->view;
+    if (!t->cursor || m->isComputing() || m->rowCount() == 0) return;
+    const auto [row, col] = *std::exchange(t->cursor, std::nullopt);
+    t->keepCol.reset();
     const QModelIndex idx = m->index((int)std::clamp<qint64>(row, 0, m->rowCount() - 1), col);
     v->selectionModel()->setCurrentIndex(idx, QItemSelectionModel::ClearAndSelect);
     v->scrollTo(idx, QAbstractItemView::PositionAtCenter);
@@ -844,7 +826,7 @@ bool MainWindow::reloadFile(int id) {
     if (!f || f->jsonTree) return false;
     QHash<QString, TabViewState> states;
     for (int i = 0; i < tabs_->count(); ++i)
-        if (tabFile_.value(tabs_->widget(i), 0) == id) states.insert(tabs_->label(i), captureViewState(i));
+        if (fileOfTab(i) == id) states.insert(tabs_->label(i), captureViewState(i));
     const FileOptions opts = f->opts;
     const bool ok = reopenFile(id, opts, states);
     if (ok) {
@@ -950,7 +932,7 @@ QJsonObject MainWindow::sessionJson() const {
     QHash<int, int> index;   // file id -> position in `files`
     QHash<int, QJsonArray> tabsOf;
     for (int i = 0; i < tabs_->count(); ++i) {
-        const int id = tabFile_.value(tabs_->widget(i), 0);
+        const int id = fileOfTab(i);
         const OpenFile* f = id ? fileById(id) : nullptr;
         if (!f) continue;
         if (!index.contains(id)) {
@@ -1018,7 +1000,7 @@ int MainWindow::restoreSession() {
     const QString ct = o.value(QStringLiteral("currentTab")).toString();
     if (cf >= 0 && cf < ids.size() && ids[cf])
         for (int i = 0; i < tabs_->count(); ++i)
-            if (tabFile_.value(tabs_->widget(i), 0) == ids[cf] && tabs_->label(i) == ct) {
+            if (fileOfTab(i) == ids[cf] && tabs_->label(i) == ct) {
                 tabs_->setCurrentIndex(i);
                 break;
             }
@@ -1031,22 +1013,21 @@ int MainWindow::restoreSession() {
 // once, a tab not shown yet when it is built.
 void MainWindow::giveStates(int id, const QHash<QString, TabViewState>& states) {
     for (int i = 0; i < tabs_->count(); ++i) {
-        QWidget* w = tabs_->widget(i);
-        if (tabFile_.value(w, 0) != id) continue;
+        Tab* t = tabAt(i);
+        if (t->fileId != id) continue;
         auto st = states.find(tabs_->label(i));
         if (st == states.end()) continue;
-        if (pending_.count(w)) pendingState_[w] = *st;
-        else if (i < (int)models_.size() && models_[(size_t)i])
-            applyViewState(models_[(size_t)i], views_[(size_t)i], *st);
+        if (t->source) t->state = *st;
+        else if (t->model) applyViewState(t->model, t->view, *st);
     }
 }
 
 void MainWindow::rememberClosedTab(int i) {
-    const int id = tabFile_.value(tabs_->widget(i), 0);
+    const int id = fileOfTab(i);
     const OpenFile* f = id ? fileById(id) : nullptr;
     if (!f) return;
     int offset = 0;
-    for (int j = 0; j < i; ++j) offset += tabFile_.value(tabs_->widget(j), 0) == id;
+    for (int j = 0; j < i; ++j) offset += fileOfTab(j) == id;
     closedTabs_.append(ClosedTab{f->path, f->opts, f->jsonTree, captureViewState(i), offset});
     while (closedTabs_.size() > 20) closedTabs_.removeFirst();
     if (reopenClosedAct_) reopenClosedAct_->setEnabled(true);
@@ -1086,7 +1067,7 @@ bool MainWindow::reopenClosedTab() {
         // fewer are open now).
         int seen = 0;
         for (int i = 0; i < tabs_->count(); ++i) {
-            if (tabFile_.value(tabs_->widget(i), 0) != id) continue;
+            if (fileOfTab(i) != id) continue;
             if (seen++ == c.offset) { at = i; break; }
             at = i + 1;
         }
@@ -1101,7 +1082,7 @@ bool MainWindow::reopenClosedTab() {
     }
     addSourceTab(std::move(r.sources[(size_t)k]), r.origins[(size_t)k], r.primary[(size_t)k],
                  r.expands[(size_t)k], r.owners[(size_t)k], id, /*now=*/false, at);
-    pendingState_[tabs_->widget(at)] = c.state;
+    tabAt(at)->state = c.state;
     tabs_->setCurrentIndex(at);
     relabelTabs();
     updateTitle();
@@ -1128,25 +1109,25 @@ bool MainWindow::reopenFile(int id, const FileOptions& opts,
     f->opts = opts;
     f->regionNote = note;
     QWidget* cur = tabs_->currentWidget();
-    const bool curInFile = tabFile_.value(cur, 0) == id;
+    const bool curInFile = fileOfTab(tabs_->currentIndex()) == id;
     const QString curLabel = curInFile ? tabs_->label(tabs_->currentIndex()) : QString();
     // The current tab's place among its file's tabs: the tab shown again
     // when no new tab has its label ("X (preview)" becomes "X (long)").
     int curOffset = 0;
     for (int i = 0; curInFile && i < tabs_->currentIndex(); ++i)
-        curOffset += tabFile_.value(tabs_->widget(i), 0) == id;
+        curOffset += fileOfTab(i) == id;
     int at = -1, target = -1;
     {
         QSignalBlocker quiet(tabs_);   // don't build each next tab as the current one closes
         for (int i = tabs_->count() - 1; i >= 0; --i)
-            if (tabFile_.value(tabs_->widget(i), 0) == id) { closeTab(i, /*keepFile=*/true); at = i; }
+            if (fileOfTab(i) == id) { closeTab(i, /*keepFile=*/true); at = i; }
         if (at < 0) at = tabs_->count();
         for (size_t i = 0; i < r.sources.size(); ++i) {
             const int idx = at + (int)i;
             addSourceTab(std::move(r.sources[i]), r.origins[i], r.primary[i], r.expands[i],
                          r.owners[i], id, /*now=*/false, idx);
             if (auto st = states.find(tabs_->label(idx)); st != states.end())
-                pendingState_[tabs_->widget(idx)] = *st;
+                tabAt(idx)->state = *st;
             if (curInFile && target < 0 && tabs_->label(idx) == curLabel) target = idx;
         }
         if (curInFile && target < 0) target = at + std::min(curOffset, (int)r.sources.size() - 1);
@@ -1551,8 +1532,8 @@ QStringList MainWindow::applyViewOptions(const ViewOptions& o) {
 }
 
 MainWindow::JsonTab* MainWindow::activeJsonTab() const {
-    auto it = jsonTabs_.find(tabs_->currentWidget());
-    return it == jsonTabs_.end() ? nullptr : it->second.get();
+    const Tab* t = activeTab();
+    return t ? t->json.get() : nullptr;
 }
 
 // .json / .geojson / .ipynb / .har, optionally .gz / .bgz / .zst
@@ -1619,12 +1600,17 @@ QString MainWindow::openJsonTreeTab(const QString& path, int fileId) {
     view->header()->setSectionResizeMode(JsonTreeModel::Value, QHeaderView::Stretch);
     view->setColumnWidth(JsonTreeModel::Key, 260 * zoom_ / 100);
     view->setColumnWidth(JsonTreeModel::Type, 90 * zoom_ / 100);
-    styleTree(view, /*rescale=*/false);
+    auto t = std::make_unique<Tab>();
+    t->page = view;
+    t->fileId = fileId;
+    t->path = path;
+    t->json = std::move(jt);
+    styleTree(t.get(), /*rescale=*/false);
     view->viewport()->installEventFilter(this);   // Ctrl+wheel zooms
-    const QModelIndex root = jt->model->index(0, 0);
+    JsonTab* raw = t->json.get();
+    const QModelIndex root = raw->model->index(0, 0);
     view->expand(root);
     view->setCurrentIndex(root);
-    JsonTab* raw = jt.get();
     connect(view->selectionModel(), &QItemSelectionModel::currentChanged, this,
             [this, raw](const QModelIndex& cur, const QModelIndex&) {
                 refreshStatus();
@@ -1639,11 +1625,8 @@ QString MainWindow::openJsonTreeTab(const QString& path, int fileId) {
         if (raw->model->doc().validation() != 0) timer->stop();
     });
     timer->start(300);
-    views_.push_back(nullptr);            // index-aligned with the tabs; not a table
-    models_.push_back(nullptr);
-    jsonTabs_[view] = std::move(jt);
-    tabFile_[view] = fileId;
-    const int idx = tabs_->addTab(view, QFileInfo(path).fileName());
+    insertTab(std::move(t), -1, QFileInfo(path).fileName());
+    const int idx = tabs_->count() - 1;
     tabs_->setTabToolTip(idx, path);
     tabs_->setCurrentIndex(idx);
     return {};
@@ -1692,8 +1675,8 @@ void MainWindow::openRecordsTable(JsonTab* jt, const QModelIndex& at) {
         else QMessageBox::information(this, tr("vvg — JSON"), msg);
         return;
     }
-    ArrowTableModel* tm = addSourceTab(std::move(src), jt->path, true, QString(), {}, 0, /*now=*/true);
-    if (rec.isValid()) tabOrigin_[tm].reopen = false;
+    Tab* t = addSourceTab(std::move(src), jt->path, true, QString(), {}, 0, /*now=*/true);
+    if (rec.isValid()) t->reopen = false;
     tabs_->setCurrentIndex(tabs_->count() - 1);
 }
 
