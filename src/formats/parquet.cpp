@@ -39,6 +39,79 @@ static std::shared_ptr<parquet::Statistics> chunk_stats(const parquet::RowGroupM
     }
 }
 
+// Row groups' leaves as a table. The Result-returning overload arrived in
+// Arrow 24.0.0, when the out-parameter one was deprecated.
+static arrow::Status read_groups(parquet::arrow::FileReader& rd, const std::vector<int>& groups,
+                                 const std::vector<int>& leaves, std::shared_ptr<arrow::Table>* out) {
+#if ARROW_VERSION_MAJOR >= 24
+    ARROW_ASSIGN_OR_RAISE(*out, rd.ReadRowGroups(groups, leaves));
+    return arrow::Status::OK();
+#else
+    return rd.ReadRowGroups(groups, leaves, out);
+#endif
+}
+
+// The integer a chromosome name stands for in an integer column.
+static bool chrom_number(const std::string& name, int64_t* v) {
+    const auto [end, ec] = std::from_chars(name.data(), name.data() + name.size(), *v);
+    return ec == std::errc() && end == name.data() + name.size() && !name.empty();
+}
+
+// Which cells of a chromosome column hold `want`: text or binary of any
+// layout, integers (1 for "1"), and dictionaries of those, whose entries are
+// compared once. A null matches nothing.
+class ChromTest {
+    const arrow::Array&        a_;
+    std::string                want_;
+    int64_t                    number_ = 0;
+    bool                       is_number_;
+    const arrow::DictionaryArray* dict_ = nullptr;
+    std::vector<uint8_t>       entry_;            // dictionary entries that match
+
+    template <class A> bool view_is(const arrow::Array& a, int64_t r) const {
+        return static_cast<const A&>(a).GetView(r) == std::string_view(want_);
+    }
+    template <class A> bool int_is(const arrow::Array& a, int64_t r) const {
+        const auto v = static_cast<const A&>(a).Value(r);
+        return is_number_ && (int64_t)v == number_ && (std::is_signed_v<decltype(v)> || number_ >= 0);
+    }
+    bool cell_is(const arrow::Array& a, int64_t r) const {
+        switch (a.type_id()) {
+            case arrow::Type::STRING:       return view_is<arrow::StringArray>(a, r);
+            case arrow::Type::LARGE_STRING: return view_is<arrow::LargeStringArray>(a, r);
+            case arrow::Type::BINARY:       return view_is<arrow::BinaryArray>(a, r);
+            case arrow::Type::LARGE_BINARY: return view_is<arrow::LargeBinaryArray>(a, r);
+            case arrow::Type::STRING_VIEW:  return view_is<arrow::StringViewArray>(a, r);
+            case arrow::Type::BINARY_VIEW:  return view_is<arrow::BinaryViewArray>(a, r);
+            case arrow::Type::INT8:   return int_is<arrow::Int8Array>(a, r);
+            case arrow::Type::INT16:  return int_is<arrow::Int16Array>(a, r);
+            case arrow::Type::INT32:  return int_is<arrow::Int32Array>(a, r);
+            case arrow::Type::INT64:  return int_is<arrow::Int64Array>(a, r);
+            case arrow::Type::UINT8:  return int_is<arrow::UInt8Array>(a, r);
+            case arrow::Type::UINT16: return int_is<arrow::UInt16Array>(a, r);
+            case arrow::Type::UINT32: return int_is<arrow::UInt32Array>(a, r);
+            case arrow::Type::UINT64: return int_is<arrow::UInt64Array>(a, r);
+            default: return false;
+        }
+    }
+
+public:
+    ChromTest(const arrow::Array& a, std::string want)
+        : a_(a), want_(std::move(want)), is_number_(chrom_number(want_, &number_)) {
+        if (a.type_id() != arrow::Type::DICTIONARY) return;
+        dict_ = static_cast<const arrow::DictionaryArray*>(&a);
+        const auto d = dict_->dictionary();
+        entry_.assign((size_t)d->length(), 0);
+        for (int64_t k = 0; k < d->length(); ++k) entry_[(size_t)k] = !d->IsNull(k) && cell_is(*d, k);
+    }
+    bool operator()(int64_t r) const {
+        if (a_.IsNull(r)) return false;
+        if (!dict_) return cell_is(a_, r);
+        const int64_t k = dict_->GetValueIndex(r);
+        return k >= 0 && k < (int64_t)entry_.size() && entry_[(size_t)k];
+    }
+};
+
 // ── File details (--info, vvg's Details ▸ File) ─────────────────────────────
 
 static const char* pq_codec_name(parquet::Compression::type c) {
@@ -817,11 +890,16 @@ public:
                 if (leaf < 0 || leaf >= md->num_columns()) return false;
                 auto stats = chunk_stats(*md, leaf);
                 if (!stats || !stats->HasMinMax()) return false;
+                // Unsigned columns are stored in the signed physical types.
+                const bool is_unsigned = md->schema()->Column(leaf)->sort_order() == parquet::SortOrder::UNSIGNED;
                 if (auto s64 = std::dynamic_pointer_cast<parquet::Int64Statistics>(stats)) {
-                    *lo = s64->min(); *hi = s64->max(); return true;
+                    *lo = s64->min(); *hi = s64->max();
+                    return !is_unsigned || (*lo >= 0 && *hi >= 0);
                 }
                 if (auto s32 = std::dynamic_pointer_cast<parquet::Int32Statistics>(stats)) {
-                    *lo = s32->min(); *hi = s32->max(); return true;
+                    *lo = is_unsigned ? (int64_t)(uint32_t)s32->min() : s32->min();
+                    *hi = is_unsigned ? (int64_t)(uint32_t)s32->max() : s32->max();
+                    return true;
                 }
                 return false;
             };
@@ -860,11 +938,64 @@ public:
             self->j_chrom_ = cc.chrom;
             self->j_start_ = cc.start;
             self->j_end_   = cc.end;
+            // Types the row test reads (dictionary columns by their values).
+            auto value_type = [&](int f) {
+                auto t = self->schema_->field(f)->type();
+                return t->id() == arrow::Type::DICTIONARY
+                           ? static_cast<const arrow::DictionaryType&>(*t).value_type() : t;
+            };
+            auto unusable = [&](int f, const char* what) {
+                return "region: column '" + self->schema_->field(f)->name() + "' is " +
+                       self->schema_->field(f)->type()->ToString() + ", which cannot hold " + what +
+                       "; name the columns with --region-cols Chr,Start,End";
+            };
+            const auto chrom_type = value_type(cc.chrom)->id();
+            const bool chrom_int = arrow::is_integer(chrom_type);
+            if (!chrom_int && !arrow::is_base_binary_like(chrom_type) && !arrow::is_binary_view_like(chrom_type))
+                return unusable(cc.chrom, "chromosome names");
+            for (int f : {cc.start, cc.end})
+                if (const auto id = value_type(f)->id(); !arrow::is_integer(id) && !arrow::is_floating(id))
+                    return unusable(f, "positions");
             // Optional: MaxEndSoFar (LociSSD only) for max-end row-group pruning.
             for (int i = 0; i < self->schema_->num_fields(); ++i)
                 if (self->schema_->field(i)->name() == "MaxEndSoFar") {
                     self->j_mes_ = i; break;
                 }
+
+            // Whether row group g may hold chromosome `n`, by its statistics:
+            // 0 no, 1 perhaps, 2 yes.
+            auto group_has = [&](int g, const std::string& n) -> int {
+                if (chrom_int) {
+                    int64_t v = 0, lo = 0, hi = 0;
+                    if (!chrom_number(n, &v)) return 0;
+                    if (!col_stats_minmax_int(g, self->j_chrom_, &lo, &hi)) return 1;
+                    return v < lo || v > hi ? 0 : v == lo || v == hi ? 2 : 1;
+                }
+                std::string lo, hi;
+                if (!col_stats_minmax_str(g, self->j_chrom_, &lo, &hi)) return 1;
+                return n < lo || n > hi ? 0 : n == lo || n == hi ? 2 : 1;
+            };
+            // chr1 / 1: is there a row of chromosome `n`? Read from the
+            // chromosome column where the statistics do not say.
+            auto file_has = [&](const std::string& n) {
+                std::vector<int> perhaps;
+                for (int g = 0; g < self->meta_->num_row_groups(); ++g) {
+                    const int h = group_has(g, n);
+                    if (h == 2) return true;
+                    if (h == 1) perhaps.push_back(g);
+                }
+                const auto leaves = self->arrow_to_leaf_indices({self->j_chrom_});
+                for (int g : perhaps) {
+                    std::shared_ptr<arrow::Table> t;
+                    if (!read_groups(*self->reader_, {g}, leaves, &t).ok() || !t || t->num_columns() != 1) return true;
+                    for (const auto& a : t->column(0)->chunks()) {
+                        const ChromTest is(*a, n);
+                        for (int64_t r = 0; r < a->length(); ++r)
+                            if (is(r)) return true;
+                    }
+                }
+                return false;
+            };
 
             int64_t virt = 0;
             // A manifest of a format_version this vv does not know is not
@@ -887,6 +1018,7 @@ public:
                     for (auto& c : chromosomes) if (c.name == name) return &c;
                     return nullptr;
                 };
+                resolve_region_chroms(windows, [&](const std::string& n) { return find_chrom(n) != nullptr; }, path);
                 auto rg_range_for_rows = [&](int64_t row_a, int64_t row_b,
                                              int* rg_first, int* rg_last) {
                     int n_rg = self->meta_->num_row_groups();
@@ -943,13 +1075,18 @@ public:
                 // and applying the per-row predicate inside read_chunk is
                 // always correct — pruning is best-effort.
                 int n_rg = self->meta_->num_row_groups();
+                {
+                    std::map<std::string, bool> known;       // many windows, few chromosomes
+                    resolve_region_chroms(windows, [&](const std::string& n) {
+                        auto [it, fresh] = known.try_emplace(n, false);
+                        // A name with no other spelling needs no look.
+                        if (fresh) it->second = chrom_alias(n).empty() || file_has(n);
+                        return it->second;
+                    }, path);
+                }
                 for (const auto& w : windows) {
                     for (int g = 0; g < n_rg; ++g) {
-                        // chrom range overlap test
-                        std::string clo, chi;
-                        if (col_stats_minmax_str(g, self->j_chrom_, &clo, &chi)) {
-                            if (clo > w.chrom || chi < w.chrom) continue;
-                        }
+                        if (group_has(g, w.chrom) == 0) continue;
                         // Start.min vs window end
                         int64_t lo = INT64_MIN, hi = INT64_MAX;
                         if (w.end != INT64_MAX &&
@@ -1590,54 +1727,19 @@ public:
         // column, and Slice() shares the chunking. (`raw->Slice` may break
         // multi-chunk inputs but ReadRowGroups produces single-chunk
         // tables.) Defend against the unexpected:
-        // Which rows carry the window's chromosome, decided once per array:
-        // a string column compares views, a dictionary column looks its
-        // index up in a table of the dictionary entries that equal it. A
-        // null (or a column of another type) reads as "".
-        const std::string& want_chrom = s.window.chrom;
-        const arrow::StringArray*      chrom_str   = nullptr;
-        const arrow::LargeStringArray* chrom_large = nullptr;
-        const arrow::DictionaryArray*  chrom_dict  = nullptr;
-        std::vector<uint8_t>           dict_is;
-        switch (chrom_arr->type_id()) {
-            case arrow::Type::STRING:
-                chrom_str = static_cast<const arrow::StringArray*>(chrom_arr.get());
-                break;
-            case arrow::Type::LARGE_STRING:
-                chrom_large = static_cast<const arrow::LargeStringArray*>(chrom_arr.get());
-                break;
-            case arrow::Type::DICTIONARY: {
-                chrom_dict = static_cast<const arrow::DictionaryArray*>(chrom_arr.get());
-                const auto dict = chrom_dict->dictionary();
-                dict_is.assign((size_t)dict->length(), 0);
-                for (int64_t k = 0; k < dict->length(); ++k) {
-                    if (dict->IsNull(k)) continue;
-                    if (dict->type_id() == arrow::Type::STRING)
-                        dict_is[(size_t)k] = static_cast<const arrow::StringArray&>(*dict).GetView(k) == want_chrom;
-                    else if (dict->type_id() == arrow::Type::LARGE_STRING)
-                        dict_is[(size_t)k] = static_cast<const arrow::LargeStringArray&>(*dict).GetView(k) == want_chrom;
-                }
-                break;
-            }
-            default:
-                break;
-        }
-        auto chrom_is = [&](int64_t r) -> bool {
-            if (chrom_str)   return chrom_str->IsNull(r) ? want_chrom.empty() : chrom_str->GetView(r) == want_chrom;
-            if (chrom_large) return chrom_large->IsNull(r) ? want_chrom.empty() : chrom_large->GetView(r) == want_chrom;
-            if (chrom_dict) {
-                if (chrom_dict->IsNull(r)) return want_chrom.empty();
-                const int64_t k = chrom_dict->GetValueIndex(r);
-                return k >= 0 && k < (int64_t)dict_is.size() && dict_is[(size_t)k];
-            }
-            return want_chrom.empty();
-        };
+        const ChromTest chrom_is(*chrom_arr, s.window.chrom);
         // Genomic coordinate columns use whatever integer width is most
         // compact (UInt32 is common for positions) and may be dictionary-
         // encoded. Reading only Int32/Int64 returned 0 for every other type,
         // which made the window test (en <= w.start) reject every row and
         // silently empty the region result.
-        auto plain_int = [](const arrow::Array& a, int64_t r) -> int64_t {
+        // Float positions (a pandas column that had a gap) round towards the
+        // side that keeps the comparison with a whole-number bound the same.
+        auto plain_int = [](const arrow::Array& a, int64_t r, bool up) -> int64_t {
+            auto whole = [up](double v) -> int64_t {
+                v = up ? std::ceil(v) : std::floor(v);
+                return v >= 9.2e18 ? INT64_MAX - 1 : v <= -9.2e18 ? INT64_MIN + 1 : (int64_t)v;
+            };
             switch (a.type_id()) {
                 case arrow::Type::INT8:   return static_cast<const arrow::Int8Array&>(a).Value(r);
                 case arrow::Type::INT16:  return static_cast<const arrow::Int16Array&>(a).Value(r);
@@ -1647,17 +1749,31 @@ public:
                 case arrow::Type::UINT16: return static_cast<const arrow::UInt16Array&>(a).Value(r);
                 case arrow::Type::UINT32: return static_cast<const arrow::UInt32Array&>(a).Value(r);
                 case arrow::Type::UINT64: return (int64_t)static_cast<const arrow::UInt64Array&>(a).Value(r);
+                case arrow::Type::HALF_FLOAT:
+                    return whole(half_to_double(static_cast<const arrow::HalfFloatArray&>(a).Value(r)));
+                case arrow::Type::FLOAT:  return whole(static_cast<const arrow::FloatArray&>(a).Value(r));
+                case arrow::Type::DOUBLE: return whole(static_cast<const arrow::DoubleArray&>(a).Value(r));
                 default: return 0;
             }
         };
-        auto cell_int = [&](const std::shared_ptr<arrow::Array>& a, int64_t r) -> int64_t {
+        auto cell_int = [&](const std::shared_ptr<arrow::Array>& a, int64_t r, bool up) -> int64_t {
             if (a->type_id() == arrow::Type::DICTIONARY) {
                 const auto& d = static_cast<const arrow::DictionaryArray&>(*a);
                 if (d.IsNull(r)) return 0;
-                return plain_int(*d.dictionary(), d.GetValueIndex(r));
+                return plain_int(*d.dictionary(), d.GetValueIndex(r), up);
             }
-            return plain_int(*a, r);
+            return plain_int(*a, r, up);
         };
+        // A missing position (null, NaN) overlaps no bounded window.
+        auto missing = [](const arrow::Array& a, int64_t r) {
+            if (a.IsNull(r)) return true;
+            return (a.type_id() == arrow::Type::DOUBLE && std::isnan(static_cast<const arrow::DoubleArray&>(a).Value(r))) ||
+                   (a.type_id() == arrow::Type::FLOAT && std::isnan(static_cast<const arrow::FloatArray&>(a).Value(r)));
+        };
+        const bool bounded = s.window.end != INT64_MAX || s.window.start != INT64_MIN;
+        const bool may_miss = bounded && (start_arr->null_count() || end_arr->null_count() ||
+                                          !arrow::is_integer(start_arr->type_id()) ||
+                                          !arrow::is_integer(end_arr->type_id()));
 
         // Runs of matching rows, as positions among the rows read (the
         // candidates laid end to end).
@@ -1671,9 +1787,10 @@ public:
         };
         for (int64_t r = 0; r < n_rows; ++r) {
             bool match = chrom_is(r);
+            if (match && may_miss && (missing(*start_arr, r) || missing(*end_arr, r))) match = false;
             if (match) {
-                int64_t st = cell_int(start_arr, r);
-                int64_t en = cell_int(end_arr,   r);
+                int64_t st = cell_int(start_arr, r, false);
+                int64_t en = cell_int(end_arr,   r, true);
                 if (s.window.end   != INT64_MAX && st >= s.window.end)   match = false;
                 if (s.window.start != INT64_MIN && en <= s.window.start) match = false;
             }

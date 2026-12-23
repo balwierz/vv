@@ -1491,8 +1491,24 @@ bool is_expanded_source(const TabularSource& src) {
     return false;
 }
 
+static std::string open_source_windows(const std::string& path, const Config& cfg,
+                                       std::unique_ptr<TabularSource>* out);
+
 std::string open_source(const std::string& path, const Config& cfg,
                          std::unique_ptr<TabularSource>* out) {
+    std::string err = open_source_windows(path, cfg, out);
+    if (!err.empty() || !*out || !cfg.no_windows || cfg.contigs || cfg.seq_stats) return err;
+    // Windows were asked for and none has any length: the columns, no rows.
+    auto none = arrow::Table::MakeEmpty((*out)->schema());
+    if (!none.ok()) return none.status().ToString();
+    auto empty = std::make_unique<MemoryTableSource>(*none, path, (*out)->footer());
+    empty->mark_region_applied();
+    *out = std::move(empty);
+    return "";
+}
+
+static std::string open_source_windows(const std::string& path, const Config& cfg,
+                                       std::unique_ptr<TabularSource>* out) {
     // Arrow's CPU and IO thread pools are function-local statics created on
     // first use, so they are destroyed at exit in reverse order of creation.
     // The streaming CSV reader creates the IO pool first; the CPU pool would

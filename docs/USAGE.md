@@ -805,8 +805,11 @@ chr1	500	800	peak_1	0.7	800
 chr2	1500	1800	peak_4	0.1	1800
 ```
 
-Reads the first three TSV columns of a BED. Comment / `track` /
-`browser` lines are skipped. Combines with `-r`; both lists are taken.
+Reads the first three columns of a BED, separated by tabs (or, in a line
+without one, spaces); the file may be compressed. Comment / `track` /
+`browser` lines are skipped; any other line that is no window is an error.
+A file without windows gives no rows. Combines with `-r`; both lists are
+taken.
 
 ## Pad each window (`--slop`)
 

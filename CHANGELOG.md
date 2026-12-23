@@ -60,6 +60,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   in the middle they were an error or became records.
 - An export of a NumPy array with three or more axes says on stderr that it
   holds the first slice only.
+- **`-r` on Parquet** works with integer, binary, string-view and dictionary
+  chromosome columns and float positions, which gave 0 rows, and refuses
+  columns that cannot hold them. `chr1` finds `1` and the reverse, as for the
+  other formats; also in bigWig, bigBed and version 3 LociSSD files. `uint32`
+  positions past 2^31 are found. A row without a position is in no bounded
+  window.
+- **`--regions-file`** may be compressed and separated by spaces. A line that
+  is no window is an error naming it, and a file with no window gives no rows;
+  all of these gave the whole file.
+- A window of no bases (`chr1:0-0`) gives no rows; on an indexed file it gave
+  the whole chromosome. An end before the start is an error.
+- `-r` on a tabix-indexed file reports a damaged block instead of ending the
+  output there with exit 0.
 
 ## [1.39.0] - 2026-12-07
 

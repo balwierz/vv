@@ -249,7 +249,7 @@ std::vector<std::string> strip_tsv_csv_preamble(
 // internally before storage.
 bool parse_region_one(const std::string& s, Region* out,
                        bool one_based) {
-    auto colon = s.find(':');
+    auto colon = s.rfind(':');           // names may hold one (HLA-A*01:01)
     if (colon == std::string::npos) {
         out->chrom = s;
         out->start = INT64_MIN;

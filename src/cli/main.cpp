@@ -764,7 +764,7 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
         // Nothing narrows the rows: an index that counts records answers
         // without reading them (samtools idxstats / bcftools index --stats).
         // --samples long makes one row per record × sample, so it scans.
-        if (cfg.filter_expr.empty() && cfg.region.empty() && !cfg.distinct &&
+        if (cfg.filter_expr.empty() && cfg.region.empty() && !cfg.no_windows && !cfg.distinct &&
             !cfg.pileup && !cfg.contigs && cfg.tab.empty() && cfg.samples != "long" &&
             read_index_stats(cfg.path, &ix, cfg.index_path)) {
             total = (int64_t)ix.total();

@@ -43,6 +43,8 @@ struct Config {
     std::vector<std::string> references; // "reference =" lines of the config file:
                                          // FASTAs a CRAM without its own is matched to
     std::string regions_file;            // --regions-file BED: many windows from a BED
+    bool        no_windows = false;      // -r / --regions-file gave no window of any
+                                         // length (apply_region_modifiers): no rows
     std::string region_cols;             // --region-cols Chr,Start,End for generic Parquet
     int64_t     slop = 0;                // --slop N: pad each region by N bp
     std::string parquet_out;             // --parquet <file>: write Parquet to this path

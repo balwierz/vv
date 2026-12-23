@@ -295,6 +295,12 @@ public:
         // Region plan.
         if (!cfg.region.empty()) {
             self->windows_ = parse_region_list(cfg.region, cfg.coords_one_based);
+            const chromList_t* cl = self->fp_ ? self->fp_->cl : nullptr;
+            resolve_region_chroms(self->windows_, [&](const std::string& n) {
+                for (int64_t i = 0; cl && i < (int64_t)cl->nKeys; ++i)
+                    if (n == cl->chrom[i]) return true;
+                return false;
+            }, path);
             self->region_mode_ = true;
         }
 
@@ -629,7 +635,9 @@ std::string open_bigwig_bins(const Config& cfg, std::unique_ptr<TabularSource>* 
         return -1;
     };
     if (!cfg.region.empty()) {
-        for (const auto& w : parse_region_list(cfg.region, cfg.coords_one_based)) {
+        std::vector<Region> asked = parse_region_list(cfg.region, cfg.coords_one_based);
+        resolve_region_chroms(asked, [&](const std::string& n) { return chrom_len(n) >= 0; }, path);
+        for (const auto& w : asked) {
             const int64_t len = chrom_len(w.chrom);
             if (len < 0) continue;                       // a chromosome the file lacks
             const int64_t s = w.start == INT64_MIN ? 0 : std::max<int64_t>(0, w.start);

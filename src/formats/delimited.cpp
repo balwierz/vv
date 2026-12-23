@@ -100,6 +100,9 @@ public:
             pos_ += (size_t)take;
             p += take; n -= take; total += take;
         }
+        if (failed_ && total == 0)
+            return arrow::Status::IOError("reading the windows through the index failed: "
+                                          "the file or its index is damaged");
         return total;
     }
     arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t n) override {
@@ -109,6 +112,7 @@ public:
         return std::shared_ptr<arrow::Buffer>(std::move(buf));
     }
 private:
+    bool failed_ = false;
     bool fetch_next_line() {
         while (cur_iter_ < iters_.size()) {
             int r = tbx_itr_next(fp_, tbx_, iters_[cur_iter_], &ks_);
@@ -117,6 +121,10 @@ private:
                 buf_ += '\n';
                 pos_ = 0;
                 return true;
+            }
+            if (r < -1) {                    // -1: this window is done
+                failed_ = true;
+                break;
             }
             ++cur_iter_;
         }

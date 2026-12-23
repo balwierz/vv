@@ -1086,9 +1086,11 @@ reach for first.
 .TP
 .BI \-\-regions\-file " FILE"
 Read additional windows from a BED-formatted file (first three
-TSV columns: \fBchrom\fR, \fBstart\fR, \fBend\fR; UCSC convention,
-0-based half-open). Lines starting with \fB#\fR / \fBtrack\fR /
-\fBbrowser\fR are skipped. Combines with explicit \fB\-r\fR; both
+columns: \fBchrom\fR, \fBstart\fR, \fBend\fR; UCSC convention,
+0-based half-open), separated by tabs or spaces; it may be compressed.
+Lines starting with \fB#\fR / \fBtrack\fR / \fBbrowser\fR are skipped;
+any other line that is no window is an error, and a file without windows
+gives no rows. Combines with explicit \fB\-r\fR; both
 lists are taken.
 .TP
 .BI \-\-slop " N"

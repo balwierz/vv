@@ -190,22 +190,27 @@ static std::string filter_unquote(const std::string& lit) {
     return lit;
 }
 
-// The members of `col in @path`: one value per line — the line's first
-// tab-separated field, trimmed; blank lines skipped. A gzip or zstd file
-// (detected by its magic bytes) is decompressed. Returns "" or an error.
-static std::string read_filter_set_file(const std::string& path,
-                                        std::vector<std::string>* out) {
+// The whole text of a small list file, decompressed (by its content).
+static std::string read_text_file(const std::string& path, std::string* text) {
     auto rf = arrow::io::ReadableFile::Open(path);
-    if (!rf.ok()) return "cannot open '" + path + "' for 'in @': " + rf.status().message();
+    if (!rf.ok()) return rf.status().message();
     std::shared_ptr<arrow::io::InputStream> in;
-    if (auto e = decode_stream(sniff_file_codec(*rf), *rf, &in); !e.empty()) return path + ": " + e;
-    std::string text;
+    if (auto e = decode_stream(sniff_file_codec(*rf), *rf, &in); !e.empty()) return e;
     for (;;) {
         auto buf = in->Read(1 << 20);
-        if (!buf.ok()) return path + ": " + buf.status().message();
-        if ((*buf)->size() == 0) break;
-        text.append(reinterpret_cast<const char*>((*buf)->data()), (size_t)(*buf)->size());
+        if (!buf.ok()) return buf.status().message();
+        if ((*buf)->size() == 0) return "";
+        text->append(reinterpret_cast<const char*>((*buf)->data()), (size_t)(*buf)->size());
     }
+}
+
+// The members of `col in @path`: one value per line — the line's first
+// tab-separated field, trimmed; blank lines skipped. Returns "" or an error.
+static std::string read_filter_set_file(const std::string& path,
+                                        std::vector<std::string>* out) {
+    std::string text;
+    if (auto e = read_text_file(path, &text); !e.empty())
+        return "cannot read '" + path + "' for 'in @': " + e;
     size_t p = 0;
     while (p < text.size()) {
         size_t nl = text.find('\n', p);
@@ -1456,6 +1461,51 @@ std::shared_ptr<arrow::Table> project_to_requested(
 // the effective region list in cfg.region. Returns "" on success.
 // Declared in vvcore.hpp (external linkage) so GUI frontends can offer region
 // queries; parse_region_list / Region stay internal to this TU.
+// The windows of a --regions-file: BED lines, their first three fields
+// separated by tabs or, in a line without one, spaces. Always 0-based
+// half-open. `#`, track, browser and blank lines are skipped.
+static std::string read_regions_file(const std::string& path, std::vector<Region>* out) {
+    std::string text;
+    if (auto e = read_text_file(path, &text); !e.empty())
+        return "Cannot read --regions-file '" + path + "': " + e;
+    int64_t line_no = 0;
+    for (size_t p = 0; p < text.size();) {
+        const size_t nl = std::min(text.find('\n', p), text.size());
+        std::string_view line(text.data() + p, nl - p);
+        p = nl + 1;
+        ++line_no;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+            line.remove_suffix(1);
+        if (line.empty() || line[0] == '#') continue;
+        const bool tabs = line.find('\t') != std::string_view::npos;
+        std::string_view f[3];
+        size_t n = 0;
+        for (size_t a = 0; n < 3 && a <= line.size();) {
+            const size_t b = std::min(tabs ? line.find('\t', a) : line.find(' ', a), line.size());
+            f[n++] = line.substr(a, b - a);
+            a = b + 1;
+            while (!tabs && a < line.size() && line[a] == ' ') ++a;
+        }
+        if (f[0] == "track" || f[0] == "browser" || line.substr(0, 6) == "track " || line.substr(0, 8) == "browser ")
+            continue;
+        const std::string where = "--regions-file '" + path + "', line " + std::to_string(line_no) + ": ";
+        Region r;
+        auto number = [](std::string_view t, int64_t* v) {
+            const auto [end, ec] = std::from_chars(t.data(), t.data() + t.size(), *v);
+            return ec == std::errc() && end == t.data() + t.size() && *v >= 0;
+        };
+        if (n < 3 || f[0].empty() || !number(f[1], &r.start) || !number(f[2], &r.end))
+            return where + "expected a chromosome, a start and an end";
+        if (r.end < r.start) return where + "the end is before the start";
+        r.chrom = std::string(f[0]);
+        // The windows are handed on as one comma-separated text.
+        if (r.chrom.find(',') != std::string::npos)
+            return where + "a chromosome name with a comma is not supported";
+        out->push_back(std::move(r));
+    }
+    return "";
+}
+
 std::string apply_region_modifiers(Config& cfg) {
     // Reject a malformed -r / --region up front. parse_region_list silently
     // drops a token it can't parse, which would turn an invalid region (e.g.
@@ -1471,80 +1521,55 @@ std::string apply_region_modifiers(Config& cfg) {
                 if (!parse_region_one(tok, &r, cfg.coords_one_based))
                     return "Invalid region '" + tok +
                            "' (expected chrom[:start[-end]])";
+                if (r.end != INT64_MAX && r.end < r.start)
+                    return "Invalid region '" + tok + "': the end is before the start";
             }
             if (comma == std::string::npos) break;
             pos = comma + 1;
         }
     }
 
-    // 0) Canonicalise to UCSC (0-based half-open). --coords NCBI applies only
-    // to -r / --region inputs; --regions-file entries are always BED (UCSC)
-    // per the spec. After this, cfg.region is guaranteed UCSC convention
-    // and downstream call sites can ignore cfg.coords_one_based.
+    // Canonicalise to UCSC (0-based half-open). --coords NCBI applies only to
+    // -r / --region inputs; --regions-file entries are always BED (UCSC) per
+    // the spec. After this, cfg.region is guaranteed UCSC convention and
+    // downstream call sites can ignore cfg.coords_one_based.
     if (cfg.coords_one_based) cfg.coords_ncbi_given = true;
-    if (cfg.coords_one_based && !cfg.region.empty()) {
-        auto regs = parse_region_list(cfg.region, /*one_based=*/true);
-        std::string acc;
-        for (auto& r : regs) {
-            if (!acc.empty()) acc += ",";
-            acc += r.chrom + ":";
-            if (r.start != INT64_MIN) acc += std::to_string(r.start);
-            acc += "-";
-            if (r.end != INT64_MAX) acc += std::to_string(r.end);
-        }
-        cfg.region = acc;
+    cfg.no_windows = false;
+    if (cfg.region.empty() && cfg.regions_file.empty()) {
+        cfg.coords_one_based = false;
+        return "";
     }
+    std::vector<Region> regs = parse_region_list(cfg.region, cfg.coords_one_based);
+    const bool rewrite = cfg.coords_one_based || cfg.slop != 0 || !cfg.regions_file.empty();
     cfg.coords_one_based = false;
+    if (!cfg.regions_file.empty())
+        if (auto e = read_regions_file(cfg.regions_file, &regs); !e.empty()) return e;
 
-    // 1) Read --regions-file and append its windows.
-    if (!cfg.regions_file.empty()) {
-        std::ifstream f(cfg.regions_file);
-        if (!f.is_open())
-            return "Cannot open --regions-file '" + cfg.regions_file + "'";
-        std::string line;
-        std::string acc = cfg.region;
-        while (std::getline(f, line)) {
-            // strip CR/LF and trailing whitespace
-            while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
-                line.pop_back();
-            // skip blank lines and BED preamble
-            if (line.empty()) continue;
-            if (line[0] == '#') continue;
-            if (line.rfind("track", 0) == 0 || line.rfind("browser", 0) == 0) continue;
-            // First three TSV fields: chrom, start, end.
-            size_t t1 = line.find('\t');
-            if (t1 == std::string::npos) continue;
-            size_t t2 = line.find('\t', t1 + 1);
-            if (t2 == std::string::npos) continue;
-            size_t t3 = line.find('\t', t2 + 1);
-            std::string chrom = line.substr(0, t1);
-            std::string s     = line.substr(t1 + 1, t2 - t1 - 1);
-            std::string e     = (t3 == std::string::npos)
-                                ? line.substr(t2 + 1)
-                                : line.substr(t2 + 1, t3 - t2 - 1);
-            if (chrom.empty() || s.empty() || e.empty()) continue;
-            if (!acc.empty()) acc += ",";
-            acc += chrom + ":" + s + "-" + e;
-        }
-        cfg.region = acc;
-    }
-
-    // 2) Apply --slop by re-serialising the parsed region list.
-    if (cfg.slop != 0 && !cfg.region.empty()) {
-        auto regs = parse_region_list(cfg.region, cfg.coords_one_based);
-        std::string acc;
+    // --slop. Open bounds stay open.
+    if (cfg.slop != 0)
         for (auto& r : regs) {
-            // Don't expand open bounds — INT64_MIN/MAX stay sentinels.
             if (r.start != INT64_MIN) r.start = std::max<int64_t>(0, r.start - cfg.slop);
-            if (r.end   != INT64_MAX) r.end   = r.end + cfg.slop;
-            if (!acc.empty()) acc += ",";
-            acc += r.chrom + ":";
-            if (r.start != INT64_MIN) acc += std::to_string(r.start);
-            acc += "-";
-            if (r.end != INT64_MAX) acc += std::to_string(r.end);
+            if (r.end != INT64_MAX)
+                r.end = r.end > INT64_MAX - 1 - std::max<int64_t>(0, cfg.slop) ? INT64_MAX - 1 : r.end + cfg.slop;
         }
-        cfg.region = acc;
+
+    // A window of no bases holds nothing. htslib would read "chr1:1-0" as
+    // everything from the first base on.
+    const size_t before = regs.size();
+    regs.erase(std::remove_if(regs.begin(), regs.end(), [](const Region& r) {
+        return r.end != INT64_MAX && r.end <= std::max<int64_t>(0, r.start);
+    }), regs.end());
+    cfg.no_windows = regs.empty();
+    if (!rewrite && regs.size() == before) return "";
+    std::string acc;
+    for (const auto& r : regs) {
+        if (!acc.empty()) acc += ",";
+        acc += r.chrom + ":";
+        if (r.start != INT64_MIN) acc += std::to_string(r.start);
+        acc += "-";
+        if (r.end != INT64_MAX) acc += std::to_string(r.end);
     }
+    cfg.region = acc;
     return "";
 }
 

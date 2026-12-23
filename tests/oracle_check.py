@@ -548,6 +548,90 @@ def bed_lines_that_are_no_records(rng):
         same(rows_of(ok("--on-bad-row", "skip", "--tsv", "--no-header", path(name))), recs, name + " --on-bad-row")
 
 
+@case(needs=("pyarrow",))
+def parquet_windows_of_any_type(rng):
+    """-r on every chromosome / position type, by either chromosome naming."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    n = 3000
+    chrom = [1 + i // 1000 for i in range(n)]
+    start = [(i % 1000) * 10 + rng.randint(0, 9) for i in range(n)]
+    end = [s + rng.randint(1, 40) for s in start]
+    names = [str(c) for c in chrom]
+    kinds = {
+        "int64": (pa.array(chrom, pa.int64()), pa.int64()), "uint8": (pa.array(chrom, pa.uint8()), pa.uint32()),
+        "string": (pa.array(["chr" + c for c in names]), pa.int32()),
+        "large_string": (pa.array(names, pa.large_string()), pa.uint64()),
+        "binary": (pa.array([c.encode() for c in names]), pa.float64()),
+        "dictionary": (pa.array(names).dictionary_encode(), pa.float32()),
+        "int_dictionary": (pa.array(chrom, pa.int32()).dictionary_encode(), pa.int16()),
+    }
+    if hasattr(pa, "string_view"):
+        kinds["string_view"] = (pa.array(names, pa.string_view()), pa.int32())
+    windows = [(rng.randint(1, 4), a, a + rng.randint(1, 3000)) for a in (rng.randint(0, 9000) for _ in range(3))]
+    for kind, (c, t) in kinds.items():
+        f = path("w_%s.parquet" % kind)
+        pq.write_table(pa.table({"chrom": c, "start": pa.array(start, t), "end": pa.array(end, t),
+                                 "row": pa.array(range(n))}), f, row_group_size=700)
+        for w, a, b in windows:
+            want = [str(i) for i in range(n) if chrom[i] == w and start[i] < b and end[i] > a]
+            for name in ("%d", "chr%d"):
+                got = ok("-r", "%s:%d-%d" % (name % w, a, b), "--select", "row", "--tsv", "--no-header", f)
+                same(got.split(), want, "%s %s:%d-%d" % (kind, name % w, a, b))
+    pq.write_table(pa.table({"chrom": ["1"] * 3, "start": pa.array([3000000000, 4000000000, 5], pa.uint32()),
+                             "end": pa.array([3000000010, 4000000010, 9], pa.uint32())}), path("w_big.parquet"))
+    same(ok("-r", "1:2999999999-4100000000", "--count", path("w_big.parquet")).strip(), "2", "uint32 past 2^31")
+    pq.write_table(pa.table({"chrom": ["1"], "start": ["a"], "end": ["b"]}), path("w_bad.parquet"))
+    rc, _out, err = run("-r", "1:0-9", path("w_bad.parquet"))
+    assert rc == 1 and "'start' is string" in err, "text positions: exit %d %r" % (rc, err)
+
+
+@case()
+def windows_from_a_file(rng):
+    """--regions-file: compressed, separated by spaces, empty, malformed."""
+    import gzip
+    recs = [["chr%d" % rng.randint(1, 3), str(p), str(p + 5), "n%d" % p] for p in range(0, 2000, 10)]
+    with open(path("r.bed"), "w") as f:
+        f.writelines("\t".join(r) + "\n" for r in recs)
+    want = [r for r in recs if r[0] == "chr2" and int(r[1]) < 900 and int(r[2]) > 100]
+
+    def ask(text, zipped):
+        with (gzip.open(path("w.gz"), "wt") if zipped else open(path("w.gz"), "w")) as f:
+            f.write(text)
+        return run("--regions-file", path("w.gz"), "--tsv", "--no-header", path("r.bed"))
+    for z in (False, True):
+        for text, rows in (("chr2\t100\t900\n", want), ("track x\n# c\n\nchr2 100  900 name\r\n", want), ("", []),
+                           ("# none\n", []), ("chr2\t100\t100\n", [])):
+            rc, out, err = ask(text, z)
+            assert rc == 0, (text, rc, err)
+            same(rows_of(out), rows, "windows %r" % text)
+        for text, line in (("chr2\t1\t9\nchr2\tx\t9\n", 2), ("chr2\t5\n", 1), ("chr2\t9\t5\n", 1), ("chr2\t-5\t9\n", 1)):
+            rc, out, err = ask(text, z)
+            assert rc == 1 and not out and "line %d:" % line in err, (text, rc, err)
+    assert run("-r", "chr2:9-5", path("r.bed"))[0] == 1, "-r with its end before its start"
+
+
+@case(needs=("bgzip", "tabix"))
+def damaged_file_behind_an_index(rng):
+    """A block that cannot be read is an error, not the end of the window."""
+    with open(path("d.bed"), "w") as f:
+        f.writelines("chr1\t%d\t%d\t%s\n" % (i, i + 5, "".join(rng.choice("abcdef") for _ in range(40)))
+                     for i in range(20000))
+    with open(path("d.bed.gz"), "wb") as f:
+        subprocess.run(["bgzip", "-c", path("d.bed")], check=True, stdout=f)
+    subprocess.run(["tabix", "-f", "-p", "bed", path("d.bed.gz")], check=True)
+    same(ok("-r", "chr1:0-30000", "--count", path("d.bed.gz")).strip(), "20000", "whole")
+    data = bytearray(open(path("d.bed.gz"), "rb").read())
+    mid = len(data) // 2
+    data[mid:mid + 400] = bytes(400)
+    with open(path("d.bed.gz"), "wb") as f:
+        f.write(data)
+    os.utime(path("d.bed.gz.tbi"))
+    for mode in ("--tsv", "--count"):
+        rc, _out, _err = run("-r", "chr1:0-30000", mode, path("d.bed.gz"))
+        assert rc == 1, "%s: exit %d" % (mode, rc)
+
+
 def available(name):
     """A Python module or a program."""
     import importlib.util
