@@ -1,6 +1,5 @@
 {% set name = "vv" %}
 {% set version = "1.39.1" %}
-{% set xlsxio_version = "0.2.36" %}
 
 package:
   name: {{ name }}
@@ -9,11 +8,6 @@ package:
 source:
   - url: https://github.com/balwierz/vv/archive/refs/tags/v{{ version }}.tar.gz
     sha256: 490e65f6220bf11e00b41ce1ef407f18e7c41bfd5e2b34ddb3a3b2db8d9ee773
-  # xlsxio (.xlsx reading) is on no conda channel: built here as a static
-  # library and linked into vv, as the Fedora RPM does.
-  - url: https://github.com/brechtsanders/xlsxio/archive/refs/tags/{{ xlsxio_version }}.tar.gz
-    sha256: 80d3df95a7a108a41f83f0ce4c6706873fd2afafd92424fcccea475a8acbd044
-    folder: xlsxio
 
 build:
   number: 0
@@ -74,16 +68,14 @@ about:
   license_family: MIT
   license_file:
     - LICENSE
-    - xlsxio/LICENSE.txt
   summary: Terminal viewer for genomic and tabular files (Parquet, AnnData, BAM, VCF, BED, FASTA, ...)
   description: |
     vv opens Parquet, Arrow, AnnData / HDF5 / Zarr, R data, BAM / CRAM, VCF /
     BCF, BED, GFF, FASTA / FASTQ, bigWig, spreadsheets, SQLite and 30 more
     formats in an interactive terminal table viewer, prints or converts them
     (TSV, CSV, JSON, Parquet, Arrow), and answers region queries on indexed
-    files, local or by URL (https://, s3://, gs://). xlsxio is linked
-    statically; the optional DuckDB reader and the Qt desktop viewer are not
-    built in this package.
+    files, local or by URL (https://, s3://, gs://). The optional DuckDB
+    reader and the Qt desktop viewer are not built in this package.
 
 extra:
   identifiers:

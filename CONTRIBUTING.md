@@ -151,8 +151,7 @@ the script plus a reference from `docs/formats.md`.
 9. Check `vv --version` in a downloaded artifact matches the tag.
 
 `packaging/bioconda/` is the recipe submitted to bioconda-recipes (built and
-tested in a conda environment: conda-forge's Arrow, Bioconda's htslib, xlsxio
-built statically from its second source). `packaging/homebrew/vv.rb` is an
+tested in a conda environment: conda-forge's Arrow, Bioconda's htslib). `packaging/homebrew/vv.rb` is an
 unpublished draft — there is no Homebrew tap.
 
 ## Code of conduct

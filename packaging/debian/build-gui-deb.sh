@@ -5,7 +5,7 @@
 # a GUI has to link the distro's shared Qt6, so the package targets the distro
 # release it was built on and says so in its version (…+ubuntu24.04). The
 # libraries the target release's archive does not carry — on Ubuntu 24.04,
-# Apache's Arrow/Parquet and libxlsxio — are bundled privately under
+# Apache's Arrow/Parquet — are bundled privately under
 # /usr/lib/vv-gui and found through DT_RPATH, so `apt install ./vv-gui_….deb`
 # needs no third-party repository.
 # Everything else becomes a normal package dependency, computed below from the
@@ -101,8 +101,8 @@ done
 # For every shared library the payloads need (transitively): if a distro
 # archive package owns it, it becomes a Depends entry; if it comes from the
 # Apache Arrow repository (libarrow*/libparquet* — not in Debian ≤ trixie or
-# Ubuntu ≤ 25.04) or from no package at all (libxlsxio's source build installs
-# to /usr/local), it is bundled. Anything the classifier gets wrong fails the
+# Ubuntu ≤ 25.04) or from no package at all (a library built into
+# /usr/local), it is bundled. Anything the classifier gets wrong fails the
 # pristine-container install test (test-gui-deb.sh), not the user.
 owner_pkg() {
     # dpkg-query -S wants the path spelled the way the package shipped it;
@@ -190,7 +190,6 @@ install -d "$root/usr/share/doc/vv-gui"
   echo "Bundled under $bundle_dir:"
   echo "  Apache Arrow / Parquet — Apache License 2.0"
   echo "    (text: /usr/share/common-licenses/Apache-2.0)"
-  echo "  libxlsxio — MIT"
   echo
   echo "Copyright and license (MIT):"; echo
   cat "$REPO/LICENSE"; } > "$root/usr/share/doc/vv-gui/copyright"
@@ -217,7 +216,7 @@ Description: Qt6 desktop viewer for vv (Parquet, Arrow, HDF5, BAM, VCF, ...)
  spreadsheets, NumPy and TSV/CSV, with background filtering and search.
  .
  Built for the distro release named in the package version. Apache
- Arrow/Parquet and libxlsxio are bundled under /usr/lib/vv-gui; every
+ Arrow/Parquet are bundled under /usr/lib/vv-gui; every
  other dependency resolves from the distribution archive.
 CTL
 

@@ -2,8 +2,7 @@
 # Install-test the vv + vv-gui RPMs inside a PRISTINE Fedora container.
 # Proves what the build host cannot: every Requires resolves from the Fedora
 # repos alone (Arrow, Qt6, KF6, htslib, HDF5 — nothing from the build
-# environment), the bundled-static xlsxio needs no runtime package, and both
-# binaries actually run against a real file.
+# environment), and both binaries actually run against a real file.
 #
 #   docker run --rm -v "$PWD:/mnt" fedora:latest \
 #     bash /mnt/packaging/rpm/test-rpm.sh \

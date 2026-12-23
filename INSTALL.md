@@ -36,9 +36,8 @@ The Qt6 GUI ships as its own package, in three flavors — **Ubuntu 24.04**,
 **Debian 13** and **Debian testing** (the `+ubuntu24.04` / `+debian13` /
 `+debianforky` in the filename: a GUI links the distro's shared Qt6, so
 unlike the CLI `.deb` it cannot be portable, and the distros' library
-package names differ). Apache Arrow/Parquet and libxlsxio (which no archive
-of theirs carries)
-are bundled inside the package under `/usr/lib/vv-gui`; everything else
+package names differ). Apache Arrow/Parquet (which no archive of theirs
+carries) are bundled inside the package under `/usr/lib/vv-gui`; everything else
 resolves from the standard archive, so **no third-party apt repository is
 needed**:
 
@@ -92,9 +91,7 @@ use the Fedora RPM (below), the Arch split package, or a source build with
 
 Both RPMs install with their dependencies straight from the Fedora repos —
 Fedora carries Arrow, Qt6, KF6, htslib and HDF5, so unlike the Ubuntu `.deb`
-no private shared libraries ride along. (xlsxio, which no distro packages,
-is built in statically — joining libBigWig and md4c, the statics
-every vv build links.) Like the Debian 13 `.deb`, the `vv-gui` RPM carries
+no private shared libraries ride along. Like the Debian 13 `.deb`, the `vv-gui` RPM carries
 the Dolphin thumbnailer / KFileMetaData plugins. The `fc<NN>` in the
 filename is the Fedora release the RPMs were built for; on another Fedora,
 rebuild with `packaging/rpm/build-rpm.sh` instead. Grab both `.rpm`s from the
@@ -129,21 +126,21 @@ builds against a system htslib do (`vv --formats` shows which).
 The [`vv`](https://aur.archlinux.org/pkgbase/vv) package base in the AUR is a
 split package: `vv` (CLI/TUI) and `vv-gui` (the Qt6 desktop viewer plus the
 Dolphin thumbnailer and metadata plugins). One build produces both. With an
-AUR helper, which also builds the AUR-only dependencies `htslib` and `xlsxio`:
+AUR helper, which also builds the AUR-only dependency `htslib`:
 
 ```sh
 yay -S vv                      # CLI only
 yay -S vv vv-gui               # CLI + GUI (paru -S works the same)
 ```
 
-Without a helper, build the two dependencies first — `makepkg -s` resolves
+Without a helper, build `htslib` first — `makepkg -s` resolves
 dependencies with `pacman -S`, which never looks at the AUR — then `vv`:
 
 ```sh
-for p in htslib xlsxio vv; do
+for p in htslib vv; do
   git clone https://aur.archlinux.org/$p.git
 done
-(cd htslib && makepkg -si) && (cd xlsxio && makepkg -si)
+(cd htslib && makepkg -si)
 cd vv && makepkg -s                              # one build, both packages
 sudo pacman -U vv-*.pkg.tar.zst                  # CLI only
 sudo pacman -U vv-*.pkg.tar.zst vv-gui-*.pkg.tar.zst   # CLI + GUI
@@ -208,7 +205,6 @@ any is missing. There is no partial build.
 - Apache Arrow + Parquet development libraries (Arrow ≥ 20 recommended)
 - htslib, ncurses, zlib, SQLite3
 - HDF5, expat, minizip
-- libxlsxio — **not packaged by any major distribution**; see below
 
 libBigWig and md4c are vendored under `vendored/` and need no packages.
 Optional and auto-detected: Arrow's ORC adapter, KF6 for the GUI plugins, and
@@ -274,31 +270,15 @@ than the Arrow 20–23 vv is developed against. Use the static tarball.
 
 ### Arch
 
-See the Arch Linux section above — `htslib` and `xlsxio` come from the AUR.
+See the Arch Linux section above — `htslib` comes from the AUR.
 
 ```sh
 sudo pacman -S --needed base-devel git cmake arrow ncurses zlib xz bzip2 blosc \
                         hdf5 sqlite expat minizip
-paru -S htslib xlsxio
+paru -S htslib
 ```
 
 `arrow` supplies Parquet too (it `provides=parquet-cpp`).
-
-### libxlsxio (every Linux distro)
-
-`libxlsxio` is not packaged in Debian, Ubuntu, Fedora or EPEL under any name,
-and it is a hard dependency. Build it from source:
-
-```sh
-curl -fsSL -o xlsxio.tar.gz https://github.com/brechtsanders/xlsxio/archive/refs/tags/0.2.36.tar.gz
-tar xf xlsxio.tar.gz
-cmake -S xlsxio-0.2.36 -B xlsxio-bld -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_SHARED=ON -DBUILD_STATIC=OFF \
-  -DBUILD_TOOLS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_DOCUMENTATION=OFF \
-  -DWITH_LIBZIP=OFF -DWITH_MINIZIP=ON
-cmake --build xlsxio-bld -j$(nproc)
-sudo cmake --install xlsxio-bld && sudo ldconfig
-```
 
 ### Optional: Qt6 GUI (`-DVV_BUILD_GUI=ON`)
 
@@ -330,7 +310,7 @@ static: install the Homebrew deps below, plus `qt` if you use `vvg`. The full
 test suite (CLI and GUI, offscreen) runs on macOS in CI. To build from source:
 
 ```sh
-brew install cmake apache-arrow htslib ncurses xlsxio expat minizip hdf5 xz c-blosc
+brew install cmake apache-arrow htslib ncurses expat minizip hdf5 xz c-blosc
 ```
 
 Every one of those lives under its own prefix, so **each has to be named**.
@@ -343,7 +323,7 @@ errors.
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH="$(brew --prefix apache-arrow);$(brew --prefix htslib);\
-$(brew --prefix ncurses);$(brew --prefix xlsxio);$(brew --prefix expat);\
+$(brew --prefix ncurses);$(brew --prefix expat);\
 $(brew --prefix minizip);$(brew --prefix hdf5)"
 cmake --build build -j$(sysctl -n hw.ncpu)
 ```
@@ -368,7 +348,7 @@ does not build with MSVC), and CI builds and tests them on every push. In the
 
 ```sh
 pacman -S --needed git mingw-w64-ucrt-x86_64-{toolchain,cmake,ninja,pkgconf} \
-  mingw-w64-ucrt-x86_64-{arrow,htslib,hdf5,sqlite3,xlsxio,minizip,expat,zlib,xz,bzip2,blosc} \
+  mingw-w64-ucrt-x86_64-{arrow,htslib,hdf5,sqlite3,minizip,expat,zlib,xz,bzip2,blosc} \
   mingw-w64-ucrt-x86_64-{qt6-base,qt6-svg}
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVV_BUILD_GUI=ON
 cmake --build build
@@ -442,7 +422,7 @@ fetched during the build, so dependency versions are fully pinned.
 
 Bundled and linked statically: zlib, zstd, lz4, bzip2, xz, libdeflate,
 brotli, snappy, utf8proc, abseil, re2, thrift, ncurses, htslib 1.21, SQLite,
-expat, minizip-ng, xlsxio, HDF5 1.14.4, the Boost / RapidJSON /
+expat, minizip-ng, HDF5 1.14.4, the Boost / RapidJSON /
 xsimd headers, and Arrow 23.0.1. Parquet compression codecs (snappy, zstd,
 lz4, brotli, bz2) are enabled; ORC is **not**, so the static binary reports
 "compiled without ORC support" on `.orc` files. First build ~60–90 min cold;

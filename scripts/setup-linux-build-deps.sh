@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Shared-library build dependencies of the vv reader core on Debian/Ubuntu:
-# the distro packages, the Apache Arrow apt repository (with the
+# the distro packages and the Apache Arrow apt repository (with the
 # libcurl4-openssl-dev / -gnutls-dev conflict patched out of the -dev
-# packages), and libxlsxio built from source.
+# packages).
 #
 # Called by the .github/actions/setup-linux-deps composite action (Ubuntu
 # GitHub runners, via sudo) and by
@@ -44,8 +44,7 @@ $SUDO apt-get install -y -V \
 # to --tries=20, so an outage at Apache's artifact host burns ~45
 # minutes before the job goes red (seen 2026-07-27, when
 # apache.jfrog.io timed out on all three of its IPs). Failing in
-# ~2 minutes says the same thing and frees the runner. Matches the
-# `curl --retry 3` already used for xlsxio below.
+# ~2 minutes says the same thing and frees the runner.
 wget --tries=3 --timeout=20 --waitretry=10 \
   https://apache.jfrog.io/artifactory/arrow/$(lsb_release --id --short | tr 'A-Z' 'a-z')/apache-arrow-apt-source-latest-$(lsb_release --codename --short).deb
 $SUDO apt-get install -y -V ./apache-arrow-apt-source-latest-$(lsb_release --codename --short).deb
@@ -82,29 +81,4 @@ done
 # transitive deps (libabsl-dev, libsnappy-dev, libthrift-dev, …)
 # from configured repos.
 $SUDO apt-get install -y -V --no-install-recommends "${patched[@]}"
-cd -
-
-# libxlsxio isn't packaged on Debian or Ubuntu. It's small (~1500 LOC C);
-# build a shared lib against libexpat / libminizip and install to
-# /usr/local. The version here matches the AlmaLinux 8 Docker
-# build (scripts/fetch-docker-sources.sh).
-cd /tmp
-curl -fsSL --retry 3 -o xlsxio.tar.gz \
-  https://github.com/brechtsanders/xlsxio/archive/refs/tags/0.2.36.tar.gz
-tar xf xlsxio.tar.gz
-# CMAKE_POLICY_VERSION_MINIMUM: xlsxio 0.2.36 declares
-# cmake_minimum_required(VERSION 2.6), and CMake 4 (Debian testing, Fedora
-# 44+) refuses anything below 3.5 without this override. Older CMakes
-# ignore the unused variable. Same fix as packaging/rpm/vv.spec.
-cmake -S xlsxio-* -B xlsxio-bld \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-  -DCMAKE_INSTALL_PREFIX=/usr/local \
-  -DBUILD_SHARED=ON -DBUILD_STATIC=OFF \
-  -DBUILD_TOOLS=OFF -DBUILD_EXAMPLES=OFF \
-  -DBUILD_DOCUMENTATION=OFF \
-  -DWITH_LIBZIP=OFF -DWITH_MINIZIP=ON
-cmake --build xlsxio-bld -j$(nproc)
-$SUDO cmake --install xlsxio-bld
-$SUDO ldconfig
 cd -

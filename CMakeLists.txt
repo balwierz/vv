@@ -277,29 +277,7 @@ else()
   set(SQLITE3_TARGET SQLite::SQLite3)
 endif()
 
-# ── xlsxio (for .xlsx / .xlsm spreadsheet source) ────────────────────────────
-# Two artefacts: libxlsxio_read (the reader; small wrapper around expat +
-# minizip-ng) and its single public header xlsxio_read.h. No pkg-config
-# file on Arch / AlmaLinux, so we use plain find_path / find_library and
-# fall back to the static archive in `../static-libs/` for the Docker build.
-find_path(XLSXIO_INCLUDE_DIR  xlsxio_read.h)
-find_library(XLSXIO_STATIC    NAMES libxlsxio_read.a   PATHS "${CMAKE_CURRENT_SOURCE_DIR}/../static-libs/lib" NO_DEFAULT_PATH)
-find_library(XLSXIO_SHARED    NAMES xlsxio_read libxlsxio_read.so libxlsxio_read.dylib)
-if(NOT XLSXIO_INCLUDE_DIR OR (NOT XLSXIO_STATIC AND NOT XLSXIO_SHARED))
-  message(FATAL_ERROR
-      "libxlsxio_read not found. Install `xlsxio` (AUR) on Arch, "
-      "`libxlsxio-dev` on Debian/Ubuntu, or `brew install xlsxio` on macOS.")
-endif()
-# Static-link prefers the .a; shared-link picks the .so/.dylib.
-set(XLSXIO_LIB $<IF:$<BOOL:${XLSXIO_STATIC}>,${XLSXIO_STATIC},${XLSXIO_SHARED}>)
-
-# ── expat + minizip (for .ods + xlsxio's static archive) ─────────────────────
-# minizip's `<minizip/unzip.h>` and expat's `<expat.h>` are headers vv
-# itself includes (OdsSource). The shared-link path already brings them
-# in transitively via libxlsxio_read.so on most distros, but on systems
-# where libxlsxio_read.a is statically linked we have to pull them
-# explicitly on the link line. We also need the headers on the vv
-# include path so the dev build can compile.
+# ── expat + minizip (spreadsheets: .xlsx and .ods are zip archives of XML) ────
 find_path(EXPAT_INCLUDE_DIR    expat.h)
 # minizip (zlib contrib fork) installs to <prefix>/include/minizip/unzip.h;
 # minizip-ng installs to <prefix>/include/minizip-ng/unzip.h. Use
@@ -320,12 +298,6 @@ if(NOT MINIZIP_INCLUDE_DIR OR NOT MINIZIP_SHARED)
   message(FATAL_ERROR
       "libminizip not found. Install `minizip` (Arch), "
       "`libminizip-dev` on Debian/Ubuntu, or `brew install minizip` on macOS.")
-endif()
-message(STATUS "xlsxio header: ${XLSXIO_INCLUDE_DIR}")
-if(XLSXIO_STATIC)
-  message(STATUS "xlsxio static: ${XLSXIO_STATIC}")
-else()
-  message(STATUS "xlsxio shared: ${XLSXIO_SHARED}")
 endif()
 
 # ── HDF5 (for .h5ad / .h5 / .hdf5 / .loom — AnnData + generic) ───────────────
@@ -428,7 +400,6 @@ target_include_directories(vv PRIVATE
     ${PARQUET_INCLUDE_DIRS}
     ${CURSES_INCLUDE_DIRS}
     ${HTSLIB_INCLUDE_DIRS}
-    ${XLSXIO_INCLUDE_DIR}
     ${EXPAT_INCLUDE_DIR}
     ${MINIZIP_INCLUDE_DIR}
     ${HDF5_INCLUDE_DIR}
@@ -516,8 +487,7 @@ find_library(THRIFT_STATIC       NAMES libthrift.a       PATHS "${_static_libs_d
 find_library(SNAPPY_STATIC       NAMES libsnappy.a       PATHS "${_static_libs_dir}" NO_DEFAULT_PATH)
 find_library(ZLIB_STATIC         NAMES libz.a            PATHS "${_static_libs_dir}" NO_DEFAULT_PATH)
 find_library(SQLITE_STATIC       NAMES libsqlite3.a      PATHS "${_static_libs_dir}" NO_DEFAULT_PATH)
-# Transitive deps of libxlsxio_read.a — only needed in the AlmaLinux 8
-# static build; in shared mode they come along with libxlsxio_read.so.
+# The spreadsheet readers' libraries.
 find_library(EXPAT_STATIC        NAMES libexpat.a        PATHS "${_static_libs_dir}" NO_DEFAULT_PATH)
 find_library(MINIZIP_STATIC      NAMES libminizip.a libminizip-ng.a PATHS "${_static_libs_dir}" NO_DEFAULT_PATH)
 
@@ -557,7 +527,6 @@ if(TARGET Arrow::arrow_static AND HTSLIB_STATIC_LIB AND (NCURSES_STATIC_LIB OR N
   set(_snappy       $<IF:$<BOOL:${SNAPPY_STATIC}>,${SNAPPY_STATIC},-lsnappy>)
   set(_zlib         $<IF:$<BOOL:${ZLIB_STATIC}>,${ZLIB_STATIC},-lz>)
   set(_sqlite       $<IF:$<BOOL:${SQLITE_STATIC}>,${SQLITE_STATIC},-lsqlite3>)
-  set(_xlsxio       $<IF:$<BOOL:${XLSXIO_STATIC}>,${XLSXIO_STATIC},-lxlsxio_read>)
   set(_expat        $<IF:$<BOOL:${EXPAT_STATIC}>,${EXPAT_STATIC},-lexpat>)
   set(_minizip      $<IF:$<BOOL:${MINIZIP_STATIC}>,${MINIZIP_STATIC},-lminizip>)
   set(_hdf5         $<IF:$<BOOL:${HDF5_STATIC}>,${HDF5_STATIC},-lhdf5>)
@@ -582,10 +551,7 @@ if(TARGET Arrow::arrow_static AND HTSLIB_STATIC_LIB AND (NCURSES_STATIC_LIB OR N
       bigwig
       md4c
       ${_sqlite}
-      # xlsxio + its transitive deps (expat for XML, minizip for ZIP).
-      # Order matters for static linking: xlsxio uses expat/minizip
-      # symbols, so they have to follow it.
-      ${_xlsxio} ${_expat} ${_minizip}
+      ${_expat} ${_minizip}
       ${_hdf5}
       $<$<BOOL:${BLOSC_FOUND}>:${BLOSC_LIBRARY}>
       $<$<BOOL:${DUCKDB_FOUND}>:${DUCKDB_LIBRARY}>
@@ -616,7 +582,6 @@ else()
       bigwig
       md4c
       ${SQLITE3_TARGET}
-      ${XLSXIO_LIB}
       ${HDF5_LIB}
       ${EXPAT_SHARED}
       ${MINIZIP_SHARED}

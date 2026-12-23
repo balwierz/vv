@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      # Distro packages + Apache Arrow apt repo + libxlsxio from source.
+      # Distro packages + Apache Arrow apt repo.
       # Shared with release.yml's vv-gui job — edit the action, not a copy.
       - name: Install dependencies
         uses: ./.github/actions/setup-linux-deps
@@ -179,7 +179,7 @@ jobs:
           if-no-files-found: ignore
 
       # ── Qt6/KDE GUI (24.04 only) ─────────────────────────────────────────
-      # Reuses the shared Arrow / htslib / hdf5 / sqlite / xlsxio stack
+      # Reuses the shared Arrow / htslib / hdf5 / sqlite stack
       # installed above. This is where the KF6 plugins (.so) actually link —
       # the static-libs CLI build can't (its archives aren't PIC), so the GUI
       # build is validated here on shared deps.
@@ -1136,7 +1136,7 @@ jobs:
       # the ncurses probe comment in CMakeLists.txt documents. Build the same
       # package here on every push, and prove it installs and runs from the
       # distro archive alone by testing it in a pristine ubuntu:24.04
-      # container (no Apache Arrow repo, no /usr/local xlsxio).
+      # container (no Apache Arrow repo).
       - name: Build vv-gui deb
         if: matrix.os == '24.04'
         run: |
@@ -1215,7 +1215,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install dependencies
-        run: brew install cmake apache-arrow htslib ncurses xlsxio expat minizip hdf5 xz c-blosc duckdb qt
+        run: brew install cmake apache-arrow htslib ncurses expat minizip hdf5 xz c-blosc duckdb qt
       - name: Configure
         # Homebrew's `apache-arrow` formula installs to its own prefix
         # (`$(brew --prefix apache-arrow)` — typically /opt/homebrew/opt/…
@@ -1231,13 +1231,12 @@ jobs:
           ARROW_PREFIX="$(brew --prefix apache-arrow)"
           HTSLIB_PREFIX="$(brew --prefix htslib)"
           NCURSES_PREFIX="$(brew --prefix ncurses)"
-          XLSXIO_PREFIX="$(brew --prefix xlsxio)"
           EXPAT_PREFIX="$(brew --prefix expat)"
           MINIZIP_PREFIX="$(brew --prefix minizip)"
           HDF5_PREFIX="$(brew --prefix hdf5)"
           QT_PREFIX="$(brew --prefix qt)"
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DVV_BUILD_GUI=ON \
-            -DCMAKE_PREFIX_PATH="$ARROW_PREFIX;$HTSLIB_PREFIX;$NCURSES_PREFIX;$XLSXIO_PREFIX;$EXPAT_PREFIX;$MINIZIP_PREFIX;$HDF5_PREFIX;$QT_PREFIX"
+            -DCMAKE_PREFIX_PATH="$ARROW_PREFIX;$HTSLIB_PREFIX;$NCURSES_PREFIX;$EXPAT_PREFIX;$MINIZIP_PREFIX;$HDF5_PREFIX;$QT_PREFIX"
       - name: Build
         run: cmake --build build -j$(sysctl -n hw.ncpu)
       - name: Sanity check

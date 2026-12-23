@@ -4,13 +4,6 @@
 # build targets — EPEL carries Arrow 8/9 there, far older than the Arrow 20-23
 # vv is developed against; see INSTALL.md.
 #
-# xlsxio is a hard dependency that no distro packages (not Fedora, not EPEL,
-# not Debian — see INSTALL.md). Source1 is built here as a PIC static archive
-# and linked into vv and libvvcore, so neither binary RPM grows a runtime
-# dependency no repository could satisfy. PIC is load-bearing, not habit: the
-# KF6 plugins are shared objects and libvvcore (with xlsxio inside) links
-# into them.
-#
 # The CI build overrides Version with the value in CMakeLists.txt (see
 # packaging/rpm/build-rpm.sh); keep the Version below current anyway for
 # standalone `rpmbuild` users — it is in CONTRIBUTING.md's version-bump table.
@@ -19,7 +12,6 @@
 # build time (POST_BUILD --strip-all), so debuginfo extraction would find
 # nothing there and fail the build.
 %global debug_package %{nil}
-%global xlsxio_version 0.2.36
 
 Name:           vv
 Version:        1.39.1
@@ -28,7 +20,6 @@ Summary:        Universal data/genomic file viewer (Parquet, Arrow, HDF5, BAM, V
 License:        MIT
 URL:            https://github.com/balwierz/vv
 Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
-Source1:        https://github.com/brechtsanders/xlsxio/archive/refs/tags/%{xlsxio_version}.tar.gz#/xlsxio-%{xlsxio_version}.tar.gz
 
 BuildRequires:  gcc-c++
 BuildRequires:  cmake
@@ -58,7 +49,6 @@ BuildRequires:  kf6-kcoreaddons-devel
 BuildRequires:  kf6-kfilemetadata-devel
 BuildRequires:  kf6-kparts-devel
 
-Provides:       bundled(xlsxio) = %{xlsxio_version}
 
 %description
 vv opens Parquet, Arrow/Feather, HDF5/AnnData, NumPy .npz, spreadsheets,
@@ -69,7 +59,6 @@ chunk-lazy ncurses TUI.
 %package gui
 Summary:        Qt6/KDE desktop viewer for vv + Dolphin integration
 Requires:       %{name}%{?_isa} = %{version}-%{release}
-Provides:       bundled(xlsxio) = %{xlsxio_version}
 
 %description gui
 A windowed Qt6 viewer (vvg) backed by the same reader core as the CLI, plus
@@ -78,31 +67,9 @@ metadata for the supported formats.
 
 %prep
 %autosetup
-tar xf %{SOURCE1}
 
 %build
-# xlsxio first — static, PIC (see header), installed to a scratch prefix so
-# the lib lands at a predictable lib/ vs lib64/ path either way.
-# CMAKE_POLICY_VERSION_MINIMUM: xlsxio 0.2.36 declares
-# cmake_minimum_required(VERSION 2.6), and Fedora 44+ ships CMake 4, which
-# refuses to configure anything below 3.5 without this override.
-cmake -S xlsxio-%{xlsxio_version} -B xlsxio-bld \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-    -DCMAKE_INSTALL_PREFIX=$PWD/xlsxio-local \
-    -DBUILD_STATIC=ON -DBUILD_SHARED=OFF \
-    -DBUILD_TOOLS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_DOCUMENTATION=OFF \
-    -DWITH_LIBZIP=OFF -DWITH_MINIZIP=ON
-cmake --build xlsxio-bld %{?_smp_mflags}
-cmake --install xlsxio-bld
-XLSXIO_A="$(echo $PWD/xlsxio-local/lib*/libxlsxio_read.a)"
-
-# Preseeding XLSXIO_STATIC / XLSXIO_INCLUDE_DIR short-circuits the project's
-# find_library/find_path — the cache variables are honoured as-is.
-%cmake -DVV_BUILD_GUI=ON \
-    -DXLSXIO_STATIC:FILEPATH="$XLSXIO_A" \
-    -DXLSXIO_INCLUDE_DIR:PATH=$PWD/xlsxio-local/include
+%cmake -DVV_BUILD_GUI=ON
 %cmake_build
 
 %install

@@ -19,7 +19,6 @@ class Vv < Formula
   depends_on "htslib"
   depends_on "minizip"
   depends_on "ncurses"
-  depends_on "xlsxio"
   depends_on "xz"
 
   def install
@@ -28,7 +27,7 @@ class Vv < Formula
     # silently resolve to Apple's ncurses 5.7, which lacks set_escdelay() and
     # BUTTON5_PRESSED. CMakeLists.txt now fails loudly on that, but naming the
     # prefixes is what actually makes the build work.
-    prefixes = %w[apache-arrow htslib ncurses xlsxio expat minizip hdf5]
+    prefixes = %w[apache-arrow htslib ncurses expat minizip hdf5]
                  .map { |f| Formula[f].opt_prefix.to_s }
 
     system "cmake", "-S", ".", "-B", "build",
