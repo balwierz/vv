@@ -4,6 +4,7 @@
 // TSV / CSV, Markdown, Parquet / Arrow and JSON writers.
 
 #include "internal.hpp"
+#include "core/rows.hpp"
 
 #include <condition_variable>
 #include <deque>
@@ -294,14 +295,6 @@ void submit_delimited(OrderedWriter& writer, const std::shared_ptr<arrow::Table>
 
 // ── Delimited output ──────────────────────────────────────────────────────────
 
-// Whether -n's first `rows` rows of `cols` columns may be read as one table
-// (TabularSource::read_first). Past 4 M cells the chunk loop writes them a
-// block at a time instead: `-n 20000` of a 28,523-gene matrix built 570 M
-// cells (5.6 GB) before writing any.
-static bool head_fits_one_table(int64_t rows, size_t cols) {
-    constexpr int64_t kCells = 4 << 20;
-    return rows <= kCells / std::max<int64_t>(1, (int64_t)cols);
-}
 // (write_csv_field is defined above)
 
 // Returns "" on success, an error message otherwise — same contract as
@@ -311,86 +304,28 @@ std::string write_delimited(TabularSource& src, const Config& cfg) {
     ExactFloats exact;   // an export writes every digit a float has
     char sep = cfg.delimiter;
     FILE* out = out_stream();
-    // In delimiter mode default to all rows; honour -n if explicitly given.
-    int64_t rows_left = (cfg.head_rows <= 0) ? INT64_MAX : (int64_t)cfg.head_rows;
-
-    std::vector<std::string> unknown;
-    std::vector<int> requested = select_field_indices(src, cfg, &unknown, true);
-    if (!unknown.empty()) return unknown_columns_error(src, unknown);
-
-    FilterExpr fx;
-    bool have_filter = false;
-    if (!cfg.filter_expr.empty()) {
-        std::string ferr;
-        if (!parse_filter_expr(cfg.filter_expr, *src.schema(), &fx, &ferr))
-            return "--filter: " + ferr;
-        have_filter = true;
-    }
-    std::vector<int> col_indices = have_filter
-        ? union_with_filter(requested, fx) : requested;
-    int  show_cols = (int)requested.size();
-
-    // Position of each *requested* column within the read projection.
-    std::vector<int> read_pos(src.schema()->num_fields(), -1);
-    for (size_t j = col_indices.size(); j-- > 0;) read_pos[col_indices[j]] = (int)j;
-    std::vector<int> req_in_read(requested.size());
-    for (size_t k = 0; k < requested.size(); ++k) req_in_read[k] = read_pos[requested[k]];
+    RowStream in;
+    if (auto e = in.open(src, cfg, true); !e.empty()) return e;
+    in.limit(cfg.head_rows);
+    const int show_cols = (int)in.columns().size();
+    std::vector<int> all((size_t)show_cols);
+    std::iota(all.begin(), all.end(), 0);
 
     if (!cfg.no_header) {
         for (int ci = 0; ci < show_cols; ++ci) {
             if (ci) out_putc(sep);
-            write_csv_field(src.schema()->field(requested[ci])->name(), sep);
+            write_csv_field(in.schema()->field(ci)->name(), sep);
         }
         out_putc('\n');
     }
 
-    const int threads = format_threads(*src.schema(), requested, effective_threads(cfg));
+    const int threads = format_threads(*in.schema(), all, effective_threads(cfg));
     OrderedWriter writer(out, threads);
-    // Read from the read projection, emit in the user's column order.
-    auto print_rows = [&](const std::shared_ptr<arrow::Table>& table, int64_t n_rows) {
-        submit_delimited(writer, table, req_in_read, n_rows, sep, threads);
-    };
-
-    // -n on Parquet: ask the source for just `head_rows` rows. ParquetSource's
-    // override fetches only the row groups that contain them, skipping a scan
-    // of the rest of the file. Skip this fast path when --filter is active
-    // (we'd over-count rows once the filter prunes some), and when the rows
-    // are too many cells to build as one table (head_fits_one_table).
-    if (cfg.head_rows > 0 && !have_filter && head_fits_one_table(rows_left, col_indices.size())) {
-        std::shared_ptr<arrow::Table> table;
-        if (src.read_first(rows_left, col_indices, &table).ok() && table) {
-            print_rows(table, std::min(table->num_rows(), rows_left));
-            writer.finish();
-            export_count(std::min(table->num_rows(), rows_left));
-            return "";
-        }
-        // Fall through to streaming path on error.
+    while (auto table = in.next()) {
+        submit_delimited(writer, table, all, table->num_rows(), sep, threads);
+        export_count(table->num_rows());
     }
-
-    LateReadTally tally;      // read_filtered_chunk: split reads while matches are sparse
-    for (int c = 0; rows_left > 0; ++c) {
-        if (export_canceled()) return kExportCanceled;
-        if (stdout_errno()) break;   // main() reports it
-        src.ensure(c);
-        if (c >= src.num_chunks()) break;
-
-        std::shared_ptr<arrow::Table> table;
-        auto st = have_filter ? read_filtered_chunk(src, c, col_indices, fx, &table, &tally)
-                              : src.read_chunk(c, col_indices, &table);
-        if (!st.ok()) {
-            std::fprintf(stderr, "Warning: error reading chunk %d: %s\n",
-                         c, st.ToString().c_str());
-            note_chunk_error(st);
-            continue;
-        }
-        if (!table || table->num_rows() == 0) continue;
-
-        int64_t rg_rows = std::min(table->num_rows(), rows_left);
-        rows_left -= rg_rows;
-
-        print_rows(table, rg_rows);
-        export_count(rg_rows);
-    }
+    if (export_canceled()) return kExportCanceled;
     writer.finish();
     return "";
 }
@@ -419,33 +354,14 @@ static std::string md_escape_cell(const std::string& s) {
 // Returns "" on success, an error message otherwise (see write_delimited).
 std::string write_markdown(TabularSource& src, const Config& cfg) {
     ExactFloats exact;   // an export writes every digit a float has
-    int64_t rows_left = (cfg.head_rows <= 0) ? INT64_MAX : (int64_t)cfg.head_rows;
-
-    std::vector<std::string> unknown;
-    std::vector<int> requested = select_field_indices(src, cfg, &unknown, true);
-    if (!unknown.empty()) return unknown_columns_error(src, unknown);
-
-    FilterExpr fx;
-    bool have_filter = false;
-    if (!cfg.filter_expr.empty()) {
-        std::string ferr;
-        if (!parse_filter_expr(cfg.filter_expr, *src.schema(), &fx, &ferr))
-            return "--filter: " + ferr;
-        have_filter = true;
-    }
-    std::vector<int> col_indices = have_filter
-        ? union_with_filter(requested, fx) : requested;
-    int show_cols = (int)requested.size();
-
-    std::vector<int> req_in_read(requested.size());
-    for (size_t k = 0; k < requested.size(); ++k) {
-        for (size_t j = 0; j < col_indices.size(); ++j)
-            if (col_indices[j] == requested[k]) { req_in_read[k] = (int)j; break; }
-    }
+    RowStream in;
+    if (auto e = in.open(src, cfg, true); !e.empty()) return e;
+    in.limit(cfg.head_rows);
+    const int show_cols = (int)in.columns().size();
 
     if (!cfg.no_header) {
         for (int ci = 0; ci < show_cols; ++ci)
-            std::printf("| %s ", md_escape_cell(src.schema()->field(requested[ci])->name()).c_str());
+            std::printf("| %s ", md_escape_cell(in.schema()->field(ci)->name()).c_str());
         std::printf("|\n");
         for (int ci = 0; ci < show_cols; ++ci) std::printf("| --- ");
         std::printf("|\n");
@@ -462,12 +378,13 @@ std::string write_markdown(TabularSource& src, const Config& cfg) {
             }
         }
     };
-    auto print_rows = [&](const arrow::Table& table, int64_t n_rows) {
+    while (auto t = in.next()) {
+        const arrow::Table& table = *t;
         std::vector<ChunkCursor> cursors;
         cursors.reserve(show_cols);
         for (int ci = 0; ci < show_cols; ++ci)
-            cursors.push_back({table.column(req_in_read[ci]).get()});
-        for (int64_t r = 0; r < n_rows; ++r) {
+            cursors.push_back({table.column(ci).get()});
+        for (int64_t r = 0; r < table.num_rows(); ++r) {
             for (int ci = 0; ci < show_cols; ++ci) {
                 auto& cur = cursors[ci];
                 std::string val = cell_to_display_string(cur.current(), cur.row_in_chunk);
@@ -477,33 +394,6 @@ std::string write_markdown(TabularSource& src, const Config& cfg) {
             }
             std::printf("|\n");
         }
-    };
-
-    if (cfg.head_rows > 0 && !have_filter && head_fits_one_table(rows_left, col_indices.size())) {
-        std::shared_ptr<arrow::Table> table;
-        if (src.read_first(rows_left, col_indices, &table).ok() && table) {
-            print_rows(*table, std::min(table->num_rows(), rows_left));
-            return "";
-        }
-    }
-
-    LateReadTally tally;      // read_filtered_chunk: split reads while matches are sparse
-    for (int c = 0; rows_left > 0; ++c) {
-        src.ensure(c);
-        if (c >= src.num_chunks()) break;
-        std::shared_ptr<arrow::Table> table;
-        auto st = have_filter ? read_filtered_chunk(src, c, col_indices, fx, &table, &tally)
-                              : src.read_chunk(c, col_indices, &table);
-        if (!st.ok()) {
-            std::fprintf(stderr, "Warning: error reading chunk %d: %s\n",
-                         c, st.ToString().c_str());
-            note_chunk_error(st);
-            continue;
-        }
-        if (!table || table->num_rows() == 0) continue;
-        int64_t take = std::min(table->num_rows(), rows_left);
-        rows_left -= take;
-        print_rows(*table, take);
     }
     return "";
 }
@@ -711,26 +601,10 @@ std::string write_parquet(TabularSource& src, const Config& cfg) {
         return "Unknown --compression '" + cfg.compression +
                "' (try: zstd, snappy, gzip, lz4, none)";
 
-    std::vector<std::string> unknown;
-    std::vector<int> requested = select_field_indices(src, cfg, &unknown, true);
-    if (!unknown.empty()) return unknown_columns_error(src, unknown);
-    FilterExpr fx;
-    bool have_filter = false;
-    if (!cfg.filter_expr.empty()) {
-        std::string ferr;
-        if (!parse_filter_expr(cfg.filter_expr, *src.schema(), &fx, &ferr))
-            return "--filter: " + ferr;
-        have_filter = true;
-    }
-    std::vector<int> col_indices = have_filter
-        ? union_with_filter(requested, fx) : requested;
-
-    // Build the projected schema (so the output Parquet has only the
-    // user-visible columns, in user-requested order — filter cols loaded
-    // for evaluation but dropped before writing).
-    arrow::FieldVector fields;
-    for (int i : requested) fields.push_back(src.schema()->field(i));
-    auto out_schema = arrow::schema(fields);
+    RowStream in;
+    if (auto e = in.open(src, cfg, true); !e.empty()) return e;
+    in.limit(cfg.head_rows);
+    auto out_schema = in.schema();
     if (!cfg.provenance.empty()) out_schema = out_schema->WithMetadata(provenance_metadata(cfg));
 
     // Parquet's footer-at-end needs seekable writes: `-` is spooled, a file
@@ -767,8 +641,8 @@ std::string write_parquet(TabularSource& src, const Config& cfg) {
     Sha256 fp_hash;
     std::optional<ExactFloats> fp_exact;
     std::optional<OrderedWriter> fp_writer;
-    std::vector<int> fp_cols(requested.size());
-    for (size_t k = 0; k < fp_cols.size(); ++k) fp_cols[k] = (int)k;
+    std::vector<int> fp_cols(in.columns().size());
+    std::iota(fp_cols.begin(), fp_cols.end(), 0);
     const int fp_threads = format_threads(*out_schema, fp_cols, effective_threads(cfg));
     if (cfg.fingerprint) {
         fp_exact.emplace();
@@ -782,33 +656,9 @@ std::string write_parquet(TabularSource& src, const Config& cfg) {
         fp_writer.emplace(nullptr, fp_threads, &fp_hash);
     }
 
-    int64_t rows_left = (cfg.head_rows <= 0) ? INT64_MAX : (int64_t)cfg.head_rows;
-    int64_t total = 0;
-    LateReadTally tally;      // read_filtered_chunk: split reads while matches are sparse
-    for (int c = 0; rows_left > 0; ++c) {
-        if (export_canceled()) {
-            (void)writer->Close();
-            (void)sink->Close();
-            return kExportCanceled;
-        }
-        src.ensure(c);
-        if (c >= src.num_chunks()) break;
-        std::shared_ptr<arrow::Table> table;
-        auto st = have_filter ? read_filtered_chunk(src, c, col_indices, fx, &table, &tally)
-                              : src.read_chunk(c, col_indices, &table);
-        if (!st.ok()) {
-            std::fprintf(stderr, "Warning: error reading chunk %d: %s\n",
-                         c, st.ToString().c_str());
-            note_chunk_error(st);
-            continue;
-        }
-        if (!table || table->num_rows() == 0) continue;
-        int64_t take = std::min(table->num_rows(), rows_left);
-        if (take < table->num_rows()) table = table->Slice(0, take);
-        // Project down to user-requested columns (drop filter-only loads).
-        table = project_to_requested(table, col_indices, requested);
+    while (auto table = in.next()) {
         auto writable = parquet_writable(table);
-        st = writable.ok() ? writer->WriteTable(**writable, table->num_rows()) : writable.status();
+        const auto st = writable.ok() ? writer->WriteTable(**writable, table->num_rows()) : writable.status();
         if (!st.ok()) {
             (void)writer->Close();
             (void)sink->Close();
@@ -816,10 +666,14 @@ std::string write_parquet(TabularSource& src, const Config& cfg) {
         }
         if (fp_writer)
             submit_delimited(*fp_writer, as_parquet_stores(table), fp_cols, table->num_rows(), '\t', fp_threads);
-        total += take;
-        rows_left -= take;
-        export_count(take);
+        export_count(table->num_rows());
     }
+    if (export_canceled()) {
+        (void)writer->Close();
+        (void)sink->Close();
+        return kExportCanceled;
+    }
+    const int64_t total = in.rows();
     if (fp_writer) {
         fp_writer->finish();
         fp_writer.reset();
@@ -870,23 +724,10 @@ std::string write_arrow(TabularSource& src, const Config& cfg) {
                "(not '" + comp + "')";
     }
 
-    std::vector<std::string> unknown;
-    std::vector<int> requested = select_field_indices(src, cfg, &unknown, true);
-    if (!unknown.empty()) return unknown_columns_error(src, unknown);
-    FilterExpr fx;
-    bool have_filter = false;
-    if (!cfg.filter_expr.empty()) {
-        std::string ferr;
-        if (!parse_filter_expr(cfg.filter_expr, *src.schema(), &fx, &ferr))
-            return "--filter: " + ferr;
-        have_filter = true;
-    }
-    std::vector<int> col_indices = have_filter
-        ? union_with_filter(requested, fx) : requested;
-
-    arrow::FieldVector fields;
-    for (int i : requested) fields.push_back(src.schema()->field(i));
-    auto out_schema = arrow::schema(fields);
+    RowStream in;
+    if (auto e = in.open(src, cfg, true); !e.empty()) return e;
+    in.limit(cfg.head_rows);
+    auto out_schema = in.schema();
     if (!cfg.provenance.empty()) out_schema = out_schema->WithMetadata(provenance_metadata(cfg));
 
     // `-` is spooled, a file is written as <file>.part and renamed once
@@ -911,40 +752,21 @@ std::string write_arrow(TabularSource& src, const Config& cfg) {
     }
     auto writer = std::move(writer_or).ValueOrDie();
 
-    int64_t rows_left = (cfg.head_rows <= 0) ? INT64_MAX : (int64_t)cfg.head_rows;
-    int64_t total = 0;
-    LateReadTally tally;      // read_filtered_chunk: split reads while matches are sparse
-    for (int c = 0; rows_left > 0; ++c) {
-        if (export_canceled()) {
-            (void)writer->Close();
-            (void)sink->Close();
-            return kExportCanceled;
-        }
-        src.ensure(c);
-        if (c >= src.num_chunks()) break;
-        std::shared_ptr<arrow::Table> table;
-        auto st = have_filter ? read_filtered_chunk(src, c, col_indices, fx, &table, &tally)
-                              : src.read_chunk(c, col_indices, &table);
-        if (!st.ok()) {
-            std::fprintf(stderr, "Warning: error reading chunk %d: %s\n",
-                         c, st.ToString().c_str());
-            note_chunk_error(st);
-            continue;
-        }
-        if (!table || table->num_rows() == 0) continue;
-        int64_t take = std::min(table->num_rows(), rows_left);
-        if (take < table->num_rows()) table = table->Slice(0, take);
-        table = project_to_requested(table, col_indices, requested);
-        st = writer->WriteTable(*table);
+    while (auto table = in.next()) {
+        const auto st = writer->WriteTable(*table);
         if (!st.ok()) {
             (void)writer->Close();
             (void)sink->Close();
             return "WriteTable failed: " + st.ToString();
         }
-        total += take;
-        rows_left -= take;
-        export_count(take);
+        export_count(table->num_rows());
     }
+    if (export_canceled()) {
+        (void)writer->Close();
+        (void)sink->Close();
+        return kExportCanceled;
+    }
+    const int64_t total = in.rows();
 
     auto cs = writer->Close();
     if (!cs.ok()) return "Arrow Close failed: " + cs.ToString();
@@ -1093,67 +915,42 @@ static void json_append_cell(std::string& out, const arrow::Array& arr, int64_t 
 
 std::string write_json(TabularSource& src, const Config& cfg) {
     ExactFloats exact;   // an export writes every digit a float has
-    std::vector<std::string> unknown;
-    std::vector<int> requested = select_field_indices(src, cfg, &unknown, true);
-    if (!unknown.empty()) return unknown_columns_error(src, unknown);
-    if (requested.empty()) return "";
+    RowStream in;
+    if (auto e = in.open(src, cfg, true); !e.empty()) return e;
+    in.limit(cfg.head_rows);
+    const size_t n_cols = in.columns().size();
+    if (n_cols == 0) return "";
+    std::vector<int> all(n_cols);
+    std::iota(all.begin(), all.end(), 0);
 
-    FilterExpr fx;
-    bool have_filter = false;
-    if (!cfg.filter_expr.empty()) {
-        std::string ferr;
-        if (!parse_filter_expr(cfg.filter_expr, *src.schema(), &fx, &ferr))
-            return "--filter: " + ferr;
-        have_filter = true;
-    }
-    std::vector<int> read_set = have_filter
-        ? union_with_filter(requested, fx) : requested;
-
-    // Each requested column's place in the read projection, and its key
-    // written once: `"name": ` (after ", " but for the first).
-    std::vector<int> read_pos(src.schema()->num_fields(), -1);
-    for (size_t j = read_set.size(); j-- > 0;) read_pos[read_set[j]] = (int)j;
-    std::vector<int> pos(requested.size());
-    std::vector<std::string> keys(requested.size());
-    for (size_t k = 0; k < requested.size(); ++k) {
-        pos[k] = read_pos[requested[k]];
+    // Each column's key written once: `"name": ` (after ", " but for the first).
+    std::vector<std::string> keys(n_cols);
+    for (size_t k = 0; k < n_cols; ++k) {
         if (k) keys[k] = ", ";
-        json_append_string(keys[k], src.schema()->field(requested[k])->name());
+        json_append_string(keys[k], in.schema()->field((int)k)->name());
         keys[k] += ": ";
     }
 
     FILE* out = out_stream();
-    int64_t rows_left = (cfg.head_rows <= 0) ? INT64_MAX : (int64_t)cfg.head_rows;
-    int64_t written = 0;
     const char* row_sep = cfg.json_array ? ",\n" : "\n";
-    const int threads = format_threads(*src.schema(), requested, effective_threads(cfg));
+    const int threads = format_threads(*in.schema(), all, effective_threads(cfg));
     OrderedWriter writer(out, threads);
     auto shared_keys = std::make_shared<const std::vector<std::string>>(std::move(keys));
     if (cfg.json_array) std::fputc('[', out);
 
-    LateReadTally tally;      // read_filtered_chunk: split reads while matches are sparse
-    for (int c = 0; rows_left > 0; ++c) {
-        if (export_canceled()) return kExportCanceled;
-        if (stdout_errno()) break;   // main() reports it
-        src.ensure(c);
-        if (c >= src.num_chunks()) break;
-        std::shared_ptr<arrow::Table> chunk;
-        if (auto st = have_filter ? read_filtered_chunk(src, c, read_set, fx, &chunk, &tally)
-                                  : src.read_chunk(c, read_set, &chunk);
-            !st.ok()) { note_chunk_error(st); continue; }
-        if (!chunk || chunk->num_rows() == 0) continue;
-        const int64_t take = std::min(chunk->num_rows(), rows_left);
-        auto proto = std::make_shared<std::vector<ColCursor>>(requested.size());
+    while (auto chunk = in.next()) {
+        const int64_t take = chunk->num_rows();
+        const int64_t first = in.rows() - take;
+        auto proto = std::make_shared<std::vector<ColCursor>>(n_cols);
         std::vector<std::shared_ptr<const StructFields>> structs;
-        for (size_t k = 0; k < requested.size(); ++k) {
-            (*proto)[k].col = chunk->column(pos[k]).get();
+        for (size_t k = 0; k < n_cols; ++k) {
+            (*proto)[k].col = chunk->column((int)k).get();
             if (auto sf = struct_fields(*(*proto)[k].col)) {
                 (*proto)[k].fields = sf.get();
                 structs.push_back(std::move(sf));
             }
         }
-        if (threads > 1) prepare_columns(*chunk, pos);
-        const int64_t first = written;
+        if (threads > 1) prepare_columns(*chunk, all);
         auto fmt = [chunk, proto, structs = std::move(structs), shared_keys, first, row_sep](int64_t r0, int64_t r1,
                                                                std::string& buf) {
             thread_local std::vector<ColCursor> cur;   // no allocation per range
@@ -1184,13 +981,12 @@ std::string write_json(TabularSource& src, const Config& cfg) {
                 buf += '}';
             }
         };
-        submit_rows(writer, take, (int64_t)requested.size(), fmt);
-        written += take;
-        rows_left -= take;
+        submit_rows(writer, take, (int64_t)n_cols, fmt);
         export_count(take);
     }
+    if (export_canceled()) return kExportCanceled;
     writer.finish();
     if (cfg.json_array) std::fputs("]\n", out);
-    else if (written > 0) std::fputc('\n', out);
+    else if (in.rows() > 0) std::fputc('\n', out);
     return "";
 }
