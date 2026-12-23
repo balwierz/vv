@@ -340,6 +340,100 @@ def sorts_every_type(rng):
                  [str(k) for k in want], "--sort " + arg)
 
 
+def write_zarr2(root, arrays, groups):
+    """An uncompressed Zarr v2 directory: arrays {path: ndarray}, groups
+    {path: attributes}."""
+    import json
+    for g, attrs in groups.items():
+        d = os.path.join(root, g)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, ".zgroup"), "w") as f:
+            json.dump({"zarr_format": 2}, f)
+        with open(os.path.join(d, ".zattrs"), "w") as f:
+            json.dump(attrs, f)
+    for p, a in arrays.items():
+        d = os.path.join(root, p)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, ".zarray"), "w") as f:
+            json.dump({"zarr_format": 2, "shape": a.shape, "chunks": a.shape, "dtype": a.dtype.str,
+                       "compressor": None, "fill_value": 0, "order": "C", "filters": None}, f)
+        with open(os.path.join(d, ".".join("0" * a.ndim)), "wb") as f:
+            f.write(a.tobytes())
+
+
+@case(needs=("h5py", "numpy"))
+def anndata_masked_and_uint64(rng):
+    """obs columns stored as values + mask (nullable integers, booleans), and
+    uint64 columns and matrices past int64, from HDF5 and from Zarr."""
+    import h5py
+    import numpy as np
+    n = 1300
+    mask = {c: np.array([rng.random() < 0.3 for _ in range(n)]) for c in ("i", "u8", "b")}
+    vals = {"i": np.arange(n, dtype="i8") * 3 - 9, "u8": np.arange(n).astype("u1"),
+            "b": np.arange(n) % 2 == 0}
+    big = np.arange(n, dtype="u8") + np.uint64(2**63)
+    ids = np.array(["c%d" % i for i in range(n)], dtype="S8")
+    grid = np.stack([big, np.arange(n, dtype="u8")], axis=1)
+    kinds = {"i": "nullable-integer", "u8": "nullable-integer", "b": "nullable-boolean"}
+    with h5py.File(path("m.h5ad"), "w") as f:
+        f.attrs["encoding-type"] = "anndata"
+        f["X"] = np.zeros((n, 1), "f4")
+        obs = f.create_group("obs")
+        obs.attrs.update({"encoding-type": "dataframe", "_index": "_index"})
+        obs["_index"] = ids
+        for c in vals:
+            g = obs.create_group(c)
+            g.attrs["encoding-type"] = kinds[c]
+            g["values"], g["mask"] = vals[c], mask[c]
+        obs["big"] = big
+        obs.create_group("odd").attrs["encoding-type"] = "awkward"
+        f["var/_index"] = np.array([b"g0"])
+        f["obsm/U"] = grid
+    groups = {"": {"encoding-type": "anndata"}, "var": {"_index": "_index"}, "obsm": {},
+              "obs": {"encoding-type": "dataframe", "_index": "_index"},
+              **{"obs/" + c: {"encoding-type": kinds[c]} for c in vals}}
+    arrays = {"X": np.zeros((n, 1), "f4"), "obs/_index": ids, "obs/big": big, "obsm/U": grid,
+              "var/_index": np.array([b"g0"])}
+    for c in vals:
+        arrays["obs/" + c + "/values"], arrays["obs/" + c + "/mask"] = vals[c], mask[c]
+    write_zarr2(path("m.zarr"), arrays, groups)
+    text = lambda c, k: "" if mask[c][k] else str(vals[c][k]).lower()
+    want = [[text(c, k) for c in ("i", "u8", "b")] + [str(big[k])] for k in range(n)]
+    for f in ("m.h5ad", "m.zarr"):
+        got = ok("--tab", "obs", "--tsv", "--no-header", "--select", "i,u8,b,big", path(f))
+        same([r.split("\t") for r in got.splitlines()], want, f + " obs")
+        got = ok("--tab", "obsm[U]", "--tsv", "--no-header", "--select", "U1,U2", path(f))
+        same([r.split("\t") for r in got.splitlines()], [[str(v) for v in r] for r in grid], f + " obsm")
+        same(ok("--tab", "obs", "--count", "--filter", "i is null", path(f)).strip(), str(mask["i"].sum()), f)
+    _rc, _out, err = run("--tab", "obs", "--list-columns", path("m.h5ad"))
+    assert "obs/odd" in err and "awkward" in err, "no note on the column left out: %r" % err
+
+
+@case(needs=("h5py", "numpy"))
+def loom_sees_every_cell(rng):
+    """Comparisons and counts of a Loom cells tab use every row, not the
+    1,000 a preview holds."""
+    import h5py
+    import numpy as np
+    n = 1500
+    for name in ("a", "b"):
+        with h5py.File(path(name + ".loom"), "w") as f:
+            f["matrix"] = np.zeros((2, n), "f4")
+            v = np.arange(n) % 1400
+            v[-1] += name == "b"
+            f["col_attrs/CellID"] = np.array(["c%d" % i for i in range(n)], "S8")
+            f["col_attrs/score"] = v
+            f["row_attrs/Gene"] = np.array([b"g0", b"g1"])
+            for g in ("layers", "col_graphs", "row_graphs"):
+                f.create_group(g)
+    rc, out, _err = run("--diff", "--tab", "cells", path("a.loom"), path("b.loom"))
+    assert rc == 1 and "1 of 1500" in out, "--diff: exit %d %r" % (rc, out[:200])
+    got = ok("--tab", "cells", "--distinct", "--select", "score", "--tsv", "--no-header", path("a.loom"))
+    same(len(got.splitlines()), 1400, "--distinct")
+    same(len(ok("--tab", "cells", "--tsv", "--no-header", "-n", "0", path("a.loom")).splitlines()), n, "-n 0")
+    same(ok("--tab", "cells", "--count", "-n", "5", path("a.loom")).strip(), str(n), "--count -n 5")
+
+
 @case(needs=("pyarrow",))
 def exports_round_trip(rng):
     import pyarrow.feather as feather
@@ -356,14 +450,10 @@ def exports_round_trip(rng):
         assert (float(g[0]) if g[0] else None) == w[0], (g, w)
 
 
-def available(need):
-    if need == "pyarrow":
-        try:
-            import pyarrow  # noqa: F401
-            return True
-        except ImportError:
-            return False
-    return shutil.which(need) is not None
+def available(name):
+    """A Python module or a program."""
+    import importlib.util
+    return bool(importlib.util.find_spec(name) or shutil.which(name))
 
 
 def main():

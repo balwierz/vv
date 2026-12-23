@@ -196,6 +196,26 @@ static void unique_column_names(std::vector<std::string>* names, const std::vect
 // (shortest float32 form) and its memory are the stored ones.
 static bool is_float32(const ArrayInfo& ai) { return ai.cls == VClass::Float && ai.itemsize == 4; }
 
+static bool is_uint64_dataset(hid_t d) {
+    hid_t t = H5Dget_type(d);
+    const bool u = H5Tget_class(t) == H5T_INTEGER && H5Tget_size(t) == 8 && H5Tget_sign(t) == H5T_SGN_NONE;
+    H5Tclose(t);
+    return u;
+}
+
+// Integer data is read as int64; uint64 data keeps its type, and the int64s a
+// Store returns for it are its bits.
+static bool is_uint64(const ArrayInfo& ai) { return ai.cls == VClass::Int && ai.dtype == "uint64"; }
+static std::shared_ptr<arrow::DataType> int_type(bool u64) { return u64 ? arrow::uint64() : arrow::int64(); }
+template <typename Get>
+static arrow::Result<std::shared_ptr<arrow::Array>> int_column(int64_t n, bool u64, Get get) {
+    arrow::TypedBufferBuilder<int64_t> b;
+    ARROW_RETURN_NOT_OK(b.Reserve(n));
+    for (int64_t i = 0; i < n; ++i) b.UnsafeAppend(get(i));
+    ARROW_ASSIGN_OR_RAISE(auto buf, b.Finish());
+    return arrow::MakeArray(arrow::ArrayData::Make(int_type(u64), n, {nullptr, buf}, 0));
+}
+
 template <typename Get>
 static std::shared_ptr<arrow::Array> float_column(int64_t n, bool f32, Get get) {
     std::shared_ptr<arrow::Array> a;
@@ -614,6 +634,7 @@ private:
         if (na <= 0 || (two_d && nb <= 0)) return arrow::Status::OK();
         hid_t d = dataset(path);
         if (d < 0) return arrow::Status::IOError("cannot open dataset ", path);
+        if (memtype == H5T_NATIVE_INT64 && is_uint64_dataset(d)) memtype = H5T_NATIVE_UINT64;
         hid_t fs = H5Dget_space(d);
         hsize_t start[2] = {(hsize_t)a, (hsize_t)b}, count[2] = {(hsize_t)na, (hsize_t)nb};
         H5Sselect_hyperslab(fs, H5S_SELECT_SET, start, nullptr, count, nullptr);
@@ -1352,10 +1373,9 @@ arrow::Result<std::shared_ptr<arrow::Array>> Hdf5Store::read_column(const std::s
     std::shared_ptr<arrow::Array> arr;
     if (cls == H5T_INTEGER) {
         std::vector<int64_t> buf((size_t)n);
-        hid_t ms = read_n(H5T_NATIVE_INT64, buf.data()); H5Sclose(ms);
-        arrow::Int64Builder b;
-        for (auto v : buf) (void)b.Append(v);
-        (void)b.Finish(&arr);
+        const bool u64 = tsz == 8 && H5Tget_sign(t) == H5T_SGN_NONE;
+        hid_t ms = read_n(u64 ? H5T_NATIVE_UINT64 : H5T_NATIVE_INT64, buf.data()); H5Sclose(ms);
+        if (auto a = int_column((int64_t)n, u64, [&](int64_t i) { return buf[(size_t)i]; }); a.ok()) arr = *a;
     } else if (cls == H5T_FLOAT) {
         std::vector<double> buf((size_t)n);
         hid_t ms = read_n(H5T_NATIVE_DOUBLE, buf.data()); H5Sclose(ms);
@@ -1474,8 +1494,8 @@ static bool anndata_mask_bit(const arrow::Array& m, int64_t i) {
 }
 
 // Null out `values` where the `mask` is true (anndata's nullable encodings: mask
-// bit set = NA). Returns `values` unchanged when there are no NAs (the common
-// case) or the value array isn't a string array.
+// bit set = NA), whatever the type of the values: the column keeps its buffers
+// and gets a validity bitmap.
 static std::shared_ptr<arrow::Array> anndata_apply_null_mask(
         const std::shared_ptr<arrow::Array>& values,
         const std::shared_ptr<arrow::Array>& mask) {
@@ -1484,29 +1504,38 @@ static std::shared_ptr<arrow::Array> anndata_apply_null_mask(
     for (int64_t i = 0; i < mask->length(); ++i)
         if (anndata_mask_bit(*mask, i)) { any = true; break; }
     if (!any) return values;
-    auto vs = std::dynamic_pointer_cast<arrow::StringArray>(values);
-    if (!vs) return values;   // large_utf8 etc. — leave values, skip the mask
-    arrow::StringBuilder b;
-    for (int64_t i = 0; i < vs->length(); ++i) {
-        if (anndata_mask_bit(*mask, i) || vs->IsNull(i)) (void)b.AppendNull();
-        else (void)b.Append(vs->GetString(i));
-    }
-    std::shared_ptr<arrow::Array> out; (void)b.Finish(&out); return out;
+    arrow::TypedBufferBuilder<bool> valid;
+    if (!valid.Append(values->offset(), true).ok()) return values;
+    for (int64_t i = 0; i < values->length(); ++i)
+        if (!valid.Append(values->IsValid(i) && !anndata_mask_bit(*mask, i)).ok()) return values;
+    auto bits = valid.Finish();
+    if (!bits.ok()) return values;
+    auto data = values->data()->Copy();
+    data->buffers[0] = *bits;
+    data->null_count = arrow::kUnknownNullCount;
+    return arrow::MakeArray(data);
 }
 
-// Decode an open `nullable-string-array` group (anndata >= 0.13's on-disk form
-// for string columns / the DataFrame _index): a `values` string dataset plus a
-// boolean `mask` for NA. Returns the resulting string array.
+// A column stored as a group of `values` and a `mask` of the missing ones:
+// anndata's nullable-integer, nullable-boolean and nullable-string-array (the
+// form of string columns and the index since 0.13).
+static bool is_masked_column(const Store& store, const std::string& group) {
+    return store.kind(group + "/values") == NodeKind::Array &&
+           (store.kind(group + "/mask") == NodeKind::Array ||
+            store.attr_string(group, "encoding-type").rfind("nullable-", 0) == 0);
+}
+
+// The first `cap` rows of such a column (all when negative).
 static arrow::Result<std::shared_ptr<arrow::Array>>
-read_nullable_string_array(const Store& store, const std::string& sub, int64_t cap,
+read_masked_column(const Store& store, const std::string& sub, int64_t cap,
                            int64_t* full_rows) {
     const NodeKind vk = store.kind(sub + "/values");
     if (vk == NodeKind::Missing)
-        return arrow::Status::Invalid("nullable-string-array: no 'values'");
-    if (vk != NodeKind::Array) return arrow::Status::Invalid("nullable-string-array: open 'values'");
+        return arrow::Status::Invalid("masked column: no 'values'");
+    if (vk != NodeKind::Array) return arrow::Status::Invalid("masked column: open 'values'");
     auto vt = read_1d_dataset_table(store, sub + "/values", cap, full_rows);
     if (!vt.ok() || (*vt)->num_columns() == 0)
-        return arrow::Status::Invalid("nullable-string-array: empty 'values'");
+        return arrow::Status::Invalid("masked column: empty 'values'");
     std::shared_ptr<arrow::Array> arr = (*vt)->column(0)->chunk(0);
     if (store.kind(sub + "/mask") == NodeKind::Array) {
         auto mt = read_1d_dataset_table(store, sub + "/mask", cap, nullptr);
@@ -1528,6 +1557,18 @@ static bool anndata_reserved_child(const std::string& name) {
     return name == "__categories" || name == "__categories__";
 }
 
+// A child of an obs / var group that is in no encoding vv reads as a column:
+// left out of the table, and said so.
+static void note_skipped_column(const Store& store, const std::string& path) {
+    static std::mutex mu;
+    static std::set<std::string> said;
+    std::lock_guard<std::mutex> g(mu);
+    if (!said.insert(path).second) return;
+    const auto enc = store.attr_string(path, "encoding-type");
+    std::fprintf(stderr, "vv: column '%s' is left out: a group%s\n", path.c_str(),
+                 enc.empty() ? "" : (" with encoding-type '" + enc + "'").c_str());
+}
+
 // Number of real columns in an obs/var group — i.e. children minus the
 // reserved ones.
 static int64_t anndata_column_count(const Store& store, const std::string& group) {
@@ -1547,13 +1588,12 @@ static int64_t anndata_column_count(const Store& store, const std::string& group
 static std::shared_ptr<arrow::Array> anndata_decode_codes(
         const std::shared_ptr<arrow::Array>& codes_arr,
         const std::shared_ptr<arrow::Array>& cats_arr, bool ordered = false) {
-    auto codes_i = std::dynamic_pointer_cast<arrow::Int64Array>(codes_arr);
-    if (!codes_i || !cats_arr) return nullptr;
-    const int64_t n = codes_i->length(), nc = cats_arr->length();
+    if (!codes_arr || !cats_arr || !arrow::is_integer(codes_arr->type_id())) return nullptr;
+    const int64_t n = codes_arr->length(), nc = cats_arr->length();
     arrow::Int32Builder b;
     for (int64_t i = 0; i < n; ++i) {
-        const int64_t code = codes_i->IsNull(i) ? -1 : codes_i->Value(i);
-        if (code < 0 || code >= nc) (void)b.AppendNull();
+        int64_t code = -1;
+        if (!array_value_as_int64(*codes_arr, i, &code) || code < 0 || code >= nc) (void)b.AppendNull();
         else                        (void)b.Append((int32_t)code);
     }
     std::shared_ptr<arrow::Array> idx;
@@ -1621,10 +1661,9 @@ read_anndata_dataframe(const Store& store, const std::string& group, int64_t row
                 }
                 return arrow::Status::OK();
             }
-            if (enc == "nullable-string-array") {
-                // anndata >= 0.13: a string column is a {values, mask} group.
+            if (is_masked_column(store, sub)) {
                 int64_t cf = 0;
-                auto a = read_nullable_string_array(store, sub, row_cap, &cf);
+                auto a = read_masked_column(store, sub, row_cap, &cf);
                 maxfull = std::max(maxfull, cf);
                 if (a.ok()) {
                     cols.push_back(*a);
@@ -1632,6 +1671,7 @@ read_anndata_dataframe(const Store& store, const std::string& group, int64_t row
                 }
                 return arrow::Status::OK();
             }
+            note_skipped_column(store, sub);
             return arrow::Status::OK();
         }
         if (kind != NodeKind::Array) return arrow::Status::OK();
@@ -1754,7 +1794,7 @@ static void read_anndata_index_labels(const Store& store, const std::string& gro
     // (anndata >= 0.13).
     std::shared_ptr<arrow::Array> col;
     if (ik == NodeKind::Group) {
-        auto a = read_nullable_string_array(store, ip, cap, nullptr);
+        auto a = read_masked_column(store, ip, cap, nullptr);
         if (a.ok()) col = *a;
     } else if (ik == NodeKind::Array) {
         auto t = read_1d_dataset_table(store, ip, cap);
@@ -1784,7 +1824,7 @@ class H5ViewportSource final : public TabularSource {
     std::map<std::string, std::shared_ptr<arrow::Array>> dictionaries_;
     int64_t                                              dictionary_bytes_ = 0;
     int64_t       rows_ = 0, full_rows_ = 0, full_cols_ = 0, data_cols_ = 0;
-    bool          frame_ = false, sparse_ = false, csr_ = false, ints_ = false, f32_ = false;
+    bool          frame_ = false, sparse_ = false, csr_ = false, ints_ = false, u64_ = false, f32_ = false;
     arrow::Status status_;
     static constexpr int64_t kBlock           = 128;
     static constexpr int64_t kSparseStep      = 65536;
@@ -1835,7 +1875,7 @@ class H5ViewportSource final : public TabularSource {
                 c.values     = path + "/codes";
                 c.categories = path + "/categories";
                 c.ordered    = file_->attr_bool(path, "ordered");
-            } else if (enc == "nullable-string-array") {
+            } else if (is_masked_column(*file_, path)) {
                 c.values = path + "/values";
                 if (file_->kind(path + "/mask") == NodeKind::Array) c.mask = path + "/mask";
             } else {
@@ -1928,10 +1968,11 @@ class H5ViewportSource final : public TabularSource {
                 if (anndata_reserved_child(name)) continue;
                 const auto p =
                     spec_.kind == K::Dataset1D ? spec_.h5_path : spec_.h5_path + "/" + name;
-                // Other groups in older frames are not data columns.
-                if (file_->kind(p) == NodeKind::Group) {
-                    const auto enc = file_->attr_string(p, "encoding-type");
-                    if (enc != "categorical" && enc != "nullable-string-array") continue;
+                if (file_->kind(p) == NodeKind::Group &&
+                    file_->attr_string(p, "encoding-type") != "categorical" &&
+                    !is_masked_column(*file_, p)) {
+                    note_skipped_column(*file_, p);
+                    continue;
                 }
                 ARROW_ASSIGN_OR_RAISE(auto c, describe_column(name, p));
                 rows_ = std::max(rows_, c.length);
@@ -1970,6 +2011,7 @@ class H5ViewportSource final : public TabularSource {
                 full_rows_ = ai->shape[0];
                 full_cols_ = ai->shape[1];
                 ints_      = ai->cls == VClass::Int;
+                u64_       = is_uint64(*ai);
                 f32_       = is_float32(*ai);
             }
             if (full_rows_ < 0 || full_cols_ < 0)
@@ -2014,7 +2056,7 @@ class H5ViewportSource final : public TabularSource {
             for (int64_t i = 0; i < data_cols_; ++i)
                 fields.push_back(arrow::field(
                     i < (int64_t)names.size() ? names[(size_t)i] : "col" + std::to_string(i),
-                    ints_ ? arrow::int64() : float_type(f32_)));
+                    ints_ ? int_type(u64_) : float_type(f32_)));
         }
         if (frame_ || data_cols_ <= 1)
             block_ = 8192;
@@ -2204,11 +2246,8 @@ class H5ViewportSource final : public TabularSource {
                     ARROW_RETURN_NOT_OK(
                         file_->read_block_i64(spec_.h5_path, off, n, selected[i], nc, buf.data()));
                     for (size_t j = i; j < end; ++j) {
-                        arrow::Int64Builder b;
-                        ARROW_RETURN_NOT_OK(b.Reserve(n));
-                        for (int64_t r = 0; r < n; ++r)
-                            b.UnsafeAppend(buf[(size_t)(r * nc) + j - i]);
-                        ARROW_RETURN_NOT_OK(b.Finish(&values[selected[j]]));
+                        ARROW_ASSIGN_OR_RAISE(values[selected[j]], int_column(n, u64_, [&](int64_t r) {
+                            return buf[(size_t)(r * nc) + j - i]; }));
                     }
                 } else {
                     std::vector<double> buf((size_t)(n * nc));
@@ -2354,6 +2393,7 @@ public:
         Layout      layout = Layout::Dense;
         int64_t     rows = 0, cols = 0;
         bool        ints = false;            // int64 values, else double
+        bool        u64 = false;             // with ints: uint64 values, as their bits
         bool        f32 = false;             // float32 values (read as double)
         std::string row_header;              // row label column ("" = none)
         std::vector<std::string> row_labels, col_names;
@@ -2607,7 +2647,7 @@ public:
         for (int64_t c = 0; c < plan.cols; ++c)
             fields.push_back(arrow::field(c < (int64_t)plan.col_names.size() ? plan.col_names[(size_t)c]
                                                                              : "col" + std::to_string(c),
-                                          plan.ints ? arrow::int64() : float_type(plan.f32)));
+                                          plan.ints ? int_type(plan.u64) : float_type(plan.f32)));
         self->schema_ = arrow::schema(fields);
         self->plan_ = std::move(plan);
         return self;
@@ -2858,10 +2898,8 @@ public:
                 ARROW_RETURN_NOT_OK(b.Finish(&arr));
             } else if (ints_) {
                 const int64_t col = slot(ci);
-                arrow::Int64Builder b;
-                ARROW_RETURN_NOT_OK(b.Reserve(n));
-                for (int64_t r = 0; r < n; ++r) b.UnsafeAppend(iv[(size_t)(r * cols_ + col)]);
-                ARROW_RETURN_NOT_OK(b.Finish(&arr));
+                ARROW_ASSIGN_OR_RAISE(arr, int_column(n, plan_.u64, [&](int64_t r) {
+                    return iv[(size_t)(r * cols_ + col)]; }));
             } else {
                 const int64_t col = slot(ci);
                 arr = float_column(n, plan_.f32, [&](int64_t r) { return dv[(size_t)(r * cols_ + col)]; });
@@ -2950,7 +2988,7 @@ public:
         self->schema_ = arrow::schema({
             arrow::field(rname, rl ? label_type : arrow::int64()),
             arrow::field(cname, cl ? label_type : arrow::int64()),
-            arrow::field(vname, p.ints ? arrow::int64() : float_type(p.f32))});
+            arrow::field(vname, p.ints ? int_type(p.u64) : float_type(p.f32))});
         return self;
     }
 
@@ -3012,9 +3050,8 @@ public:
             if (c == 0) ARROW_RETURN_NOT_OK(labels(e.row, row_dict_, &arr));
             else if (c == 1) ARROW_RETURN_NOT_OK(labels(e.col, col_dict_, &arr));
             else if (wide_->plan().ints) {
-                arrow::Int64Builder b;
-                ARROW_RETURN_NOT_OK(b.AppendValues(e.iv));
-                ARROW_RETURN_NOT_OK(b.Finish(&arr));
+                ARROW_ASSIGN_OR_RAISE(arr, int_column((int64_t)e.iv.size(), wide_->plan().u64,
+                                                      [&](int64_t k) { return e.iv[(size_t)k]; }));
             } else {
                 arr = float_column((int64_t)e.dv.size(), wide_->plan().f32,
                                    [&](int64_t k) { return e.dv[(size_t)k]; });
@@ -4123,6 +4160,7 @@ static std::unique_ptr<TabularSource> make_h5_matrix_stream(const StorePtr& file
         loom_dims(store, spec.h5_path, &r, &c);
         const bool numeric = h5_dense_value_type(*ai, &p.ints);
         if (!numeric) return nullptr;
+        p.u64 = is_uint64(*ai);
         p.f32 = is_float32(*ai);
         p.rows = r; p.cols = c;
         p.format = spec.kind == OpenSpec::Kind::Matrix2D ? "AnnData" : store.format_name();
@@ -4168,6 +4206,7 @@ static std::unique_ptr<TabularSource> make_h5_matrix_stream(const StorePtr& file
         loom_dims(store, spec.h5_path, &G, &C);
         const bool numeric = h5_dense_value_type(*ai, &p.ints);
         if (!numeric) return nullptr;
+        p.u64 = is_uint64(*ai);
         p.f32 = is_float32(*ai);
         p.layout = Layout::DenseT; p.rows = C; p.cols = G;
         const std::string cell_attr = loom_label_attr(store, "col_attrs", kLoomCellIds);

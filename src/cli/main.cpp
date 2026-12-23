@@ -648,6 +648,7 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
         else if (cfg.delimiter)                   mode = "--delimiter";
         else if (cfg.describe)                  { mode = "--describe"; honours_n = false; }
         else if (!cfg.unique_cols.empty())      { mode = "--value-counts"; honours_n = false; }
+        else if (cfg.distinct)                  { mode = "--distinct"; honours_n = false; }
         else if (cfg.sample_n > 0)              { mode = "--sample";   honours_n = false; }
         else if (cfg.tail_rows_set)             { mode = "--tail";     honours_n = false; }
         else if (cfg.count) { mode = "--count"; honours_n = false; cols_matter = false; }

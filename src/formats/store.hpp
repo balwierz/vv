@@ -64,6 +64,7 @@ public:
     // an int64 / float64 / utf8 / boolean column (enums as member names).
     virtual arrow::Result<std::shared_ptr<arrow::Array>> read_column(const std::string& path,
                                                                      int64_t off, int64_t len) const = 0;
+    // uint64 data comes as its bits (is_uint64 in hdf5.cpp).
     virtual arrow::Status read_i64(const std::string& path, int64_t off, int64_t len, int64_t* out) const = 0;
     virtual arrow::Status read_f64(const std::string& path, int64_t off, int64_t len, double* out) const = 0;
     // A [r0, r0 + nr) × [c0, c0 + nc) block of a 2-D array, row-major.

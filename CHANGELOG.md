@@ -32,6 +32,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   column of numbers by number instead of by text, and puts NaN after every
   number: a column with NaN came out in no order. The terminal viewer's `s`
   keeps the file's order among equal values, as `--sort` does.
+- AnnData (`.h5ad`, `.zarr`): nullable integer and boolean columns of obs and
+  var are shown, with their missing values; they were left out without a
+  message. A column in an encoding vv does not read is named on stderr.
+- HDF5, Zarr: uint64 values past 2^63 are exact. HDF5 ones were cut to 2^63 - 1
+  and Zarr ones came out negative; uint64 data is now typed `uint64`.
+- `--diff`, `--distinct`, `--info` and `--heatmap` on a Loom or 10x cells /
+  genes tab use every row; they used the first 1,000, so files that differed
+  further down were reported as the same. `-n` above 1,000 shows that many
+  rows, `-n 0` all.
 
 ## [1.39.0] - 2026-12-07
 

@@ -1093,16 +1093,15 @@ std::string TenxDirSource::open(const TenxDirFiles& files, const Config& cfg,
 // matrix. A filter or a sort ranges over every row: neither the preview cap
 // nor -n may limit what is read (-n then cuts the result).
 int64_t anndata_df_row_cap(const Config& cfg) {
-    const bool whole_frame = !cfg.filter_expr.empty() || !cfg.sort_col.empty();
-    const bool df_preview_only =
-        !cfg.delimiter && !cfg.count && !cfg.describe &&
-        cfg.unique_cols.empty() && cfg.sample_n <= 0 &&
-        !cfg.tail_rows_set && !cfg.json_array && !cfg.json_lines &&
-        !cfg.md && cfg.parquet_out.empty() && cfg.arrow_out.empty() &&
-        !whole_frame;
-    return df_preview_only
-        ? h5v::kDataFrameRowCap
-        : ((cfg.head_rows_set && !whole_frame) ? (int64_t)cfg.head_rows : -1);
+    const bool every_row =
+        cfg.count || cfg.describe || !cfg.unique_cols.empty() || cfg.distinct || cfg.sample_n > 0 ||
+        cfg.tail_rows_set || cfg.diff || cfg.check || cfg.info || cfg.schema_only || cfg.stats_only ||
+        cfg.heatmap || !cfg.filter_expr.empty() || !cfg.sort_col.empty() || !cfg.row_subset.empty();
+    if (every_row || (cfg.head_rows_set && cfg.head_rows <= 0)) return -1;
+    if (cfg.delimiter || cfg.json_array || cfg.json_lines || cfg.md || !cfg.parquet_out.empty() ||
+        !cfg.arrow_out.empty())
+        return cfg.head_rows_set ? (int64_t)cfg.head_rows : -1;
+    return std::max<int64_t>(h5v::kDataFrameRowCap, cfg.head_rows_set ? cfg.head_rows : 0);
 }
 
 // A remote file whose reader needs a local path: copied to a temporary file

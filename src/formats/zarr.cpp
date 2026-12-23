@@ -1294,9 +1294,9 @@ public:
             std::vector<int64_t> v((size_t)n);
             ARROW_RETURN_NOT_OK(visit(path, off, n, 0, 1, 1, [&](int64_t o, const ArrayMeta& mm, const Chunk& c,
                                                                  int64_t i) { v[(size_t)o] = elem_i64(mm, c, i); }));
-            arrow::Int64Builder b;
-            ARROW_RETURN_NOT_OK(b.AppendValues(v));
-            ARROW_RETURN_NOT_OK(b.Finish(&arr));
+            // uint64 keeps its type: elem_i64 returned its bits.
+            const auto type = m->dtype_label == "uint64" ? arrow::uint64() : arrow::int64();
+            arr = arrow::MakeArray(arrow::ArrayData::Make(type, n, {nullptr, arrow::Buffer::FromVector(std::move(v))}, 0));
         } else {
             arrow::StringBuilder b;
             for (int64_t i = 0; i < n; ++i) ARROW_RETURN_NOT_OK(b.Append("?"));

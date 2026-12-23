@@ -328,6 +328,10 @@ std::string run_diff(const Config& cfg, bool* same) {
             return cfg.paths[(size_t)i] + ": " + e;
         if (!cfg.tab.empty())
             if (auto e = select_tab(src[i], cfg.tab); !e.empty()) return cfg.paths[(size_t)i] + ": " + e;
+        // A capped matrix preview is compared in full, or not at all.
+        if (src[i]->preview_limit().capped())
+            if (auto full = src[i]->full_matrix()) src[i] = std::move(full);
+        if (auto e = preview_refusal(*src[i], "--diff"); !e.empty()) return cfg.paths[(size_t)i] + ": " + e;
     }
     // The columns: --select applied to each side by name.
     std::vector<int> cols[2];
