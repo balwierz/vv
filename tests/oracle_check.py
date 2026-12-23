@@ -200,6 +200,83 @@ def filters_as_python(rng):
 
 
 @case(needs=("pyarrow",))
+def filters_exact_numbers(rng):
+    """Integers past 2^53 and past int64, float16 / float32, subnormals, and a
+    fraction against an integer column compare exactly, with and without
+    row-group statistics."""
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    b = 2**53
+    i = [b - 1, b, b + 1, b + 2, -b - 1, -b, 0, 5, 6, 2**63 - 1, -2**63, None]
+    u = [2**63 - 1, 2**63, 2**63 + 1, 2**64 - 1, 2**64 - 2, 0, 1, b, b + 1, 7, 8, None]
+    d = [0.1, 5e-324, 1e-310, 0.0, -0.0, float("nan"), float("inf"), 1.5, float(b), 2.0**63, -1e300, None]
+    h = [0.1, 1.5, 2.0, 65504.0, float("nan"), 0.0, 6e-8, 0.333, -2.0, 7.0, 8.0, None]
+    n = len(i)
+    t = pa.table({
+        "i": pa.array(i, pa.int64()), "u": pa.array(u, pa.uint64()), "d": pa.array(d, pa.float64()),
+        "h": pa.array([None if v is None else np.float16(v) for v in h], pa.float16()),
+        "f": pa.array(d[:3] + [0.2, 0.3, 1.5, 7.0, 8.0, 9.0, -1.0, 16777217.0, None], pa.float32()),
+        "row": pa.array(range(n), pa.int64())})
+    cols = {"i": i, "u": u, "d": d, "h": [None if v is None else float(np.float16(v)) for v in h],
+            "f": t.column("f").to_pylist()}
+    lits = {"i": i + [b + 0.5, 5.5, 2**63, 1e19, -1e19, 5.0], "u": u + [-1, 7.5, 2**64, 1e30, 3.0],
+            "d": [v for v in d if v is None or np.isfinite(v)] + [b, b + 1, 2, 2**63 - 1, 1e-320],
+            "h": [0.1, 0.333, 2, 65504, 1.5], "f": [0.1, 0.2, 7, 16777217, 1.5]}
+    as_cell = {"h": lambda v: float(np.float16(v)), "f": lambda v: float(np.float32(v))}
+    pq.write_table(t, path("x.parquet"), row_group_size=3)
+    ok("--arrow", path("x.arrow"), path("x.parquet"))
+    for c, vals in cols.items():
+        for v in lits[c]:
+            if v is None:
+                continue
+            w = as_cell.get(c, lambda x: x)(v)
+            for op, f in OPS.items():
+                want = [str(k) for k, x in enumerate(vals) if x is not None and f(x, w)]
+                for file in ("x.parquet", "x.arrow"):
+                    expr = "%s %s %r" % (c, op, v)
+                    same(ok("--tsv", "--no-header", "--select", "row", "--filter", expr, path(file)).split(),
+                         want, file + " " + expr)
+            keep = [str(k) for k, x in enumerate(vals) if x is not None and x == w]
+            drop = [str(k) for k, x in enumerate(vals) if x is not None and x != w]
+            for word, want in (("in", keep), ("not in", drop)):
+                expr = "%s %s (%r)" % (c, word, v)
+                same(ok("--tsv", "--no-header", "--select", "row", "--filter", expr, path("x.parquet")).split(),
+                     want, expr)
+
+
+@case(needs=("pyarrow",))
+def filters_refuse_what_cannot_match(rng):
+    """A literal that is not wholly a value of the column's type, an operator
+    the type has no answer for and an unfinished condition are errors."""
+    import datetime
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    t = pa.table({"i": [2024, 1], "s": ["chr1", "7"], "d": [datetime.date(2024, 5, 1), datetime.date(2023, 5, 1)],
+                  "b": [True, False], "l": [[1], [2]], "st": [{"a": 1}, {"a": 2}],
+                  "none": pa.array([None, None], pa.null()), "f": [0.5, 1.5],
+                  "bin": pa.array([b"chr1", b"\xff"], pa.binary()),
+                  "t": pa.array([1, 2], pa.time32("ms"))})
+    pq.write_table(t, path("r.parquet"))
+    with open(path("ids.txt"), "w") as f:
+        f.write("id\n1\n")
+    good = {"i == 1": 1, "i > 1.5": 1, "i == +1": 1, "s == 7": 1, 's == "chr1"': 1, "d > 2024-01-01": 1,
+            'd > "2024-01-01"': 1, "d in (2024-05-01)": 1, "d > 19700": 1,  "b == true": 1, "b in (false, true)": 2,
+            "l is not null": 2, "none is null": 2, "none > 5": 0, 'none contains "x"': 0, "f < 1": 1,
+            'bin == "chr1"': 1, 'bin startswith "chr"': 1, "t > 1": 1, "i in @" + path("ids.txt"): 1,
+            "i == 1 OR s ~ chr": 2, "f > 1e-400": 2}
+    for e, n in good.items():
+        assert ok("--count", "--filter", e, path("r.parquet")).strip() == str(n), e
+    bad = ["i == 1x", "i > 2024-01-01", "i == 0x10", "f > 1.5abc", "f > 1.2.3", "f == nan", "i == 1 OR",
+           "i == 1 AND", 'i contains "1"', 'f ~ "1"', "d > 2024.5", 'd > "2024"', 'd > "yesterday"', "b == 1", "b > maybe",
+           "l == 1", 'st == "x"', "l in (1)", 'l contains "x"', "i in (1, two)", "d in (x)", "b in (1)",
+           "s == chr1", "s > 5", 't > "noon"', "f > 1e400"]
+    for e in bad:
+        rc, out, err = run("--count", "--filter", e, path("r.parquet"))
+        assert rc == 1 and not out and "--filter" in err, "%s: exit %d %r %r" % (e, rc, out, err)
+
+
+@case(needs=("pyarrow",))
 def sorts_as_python(rng):
     import pyarrow.parquet as pq
     t = random_table(rng, 2000)

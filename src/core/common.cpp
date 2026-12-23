@@ -4,6 +4,7 @@
 // Colours and themes, user settings, and cell / width formatting.
 
 #include "internal.hpp"
+#include <arrow/util/value_parsing.h>
 
 #include <deque>
 
@@ -550,6 +551,64 @@ static int integer_type_max_width(arrow::Type::type t) {
     }
 }
 
+// A number written in decimal, all of `s`: [+-]digits[.digits][e[+-]digits].
+// Not a prefix, a hexadecimal number, inf or nan, and the same in every
+// locale. An integer is exact (int64, else uint64); one past uint64, or with
+// a point or an exponent, is the nearest double, subnormals included.
+bool parse_number(std::string_view s, NumberLiteral* out) {
+    if (!s.empty() && s[0] == '+') { s.remove_prefix(1); if (!s.empty() && s[0] == '-') return false; }
+    size_t p = !s.empty() && s[0] == '-' ? 1 : 0;
+    const size_t first = p;
+    auto digits = [&] {
+        const size_t from = p;
+        while (p < s.size() && s[p] >= '0' && s[p] <= '9') ++p;
+        return p - from;
+    };
+    size_t mantissa = digits();
+    const bool integer = p == s.size() && mantissa > 0;
+    if (p < s.size() && s[p] == '.') { ++p; mantissa += digits(); }
+    if (mantissa == 0) return false;
+    bool tiny = false;
+    if (p < s.size() && (s[p] == 'e' || s[p] == 'E')) {
+        ++p;
+        if (p < s.size() && (s[p] == '+' || s[p] == '-')) tiny = s[p++] == '-';
+        if (digits() == 0) return false;
+    }
+    if (p != s.size()) return false;
+    const char* e = s.data() + s.size();
+    if (integer) {
+        if (auto r = std::from_chars(s.data(), e, out->i); r.ec == std::errc() && r.ptr == e) {
+            out->kind = NumberLiteral::Int;
+            return true;
+        }
+        if (first == 0)
+            if (auto r = std::from_chars(s.data(), e, out->u); r.ec == std::errc() && r.ptr == e) {
+                out->kind = NumberLiteral::UInt;
+                return true;
+            }
+    }
+    out->kind = NumberLiteral::Double;
+    if (arrow::internal::StringToFloat(s.data(), s.size(), '.', &out->d)) return std::isfinite(out->d);
+    out->d = first ? -0.0 : 0.0;     // below the smallest subnormal, or too large
+    return tiny;
+}
+
+// IEEE half precision, as the bits a HALF_FLOAT array holds.
+double half_to_double(uint16_t h) {
+    const int exp = (h >> 10) & 0x1F, frac = h & 0x3FF;
+    const double v = exp == 31 ? (frac ? std::nan("") : HUGE_VAL)
+                   : exp == 0  ? std::ldexp(frac, -24)
+                               : std::ldexp(1024 + frac, exp - 25);
+    return h & 0x8000 ? -v : v;
+}
+// `v` rounded to the nearest half precision value.
+double round_to_half(double v) {
+    if (v == 0 || !std::isfinite(v)) return v;
+    const double ulp = std::ldexp(1.0, std::max(std::ilogb(v), -14) - 10);
+    const double r = std::nearbyint(v / ulp) * ulp;
+    return std::fabs(r) > 65504 ? std::copysign(HUGE_VAL, v) : r;
+}
+
 bool is_numeric_type(arrow::Type::type t) {
     switch (t) {
         case arrow::Type::INT8:    case arrow::Type::INT16:
@@ -557,6 +616,7 @@ bool is_numeric_type(arrow::Type::type t) {
         case arrow::Type::UINT8:   case arrow::Type::UINT16:
         case arrow::Type::UINT32:  case arrow::Type::UINT64:
         case arrow::Type::FLOAT:   case arrow::Type::DOUBLE:
+        case arrow::Type::HALF_FLOAT:
         case arrow::Type::DECIMAL128: case arrow::Type::DECIMAL256:
         case arrow::Type::DATE32:  case arrow::Type::DATE64:
         case arrow::Type::DURATION:

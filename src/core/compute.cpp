@@ -154,15 +154,12 @@ class Parser {
         const Tok t = tok_;
         if (t.kind == Tok::Num) {
             next();
-            const bool is_float = t.text.find_first_of(".eE") != std::string::npos;
-            char* end = nullptr;
-            errno = 0;
-            if (is_float) n->dval = std::strtod(t.text.c_str(), &end);
-            else          n->ival = std::strtoll(t.text.c_str(), &end, 10);
-            if (!end || *end || errno == ERANGE) fail("bad number '" + t.text + "'", t.pos);
+            NumberLiteral v;
+            if (!parse_number(t.text, &v)) fail("bad number '" + t.text + "'", t.pos);
             n->op = Op::Num;
-            n->is_int = !is_float;
-            if (n->is_int) n->dval = (double)n->ival;
+            n->is_int = v.kind == NumberLiteral::Int;    // past int64: a float64
+            n->ival = v.i;
+            n->dval = v.as_double();
             return n;
         }
         if (t.kind == Tok::Quoted) {

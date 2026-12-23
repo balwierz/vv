@@ -2546,7 +2546,7 @@ for pf in 'i > 7' 'i == 4' 'i in (1, 10)' 'i < 0' 'i >= 11' 'f32 == 0.05' 'f32 >
           'ts < "2024-01-01 02:00"' 'nul is null' 'nul is not null' 'nul > 4' 'nul == 1' \
           'i > 7 OR s == "a"' 'i > 7 AND f32 < 0.1' 'i != 4' 's ~ "^[ab]"' 'cat not in ("z")' \
           'd in ("2024-01-01", "2024-07-29")' 'ts in ("2024-01-01 05:00")' 'f32 in (0.05, 0.5)' \
-          'u64 in (2, 9)' 'i in (3, "x")'; do
+          'u64 in (2, 9)' 'i in (3, 99)'; do
     assert_eq_file_inline "pushdown_same: $pf" \
         "$("$VV" --tsv --filter "$pf" "$PD" 2>&1; "$VV" --count --filter "$pf" "$PD" 2>&1; "$VV" -n 0 --filter "$pf" "$PD" 2>&1)" \
         "$(export VV_NO_PUSHDOWN=1; "$VV" --tsv --filter "$pf" "$PD" 2>&1; "$VV" --count --filter "$pf" "$PD" 2>&1; "$VV" -n 0 --filter "$pf" "$PD" 2>&1)"
@@ -2578,7 +2578,7 @@ assert_eq_file_inline "pushdown_late_sort" \
     "$("$VV" --tsv --sort f32:desc --select s,f32 --filter 'i > 2' "$PD")" \
     "$(VV_NO_PUSHDOWN=1 "$VV" --tsv --sort f32:desc --select s,f32 --filter 'i > 2' "$PD")"
 pd_skipped() { VV_DEBUG_PUSHDOWN=1 "$VV" --count --filter "$1" "$2" 2>&1 >/dev/null | grep -c '^pushdown: chunk'; }
-for pk in 'i > 7|2' 'nul is not null|1' 'nul is null|1' 'u64 < 3|2' 'cat == "w"|3' 'i != 4|0' \
+for pk in 'i > 7|2' 'nul is not null|1' 'nul is null|1' 'u64 < 3|3' 'cat == "w"|3' 'i != 4|0' \
           's ~ "^[ab]"|0' 'i > 7 OR s == "a"|1' 'f32 > 0.45|3'; do
     assert_eq_file_inline "pushdown_skips: ${pk%|*}" "$(pd_skipped "${pk%|*}" "$PD")" "${pk##*|}"
 done

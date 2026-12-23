@@ -234,7 +234,7 @@ static void print_usage(const char* prog) {
         "                                          all set / none set. SAM FLAG\n"
         "                                          names (UNMAP, SECONDARY, DUP,\n"
         "                                          PAIRED, READ1, …) or numbers\n"
-        "                      a date / timestamp column takes a quoted date:\n"
+        "                      a date / timestamp column takes a date:\n"
         "                        day > \"2024-01-01\", ts < \"2024-06-15 12:30Z\"\n"
         "                      a boolean column takes true / false; a float32\n"
         "                      column compares at float32 precision\n"

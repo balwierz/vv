@@ -315,64 +315,144 @@ bool is_date_or_timestamp(const arrow::DataType& t) {
            t.id() == arrow::Type::TIMESTAMP;
 }
 
-// A column whose cells (dictionary values included) are text.
-static bool filter_text_column(const arrow::Field& f) {
-    const auto id = display_type(f);
-    return id == arrow::Type::STRING || id == arrow::Type::LARGE_STRING;
+bool is_text_type(arrow::Type::type id) {
+    return id == arrow::Type::STRING || id == arrow::Type::LARGE_STRING || id == arrow::Type::STRING_VIEW ||
+           id == arrow::Type::BINARY || id == arrow::Type::LARGE_BINARY || id == arrow::Type::BINARY_VIEW ||
+           id == arrow::Type::FIXED_SIZE_BINARY;
 }
 
-// A column whose cells are plain numbers: integers, floats, decimals.
-static bool filter_number_column(const arrow::Field& f) {
+// What a column's cells (dictionary values included) are to a filter.
+enum class FilterCol {
+    Text,       // strings, binary (its bytes)
+    Int,        // integers
+    Real,       // floats, decimals
+    Date,       // dates and timestamps: a date literal
+    Time,       // time of day, duration: the stored count
+    Bool,
+    Null,       // no cell has a value: any test is allowed, none matches
+    Other,      // lists, structs, maps, …: only `is null`
+};
+static FilterCol filter_column_kind(const arrow::Field& f) {
     const auto id = display_type(f);
-    return arrow::is_integer(id) || arrow::is_floating(id) || arrow::is_decimal(id);
+    if (is_text_type(id)) return FilterCol::Text;
+    if (arrow::is_integer(id)) return FilterCol::Int;
+    if (arrow::is_floating(id) || id == arrow::Type::DECIMAL128 || id == arrow::Type::DECIMAL256)
+        return FilterCol::Real;
+    if (id == arrow::Type::DATE32 || id == arrow::Type::DATE64 || id == arrow::Type::TIMESTAMP)
+        return FilterCol::Date;
+    if (id == arrow::Type::TIME32 || id == arrow::Type::TIME64 || id == arrow::Type::DURATION)
+        return FilterCol::Time;
+    if (id == arrow::Type::BOOL) return FilterCol::Bool;
+    if (id == arrow::Type::NA)   return FilterCol::Null;
+    return FilterCol::Other;
 }
 
-// The whole of `s` as a number literal: an integer as K_Int, anything with a
-// '.', 'e' or 'E' (or past int64) as K_Double. False when `s` holds anything
-// else, leading / trailing spaces included.
-static bool filter_parse_number(const std::string& s, FilterAtom* a) {
-    if (s.empty() || std::isspace((unsigned char)s.front()) ||
-        std::isspace((unsigned char)s.back()))
-        return false;
-    const char* b = s.c_str();
-    char* e = nullptr;
-    if (s.find_first_of(".eEnNiI") == std::string::npos) {
-        errno = 0;
-        const long long v = std::strtoll(b, &e, 10);
-        if (e == b + s.size() && errno == 0) {
-            a->kind = FilterAtom::K_Int;
-            a->i_lit = v;
-            return true;
-        }
-    }
-    errno = 0;
-    const double d = std::strtod(b, &e);
-    if (e != b + s.size() || errno == ERANGE || !std::isfinite(d)) return false;
-    a->kind = FilterAtom::K_Double;
-    a->f_lit = d;
+// The type of a column's cells, a dictionary's values.
+static const arrow::DataType& filter_value_type(const arrow::Field& f) {
+    const auto& t = *f.type();
+    return t.id() == arrow::Type::DICTIONARY ? *static_cast<const arrow::DictionaryType&>(t).value_type() : t;
+}
+
+static bool filter_eq_ci(const std::string& a, const char* b) {
+    if (a.size() != std::strlen(b)) return false;
+    for (size_t k = 0; k < a.size(); ++k)
+        if (std::tolower((unsigned char)a[k]) != std::tolower((unsigned char)b[k])) return false;
     return true;
 }
 
+// `text` as a value of a column that does not hold text: a number, a date in
+// the column's unit (or, unless `quoted`, the integer it stores for one), or
+// true / false as 1 / 0. Returns "" or why it is none.
+static std::string filter_value(const std::string& text, bool quoted, const arrow::Field& f, NumberLiteral* v) {
+    const auto& type = filter_value_type(f);
+    const std::string col = "'" + f.name() + "'";
+    switch (filter_column_kind(f)) {
+        case FilterCol::Bool:
+            v->kind = NumberLiteral::Int;
+            if (filter_eq_ci(text, "true"))  { v->i = 1; return ""; }
+            if (filter_eq_ci(text, "false")) { v->i = 0; return ""; }
+            return "boolean column " + col + " compares with true or false, not '" + text + "'";
+        case FilterCol::Date:
+            v->kind = NumberLiteral::Int;
+            if (parse_temporal_literal(text, type, &v->i)) return "";
+            if (!quoted && parse_number(text, v) && v->kind == NumberLiteral::Int) return "";
+            return "'" + text + "' is not a date / time (YYYY-MM-DD[ HH:MM[:SS[.fff]]][Z|±HH:MM]) "
+                   "within the range of " + type.ToString() + " column " + col;
+        case FilterCol::Time:
+            if (parse_number(text, v)) return "";
+            return "'" + text + "' is not a number; column " + col + " is " + type.ToString() +
+                   ", compared as the count it stores";
+        default:
+            if (parse_number(text, v)) return "";
+            return "'" + text + "' is not a number; column " + col + " is " + type_label(*f.type());
+    }
+}
+
+// How an integer compares with a double, exactly: -1, 0 or 1. (As doubles,
+// integers past 2^53 equal their neighbours.)
+template <typename I>
+static int compare_int_double(I v, double d) {
+    constexpr double top = std::is_signed_v<I> ? 9223372036854775808.0 : 18446744073709551616.0;
+    if (d >= top) return -1;
+    if (d < (std::is_signed_v<I> ? -top : 0.0)) return 1;
+    const double whole = std::trunc(d);
+    const I w = (I)whole;
+    if (v != w) return v < w ? -1 : 1;
+    return d > whole ? -1 : d < whole ? 1 : 0;
+}
+
 // Hash an In / NotIn atom's members once, so a row costs one lookup instead
-// of a scan of the list (and, on a numeric column, a stod per member).
-static void hash_filter_set(FilterAtom* a, const arrow::DataType* col_type = nullptr) {
-    auto text = std::make_shared<std::unordered_set<std::string>>(a->set_lits.begin(),
-                                                                   a->set_lits.end());
-    auto num = std::make_shared<std::unordered_set<double>>();
+// of a scan of the list. On a column of numbers, dates or booleans a member
+// that is none is an error; in a file (`from_file`: often with a header line)
+// only when every line is.
+static std::string hash_filter_set(FilterAtom* a, const arrow::Field& field, bool from_file) {
+    const FilterCol kind = filter_column_kind(field);
+    if (kind == FilterCol::Text || kind == FilterCol::Null) {
+        a->set_text = std::make_shared<std::unordered_set<std::string>>(a->set_lits.begin(), a->set_lits.end());
+        return "";
+    }
+    auto num  = std::make_shared<std::unordered_set<double>>();
+    auto ints = std::make_shared<std::unordered_set<int64_t>>();
+    auto past = std::make_shared<std::unordered_set<uint64_t>>();
+    const auto id = filter_value_type(field).id();
+    std::string first_err;
+    size_t good = 0;
     for (const auto& m : a->set_lits) {
-        // On a date / timestamp column a date literal is its stored count.
-        int64_t t;
-        if (col_type && is_date_or_timestamp(*col_type) && parse_temporal_literal(m, *col_type, &t)) {
-            num->insert((double)t);
+        NumberLiteral v;
+        if (std::string e = filter_value(m, false, field, &v); !e.empty()) {
+            if (!from_file) return e;
+            if (first_err.empty()) first_err = e;
             continue;
         }
-        char* end = nullptr;
-        double d = std::strtod(m.c_str(), &end);
-        if (col_type && col_type->id() == arrow::Type::FLOAT) d = (float)d;   // as the cells
-        if (end && end != m.c_str() && !*end) num->insert(d);
+        ++good;
+        double d = v.as_double();
+        // As the cells: a float32 / float16 column holds the rounded value.
+        if (id == arrow::Type::FLOAT)      d = (float)d;
+        if (id == arrow::Type::HALF_FLOAT) d = round_to_half(d);
+        // An integer no double equals is no cell of a double column.
+        const bool exact = v.kind == NumberLiteral::Double || id != arrow::Type::DOUBLE ||
+                           (v.kind == NumberLiteral::Int ? compare_int_double(v.i, d) : compare_int_double(v.u, d)) == 0;
+        if (exact) num->insert(d);
+        if (v.kind == NumberLiteral::Int)       ints->insert(v.i);
+        else if (v.kind == NumberLiteral::UInt) past->insert(v.u);
+        else if (d == std::floor(d)) {                      // 1e3, 100.0
+            if (d >= -9223372036854775808.0 && d < 9223372036854775808.0) ints->insert((int64_t)d);
+            else if (d > 0 && d < 18446744073709551616.0)                 past->insert((uint64_t)d);
+        }
     }
-    a->set_text = std::move(text);
-    a->set_num = std::move(num);
+    if (good == 0) return first_err;
+    a->set_num  = std::move(num);
+    a->set_int  = std::move(ints);
+    a->set_uint = std::move(past);
+    return "";
+}
+
+static void set_number(FilterAtom* a, const NumberLiteral& v) {
+    a->kind = v.kind == NumberLiteral::Int  ? FilterAtom::K_Int
+            : v.kind == NumberLiteral::UInt ? FilterAtom::K_UInt : FilterAtom::K_Double;
+    a->i_lit = v.i;
+    a->u_lit = v.u;
+    a->f_lit = v.d;
 }
 
 // Parse the user's `--filter` expression. Returns true on success and
@@ -388,13 +468,6 @@ bool parse_filter_expr(const std::string& expr,
             *err = "unterminated `name` (a column name opened with ` needs a closing `)";
             return false;
         }
-    auto eq_ci = [](const std::string& a, const char* b) {
-        if (a.size() != std::strlen(b)) return false;
-        for (size_t k = 0; k < a.size(); ++k)
-            if (std::tolower((unsigned char)a[k]) != std::tolower((unsigned char)b[k]))
-                return false;
-        return true;
-    };
     out->groups.emplace_back();
     size_t i = 0;
     while (i < toks.size()) {
@@ -423,6 +496,22 @@ bool parse_filter_expr(const std::string& expr,
         // genuinely named `in`, `is` or `contains` stays filterable.
         const std::string& opt = toks[i + 1];
         size_t next = 0;                       // index just past this atom
+        const arrow::Field& field = *schema.field(a.col_idx);
+        const FilterCol kind = filter_column_kind(field);
+
+        // An operator the column's type has no answer for is an error; it
+        // used to match no row.
+        auto text_only = [&] {
+            if (kind == FilterCol::Text || kind == FilterCol::Null) return true;
+            *err = "'" + opt + "' tests text; column '" + col + "' is " + type_label(*field.type());
+            return false;
+        };
+        auto comparable = [&] {
+            if (kind != FilterCol::Other) return true;
+            *err = "column '" + col + "' is " + type_label(*field.type()) +
+                   ": only 'is null' and 'is not null' test it";
+            return false;
+        };
 
         auto need_literal = [&](size_t at, std::string* dst) {
             if (at >= toks.size()) {
@@ -494,7 +583,8 @@ bool parse_filter_expr(const std::string& expr,
                    (filter_tok_is(opt, "not") && i + 2 < toks.size() &&
                     filter_tok_is(toks[i+2], "in"))) {
             // in (a, b, c) | not in (a, b, c) | [not] in @file
-            bool negate = filter_tok_is(opt, "not");
+            if (!comparable()) return false;
+            bool negate = filter_tok_is(opt, "not"), from_file = false;
             size_t p = i + (negate ? 3 : 2);
             a.op   = negate ? FilterAtom::NotIn : FilterAtom::In;
             a.kind = FilterAtom::K_String;
@@ -509,6 +599,7 @@ bool parse_filter_expr(const std::string& expr,
                     return false;
                 }
                 if (a.set_lits.empty()) { *err = "'" + path + "' lists no values for 'in @'"; return false; }
+                from_file = true;
                 next = p + 1;
             } else {
                 if (p >= toks.size() || toks[p] != "(") {
@@ -529,7 +620,7 @@ bool parse_filter_expr(const std::string& expr,
                 if (a.set_lits.empty()) { *err = "'in ()' needs at least one value"; return false; }
                 next = p + 1;                      // past ')'
             }
-            hash_filter_set(&a, schema.field(a.col_idx)->type().get());
+            if (std::string e = hash_filter_set(&a, field, from_file); !e.empty()) { *err = e; return false; }
         } else if (filter_tok_is(opt, "contains") ||
                    filter_tok_is(opt, "startswith") ||
                    filter_tok_is(opt, "endswith")) {
@@ -537,6 +628,7 @@ bool parse_filter_expr(const std::string& expr,
                  : filter_tok_is(opt, "startswith") ? FilterAtom::StartsWith
                                                     : FilterAtom::EndsWith;
             a.kind = FilterAtom::K_String;
+            if (!text_only()) return false;
             if (!need_literal(i + 2, &a.s_lit)) return false;
             next = i + 3;
         } else if (filter_parse_op(opt, &a.op)) {
@@ -550,6 +642,7 @@ bool parse_filter_expr(const std::string& expr,
                 return false;
             }
             if (a.op == FilterAtom::Match || a.op == FilterAtom::NotMatch) {
+                if (!text_only()) return false;
                 // The pattern is always text, never a number.
                 a.kind  = FilterAtom::K_String;
                 a.s_lit = filter_unquote(lit);
@@ -558,68 +651,33 @@ bool parse_filter_expr(const std::string& expr,
                     *err = "bad regex '" + a.s_lit + "': " + e.what();
                     return false;
                 }
-            } else if (display_type(*schema.field(a.col_idx)) == arrow::Type::BOOL) {
-                // A boolean column compares with true / false (bare or
-                // quoted, any case) as 1 / 0; text never equalled a bool cell
-                // and a bare `true` was rejected as a bad number.
-                const std::string v = filter_unquote(lit);
-                if (eq_ci(v, "true"))       a.i_lit = 1;
-                else if (eq_ci(v, "false")) a.i_lit = 0;
-                else {
-                    *err = "boolean column '" + col + "' compares with true or false, not '" + v + "'";
-                    return false;
-                }
-                a.kind = FilterAtom::K_Int;
-            } else if (lit.size() >= 2 &&
-                       (lit.front() == '"' || lit.front() == '\'') &&
-                       lit.front() == lit.back()) {
-                a.kind  = FilterAtom::K_String;
-                a.s_lit = lit.substr(1, lit.size() - 2);
-                // A date / timestamp column compares a date literal as a
-                // point in time, in the column's own unit; any other text
-                // against such a column is an error, not an empty match.
-                const auto& ct = *schema.field(a.col_idx)->type();
-                if (is_date_or_timestamp(ct)) {
-                    int64_t t;
-                    if (!parse_temporal_literal(a.s_lit, ct, &t)) {
-                        *err = "'" + a.s_lit + "' is not a date / time (YYYY-MM-DD[ HH:MM[:SS[.fff]]]"
-                               "[Z|±HH:MM]) within the range of " + ct.ToString() +
-                               " column '" + col + "'";
-                        return false;
-                    }
-                    a.kind  = FilterAtom::K_Int;
-                    a.i_lit = t;
-                } else if (filter_number_column(*schema.field(a.col_idx))) {
-                    // Quoted text against a number column never matched a
-                    // cell; a quoted number compares as the number.
-                    if (!filter_parse_number(a.s_lit, &a)) {
-                        *err = "'" + a.s_lit + "' is not a number; column '" + col + "' is " +
-                               type_label(ct);
-                        return false;
-                    }
-                }
             } else {
-                if (lit.find_first_of(".eE") != std::string::npos) {
-                    try { a.f_lit = std::stod(lit); }
-                    catch (...) { *err = "bad number '" + lit + "'"; return false; }
-                    a.kind = FilterAtom::K_Double;
-                } else {
-                    try { a.i_lit = std::stoll(lit); }
-                    catch (...) { *err = "bad integer '" + lit + "'"; return false; }
-                    a.kind = FilterAtom::K_Int;
-                }
-                // A bare number against a text column never matched a cell
-                // (`CHROM == 1` against "1"): == / != compare it as the text
-                // written; an ordering would compare text, so it is asked
-                // for explicitly with quotes.
-                if (filter_text_column(*schema.field(a.col_idx))) {
-                    if (a.op != FilterAtom::Eq && a.op != FilterAtom::Ne) {
+                if (!comparable()) return false;
+                const bool quoted = lit.size() >= 2 && (lit.front() == '"' || lit.front() == '\'') &&
+                                    lit.front() == lit.back();
+                const std::string value = filter_unquote(lit);
+                if (kind == FilterCol::Text && !quoted) {
+                    // A bare number against text (`CHROM == 1` against "1"):
+                    // == / != compare the text written; an ordering would
+                    // compare text, so it is asked for with quotes, as any
+                    // other word is (it could be meant for a column).
+                    const bool numberish = std::isdigit((unsigned char)lit[0]) ||
+                                           (lit.size() > 1 && std::strchr("+-.", lit[0]));
+                    if (!numberish || (a.op != FilterAtom::Eq && a.op != FilterAtom::Ne)) {
                         *err = "column '" + col + "' holds text; quote the value to compare it "
                                "as text: " + filter_quote_name(col) + " " + opt + " \"" + lit + "\"";
                         return false;
                     }
+                }
+                NumberLiteral v;
+                if (kind == FilterCol::Text || kind == FilterCol::Null) {
                     a.kind  = FilterAtom::K_String;
-                    a.s_lit = lit;
+                    a.s_lit = value;
+                } else if (std::string e = filter_value(value, quoted, field, &v); !e.empty()) {
+                    *err = e;
+                    return false;
+                } else {
+                    set_number(&a, v);
                 }
             }
             next = i + 3;
@@ -632,8 +690,15 @@ bool parse_filter_expr(const std::string& expr,
         out->groups.back().push_back(std::move(a));
         i = next;
         if (i >= toks.size()) break;
-        if (eq_ci(toks[i], "and")) { ++i; continue; }
-        if (eq_ci(toks[i], "or"))  { ++i; out->groups.emplace_back(); continue; }
+        const bool and_ = filter_eq_ci(toks[i], "and");
+        if (and_ || filter_eq_ci(toks[i], "or")) {
+            if (++i >= toks.size()) {
+                *err = "expected a condition after '" + toks[i - 1] + "'";
+                return false;
+            }
+            if (!and_) out->groups.emplace_back();
+            continue;
+        }
         *err = "expected AND / OR, got '" + toks[i] + "'";
         return false;
     }
@@ -651,28 +716,6 @@ static const arrow::Array* locate_cell(const arrow::Table& tbl, int col,
         r -= ch->length();
     }
     return nullptr;
-}
-
-// Resolve a possibly dictionary-encoded cell to its underlying value array and
-// index. For a plain array this is just (&a, r); for a DictionaryArray it is
-// the dictionary's array at the decoded index. Returns false when the cell is
-// null (a null dictionary index or a null dictionary value). The filter and
-// stats accessors all route through this so a categorical column is compared by
-// its decoded value, not skipped as an unhandled type.
-static bool resolve_dict_cell(const arrow::Array& a, int64_t r,
-                              const arrow::Array** out_arr, int64_t* out_idx) {
-    const arrow::Array* arr = &a;
-    int64_t idx = r;
-    if (a.type_id() == arrow::Type::DICTIONARY) {
-        const auto& d = static_cast<const arrow::DictionaryArray&>(a);
-        if (d.IsNull(r)) return false;
-        arr = d.dictionary().get();
-        idx = d.GetValueIndex(r);
-    }
-    if (arr->IsNull(idx)) return false;
-    *out_arr = arr;
-    *out_idx = idx;
-    return true;
 }
 
 // An integer-typed cell as int64; false for null, a non-integer type (floats
@@ -724,6 +767,7 @@ bool array_value_as_double(const arrow::Array& a, int64_t r, double* out) {
     }
     switch (a.type_id()) {
         case arrow::Type::DOUBLE: *out = static_cast<const arrow::DoubleArray&>(a).Value(r); return true;
+        case arrow::Type::HALF_FLOAT: *out = half_to_double(static_cast<const arrow::HalfFloatArray&>(a).Value(r)); return true;
         case arrow::Type::FLOAT:  *out = static_cast<const arrow::FloatArray&>(a).Value(r);  return true;
         case arrow::Type::INT64:  *out = (double)static_cast<const arrow::Int64Array&>(a).Value(r);  return true;
         case arrow::Type::INT32:  *out = (double)static_cast<const arrow::Int32Array&>(a).Value(r);  return true;
@@ -780,16 +824,25 @@ bool cell_as_double(const arrow::Table& tbl, int col, int64_t row,
     }
     return false;
 }
-// A string cell (plain or dictionary-encoded) as a view into its array;
-// false for null or a non-string type.
-static bool value_as_view(const arrow::Array& ch, int64_t r, std::string_view* out) {
+// A string or binary cell (plain or dictionary-encoded) as a view into its
+// array; false for null or another type.
+bool value_as_view(const arrow::Array& ch, int64_t r, std::string_view* out) {
     const arrow::Array* a; int64_t i;
     if (!resolve_dict_cell(ch, r, &a, &i)) return false;
-    if (a->type_id() == arrow::Type::STRING)
-        { *out = static_cast<const arrow::StringArray&>(*a).GetView(i); return true; }
-    if (a->type_id() == arrow::Type::LARGE_STRING)
-        { *out = static_cast<const arrow::LargeStringArray&>(*a).GetView(i); return true; }
-    return false;
+    switch (a->type_id()) {
+        case arrow::Type::STRING:
+        case arrow::Type::BINARY:
+            *out = static_cast<const arrow::BinaryArray&>(*a).GetView(i); return true;
+        case arrow::Type::LARGE_STRING:
+        case arrow::Type::LARGE_BINARY:
+            *out = static_cast<const arrow::LargeBinaryArray&>(*a).GetView(i); return true;
+        case arrow::Type::STRING_VIEW:
+        case arrow::Type::BINARY_VIEW:
+            *out = static_cast<const arrow::BinaryViewArray&>(*a).GetView(i); return true;
+        case arrow::Type::FIXED_SIZE_BINARY:
+            *out = static_cast<const arrow::FixedSizeBinaryArray&>(*a).GetView(i); return true;
+        default: return false;
+    }
 }
 
 // Translate `a.col_idx` (a schema-level source-column index) into the
@@ -818,11 +871,56 @@ static const std::regex* filter_regex_for(const std::string& pat) {
     return &it->second;
 }
 
-// Atom `a` on row `r` of array `ch` (one chunk of the column). `col_float`:
-// the column is float32, whose cells are compared with the literal rounded to
-// float32. `re`: the compiled pattern of a Match / NotMatch atom.
+// How a cell of a number, date or boolean column compares with the literal of
+// `a`: -1, 0 or 1; false for a null or NaN cell. A float32 / float16 cell is
+// compared with the literal rounded to its precision: the column holds 0.05f
+// (0.0500000007…), which `Score == 0.05` never equalled.
+static bool compare_number(const FilterAtom& a, const arrow::Array& ch, int64_t r, int* c) {
+    int64_t v;
+    if (array_value_as_int64(ch, r, &v)) {
+        *c = a.kind == FilterAtom::K_Int    ? (v < a.i_lit ? -1 : v > a.i_lit)
+           : a.kind == FilterAtom::K_Double ? compare_int_double(v, a.f_lit)
+                                            : -1;
+        return true;
+    }
+    const arrow::Array* arr; int64_t i;
+    if (!resolve_dict_cell(ch, r, &arr, &i)) return false;
+    if (arr->type_id() == arrow::Type::UINT64) {          // past int64
+        const uint64_t u = static_cast<const arrow::UInt64Array&>(*arr).Value(i);
+        *c = a.kind == FilterAtom::K_Double ? compare_int_double(u, a.f_lit)
+           : a.kind == FilterAtom::K_Int    ? 1
+                                            : (u < a.u_lit ? -1 : u > a.u_lit);
+        return true;
+    }
+    double d;
+    if (!array_value_as_double(*arr, i, &d) || std::isnan(d)) return false;
+    if (arr->type_id() == arrow::Type::DOUBLE && a.kind != FilterAtom::K_Double) {
+        *c = a.kind == FilterAtom::K_Int ? -compare_int_double(a.i_lit, d) : -compare_int_double(a.u_lit, d);
+        return true;
+    }
+    double l = a.kind == FilterAtom::K_Int ? (double)a.i_lit : a.kind == FilterAtom::K_UInt ? (double)a.u_lit : a.f_lit;
+    if (arr->type_id() == arrow::Type::FLOAT)      l = (float)l;
+    if (arr->type_id() == arrow::Type::HALF_FLOAT) l = round_to_half(l);
+    *c = d < l ? -1 : d > l;
+    return true;
+}
+
+static bool op_holds(FilterAtom::Op op, int c) {
+    switch (op) {
+        case FilterAtom::Eq: return c == 0;
+        case FilterAtom::Ne: return c != 0;
+        case FilterAtom::Lt: return c <  0;
+        case FilterAtom::Le: return c <= 0;
+        case FilterAtom::Gt: return c >  0;
+        case FilterAtom::Ge: return c >= 0;
+        default:             return false;   // string / set / null operators
+    }
+}
+
+// Atom `a` on row `r` of array `ch` (one chunk of the column). `re`: the
+// compiled pattern of a Match / NotMatch atom.
 static bool eval_cell(const FilterAtom& a, const arrow::Array& ch, int64_t r,
-                      bool col_float, const std::regex* re) {
+                      const std::regex* re) {
     // Null predicates come first: every other branch treats a null as "no
     // match", which is right for them and wrong here.
     if (a.op == FilterAtom::IsNull)  return  ch.IsNull(r);
@@ -830,7 +928,12 @@ static bool eval_cell(const FilterAtom& a, const arrow::Array& ch, int64_t r,
 
     if (a.op == FilterAtom::Has || a.op == FilterAtom::Lacks) {
         int64_t v;
-        if (!array_value_as_int64(ch, r, &v)) return false;   // null: no match
+        if (!array_value_as_int64(ch, r, &v)) {
+            const arrow::Array* arr; int64_t i;
+            if (!resolve_dict_cell(ch, r, &arr, &i) || arr->type_id() != arrow::Type::UINT64)
+                return false;                                 // null: no match
+            v = (int64_t)static_cast<const arrow::UInt64Array&>(*arr).Value(i);
+        }
         return a.op == FilterAtom::Has ? (v & a.i_lit) == a.i_lit
                                        : (v & a.i_lit) == 0;
     }
@@ -860,78 +963,36 @@ static bool eval_cell(const FilterAtom& a, const arrow::Array& ch, int64_t r,
                    s.compare(s.size() - a.s_lit.size(), a.s_lit.size(), a.s_lit) == 0;
         case FilterAtom::In:
         case FilterAtom::NotIn: {
-            if (!value_as_view(ch, r, &s)) {
-                // Numeric column: compare as numbers, so `Start in (100, 200)`
-                // behaves as written.
+            if (!a.set_text) {
+                // Numbers, dates, booleans: `Start in (100, 200)`.
+                const arrow::Array* arr; int64_t i, v;
+                if (!a.set_int || !resolve_dict_cell(ch, r, &arr, &i)) return false;
+                bool hit;
                 double d;
-                if (!array_value_as_double(ch, r, &d)) return false;
-                const bool hit = a.set_num && a.set_num->count(d);
+                if (array_value_as_int64(*arr, i, &v))
+                    hit = a.set_int->count(v);
+                else if (arr->type_id() == arrow::Type::UINT64)
+                    hit = a.set_uint->count(static_cast<const arrow::UInt64Array&>(*arr).Value(i));
+                else if (array_value_as_double(*arr, i, &d))
+                    hit = a.set_num->count(d);
+                else
+                    return false;
                 return a.op == FilterAtom::In ? hit : !hit;
             }
+            if (!value_as_view(ch, r, &s)) return false;
             const bool hit = a.set_text && a.set_text->count(std::string(s));
             return a.op == FilterAtom::In ? hit : !hit;
         }
         default: break;   // fall through to the ordering comparisons
     }
 
-    if (a.kind == FilterAtom::K_String) {
-        if (!value_as_view(ch, r, &s)) return false;
-        int c = s.compare(a.s_lit);
-        switch (a.op) {
-            case FilterAtom::Eq: return c == 0;
-            case FilterAtom::Ne: return c != 0;
-            case FilterAtom::Lt: return c <  0;
-            case FilterAtom::Le: return c <= 0;
-            case FilterAtom::Gt: return c >  0;
-            case FilterAtom::Ge: return c >= 0;
-            default: break;   // string/set/null ops handled above
-        }
-    } else if (a.kind == FilterAtom::K_Int) {
-        int64_t v;
-        if (array_value_as_int64(ch, r, &v)) {
-            switch (a.op) {
-                case FilterAtom::Eq: return v == a.i_lit;
-                case FilterAtom::Ne: return v != a.i_lit;
-                case FilterAtom::Lt: return v <  a.i_lit;
-                case FilterAtom::Le: return v <= a.i_lit;
-                case FilterAtom::Gt: return v >  a.i_lit;
-                case FilterAtom::Ge: return v >= a.i_lit;
-                default: break;   // handled above
-            }
-        }
-        // Fall back to double if the column isn't integral.
-        double d;
-        if (!array_value_as_double(ch, r, &d)) return false;
-        double L = (double)a.i_lit;
-        if (col_float) L = (float)L;
-        switch (a.op) {
-            case FilterAtom::Eq: return d == L;
-            case FilterAtom::Ne: return d != L;
-            case FilterAtom::Lt: return d <  L;
-            case FilterAtom::Le: return d <= L;
-            case FilterAtom::Gt: return d >  L;
-            case FilterAtom::Ge: return d >= L;
-            default: break;   // handled above
-        }
-    } else {
-        double d;
-        if (!array_value_as_double(ch, r, &d)) return false;
-        // A float32 cell is compared with the literal rounded to float32:
-        // the column holds 0.05f (0.0500000007…), which `Score == 0.05`
-        // never equalled and `Score > 0.05` wrongly matched.
-        double L = a.f_lit;
-        if (col_float) L = (float)L;
-        switch (a.op) {
-            case FilterAtom::Eq: return d == L;
-            case FilterAtom::Ne: return d != L;
-            case FilterAtom::Lt: return d <  L;
-            case FilterAtom::Le: return d <= L;
-            case FilterAtom::Gt: return d >  L;
-            case FilterAtom::Ge: return d >= L;
-            default: break;   // handled above
-        }
-    }
-    return false;
+    if (a.kind == FilterAtom::K_String)
+        return value_as_view(ch, r, &s) && op_holds(a.op, s.compare(a.s_lit));
+    int c;
+    if (compare_number(a, ch, r, &c)) return op_holds(a.op, c);
+    // NaN differs from every number; a null cell matches nothing.
+    double d;
+    return a.op == FilterAtom::Ne && array_value_as_double(ch, r, &d);
 }
 
 static const std::regex* regex_of(const FilterAtom& a) {
@@ -958,7 +1019,7 @@ bool bounds_comparable(const FilterAtom& a, const arrow::DataType& value_type) {
     const auto id = value_type.id();
     if (a.kind == FilterAtom::K_String)
         return id == arrow::Type::STRING || id == arrow::Type::LARGE_STRING;
-    if (a.kind == FilterAtom::K_Int || a.kind == FilterAtom::K_Double)
+    if (a.kind == FilterAtom::K_Int || a.kind == FilterAtom::K_UInt || a.kind == FilterAtom::K_Double)
         return arrow::is_integer(id) || arrow::is_floating(id) ||
                id == arrow::Type::DATE32 || id == arrow::Type::DATE64 ||
                id == arrow::Type::TIMESTAMP;
@@ -966,11 +1027,11 @@ bool bounds_comparable(const FilterAtom& a, const arrow::DataType& value_type) {
 }
 
 // True when no value in [min, max] satisfies the ordering / equality atom `a`.
-bool range_excludes(const FilterAtom& a, const arrow::Array& mm, bool col_float) {
+bool range_excludes(const FilterAtom& a, const arrow::Array& mm) {
     FilterAtom t = a;
     auto holds = [&](FilterAtom::Op op, int64_t row) {
         t.op = op;
-        return eval_cell(t, mm, row, col_float, nullptr);
+        return eval_cell(t, mm, row, nullptr);
     };
     switch (a.op) {
         case FilterAtom::Lt: return !holds(FilterAtom::Lt, 0);
@@ -1004,20 +1065,14 @@ bool atom_excludes(const FilterAtom& a, const arrow::Field& field, const ChunkBo
         if (arrow::is_floating(vt->id()) && array_value_as_double(*b.minmax, r, &d) && std::isnan(d))
             return false;
     }
-    // A uint64 past int64 compares as a double in eval_cell; keep to the
-    // range where both readings agree.
-    if (vt->id() == arrow::Type::UINT64) {
-        int64_t v;
-        if (!array_value_as_int64(*b.minmax, 1, &v)) return false;
-    }
-    const bool col_float = field.type()->id() == arrow::Type::FLOAT;
     if (a.op != FilterAtom::In) {
         if (!bounds_comparable(a, *vt)) return false;
-        return range_excludes(a, *b.minmax, col_float);
+        return range_excludes(a, *b.minmax);
     }
     // in (...): each member as an == atom, read as eval_cell reads the set: a
     // text column by the members' text, any other by their numbers
-    // (set_num: dates as their stored counts, float32 rounded).
+    // (set_num, set_int, set_uint: dates as their stored counts, float32
+    // rounded).
     const bool text = vt->id() == arrow::Type::STRING || vt->id() == arrow::Type::LARGE_STRING;
     FilterAtom eq;
     eq.col_idx = a.col_idx;
@@ -1026,18 +1081,24 @@ bool atom_excludes(const FilterAtom& a, const arrow::Field& field, const ChunkBo
         eq.kind = FilterAtom::K_String;
         for (const std::string& m : a.set_lits) {
             eq.s_lit = m;
-            if (!range_excludes(eq, *b.minmax, col_float)) return false;
+            if (!range_excludes(eq, *b.minmax)) return false;
         }
         return true;
     }
     if (!a.set_num) return false;
-    eq.kind = FilterAtom::K_Double;
-    if (!bounds_comparable(eq, *vt)) return false;
-    for (double v : *a.set_num) {
-        eq.f_lit = v;
-        if (!range_excludes(eq, *b.minmax, col_float)) return false;
-    }
-    return true;
+    auto all_excluded = [&](FilterAtom::Kind kind, const auto& members, auto set) {
+        eq.kind = kind;
+        if (!bounds_comparable(eq, *vt)) return false;
+        for (auto v : members) {
+            set(v);
+            if (!range_excludes(eq, *b.minmax)) return false;
+        }
+        return true;
+    };
+    if (arrow::is_floating(vt->id()))
+        return all_excluded(FilterAtom::K_Double, *a.set_num, [&](double v) { eq.f_lit = v; });
+    return all_excluded(FilterAtom::K_Int, *a.set_int, [&](int64_t v) { eq.i_lit = v; }) &&
+           all_excluded(FilterAtom::K_UInt, *a.set_uint, [&](uint64_t v) { eq.u_lit = v; });
 }
 
 bool pushdown_off() {
@@ -1089,18 +1150,16 @@ bool eval_atom(const arrow::Table& tbl, int64_t row, const FilterAtom& a,
     int64_t off = 0;
     const arrow::Array* ch = locate_cell(tbl, tcol, row, &off);
     if (!ch) return false;
-    return eval_cell(a, *ch, off, tbl.column(tcol)->type()->id() == arrow::Type::FLOAT,
-                     regex_of(a));
+    return eval_cell(a, *ch, off, regex_of(a));
 }
 
 namespace {
 
-// An atom bound to its column in one table: the column's position, whether
-// it is float32, and the compiled pattern of a Match / NotMatch atom.
+// An atom bound to its column in one table: the column's position and the
+// compiled pattern of a Match / NotMatch atom.
 struct BoundAtom {
     const FilterAtom* a;
     int tcol;
-    bool col_float;
     const std::regex* re;
 };
 
@@ -1111,8 +1170,7 @@ std::vector<std::vector<BoundAtom>> bind_filter(const arrow::Table& tbl, const F
         groups.emplace_back();
         for (const auto& a : clause) {
             const int tcol = filter_col_in_table(a, read_indices);
-            groups.back().push_back({&a, tcol,
-                tcol >= 0 && tbl.column(tcol)->type()->id() == arrow::Type::FLOAT, regex_of(a)});
+            groups.back().push_back({&a, tcol, regex_of(a)});
         }
     }
     return groups;
@@ -1140,7 +1198,7 @@ void for_each_match(const arrow::Table& tbl, const FilterExpr& expr,
                 bool all = true;
                 for (const auto& b : g) {
                     if (b.tcol < 0 ||
-                        !eval_cell(*b.a, *cols[(size_t)b.tcol], r, b.col_float, b.re)) {
+                        !eval_cell(*b.a, *cols[(size_t)b.tcol], r, b.re)) {
                         all = false;
                         break;
                     }
@@ -1511,7 +1569,7 @@ bool narrow_filter_by_values(const std::string& current, const arrow::Schema& sc
     const bool number = arrow::is_integer(id) || arrow::is_floating(id) ||
                         arrow::is_decimal(id) || id == arrow::Type::BOOL;
     const bool text = id == arrow::Type::STRING || id == arrow::Type::LARGE_STRING ||
-                      is_date_or_timestamp(*vt);
+                      id == arrow::Type::STRING_VIEW || is_date_or_timestamp(*vt);
     // The literals, each quoted on its own; nulls apart.
     bool has_null = false;
     std::vector<std::string> lits;

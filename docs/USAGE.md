@@ -540,9 +540,11 @@ Value-predicate filter. Grammar:
 | `has`, `lacks` | bit flags by name or number: `FLAG lacks UNMAP,SECONDARY,DUP` (samtools `-F 0x504`), `FLAG has PAIRED,READ1`, `FLAG lacks 0x904` |
 
 * Literals: integer, float, single- or double-quoted string; `true` /
-  `false` against a boolean column; a quoted date or time against a date /
-  timestamp column (`day >= "2024-01-01"`, `ts < "2024-06-15 12:30:00Z"`, a
-  zone offset converted to UTC).
+  `false` against a boolean column; a date or time against a date /
+  timestamp column (`day >= 2024-01-01`, `ts < "2024-06-15 12:30:00Z"`, a
+  zone offset converted to UTC; quotes are needed only around a space).
+* Integers compare exactly, over the whole int64 and uint64 range and
+  against a fraction (`n > 5.5`).
 * A literal compares in the column's kind. Against a text column a bare
   number is the text written: `CHROM == 1` matches the cell `1`; an
   ordering compares text and needs quotes (`CHROM > "1"`). Against a number
@@ -550,7 +552,13 @@ Value-predicate filter. Grammar:
   text is an error.
 * A column name with spaces or operator characters goes in backticks:
   `` `Sample ID` == "S1" ``, `` `End)` > 100 ``.
-* `AND` / `OR` case-insensitive.
+* `AND` / `OR` case-insensitive. One with no condition after it is an error.
+* A test the column's type has no answer for is an error, not an empty
+  result: `~`, `contains`, `startswith` and `endswith` on a column that is
+  not text, anything but `is null` on a list, struct or map, a value that is
+  not wholly a number (`1.5abc`, `0x10`) or a date, and such a member of
+  `in (…)`. In `in @file` such lines are skipped (a header line, say) unless
+  no line fits the column.
 * The word operators are operators only in *operator position*, so a
   column genuinely named `in`, `is` or `contains` stays filterable:
   `--filter 'is contains "x"'` works.

@@ -378,6 +378,38 @@ bool save_user_setting(const std::string& key, const std::string& value);
 const char* type_color(arrow::Type::type t);
 
 arrow::Type::type display_type(const arrow::Field& f);
+struct NumberLiteral {
+    enum Kind { Int, UInt, Double } kind = Int;   // UInt: past int64
+    int64_t  i = 0;
+    uint64_t u = 0;
+    double   d = 0;
+    double as_double() const { return kind == Int ? (double)i : kind == UInt ? (double)u : d; }
+};
+bool parse_number(std::string_view s, NumberLiteral* out);
+double half_to_double(uint16_t h);
+double round_to_half(double v);
+// Strings and binary of every layout: the types value_as_view reads.
+bool is_text_type(arrow::Type::type id);
+// A string or binary cell (dictionary-encoded or not) as a view into its
+// array; false for null or another type.
+bool value_as_view(const arrow::Array& ch, int64_t r, std::string_view* out);
+// The array and index that hold a cell's value: itself, or a dictionary's
+// entry. False when the cell is null.
+inline bool resolve_dict_cell(const arrow::Array& a, int64_t r,
+                       const arrow::Array** out_arr, int64_t* out_idx) {
+    const arrow::Array* arr = &a;
+    int64_t idx = r;
+    if (a.type_id() == arrow::Type::DICTIONARY) {
+        const auto& d = static_cast<const arrow::DictionaryArray&>(a);
+        if (d.IsNull(r)) return false;
+        arr = d.dictionary().get();
+        idx = d.GetValueIndex(r);
+    }
+    if (arr->IsNull(idx)) return false;
+    *out_arr = arr;
+    *out_idx = idx;
+    return true;
+}
 
 int effective_threads(const Config& cfg);
 

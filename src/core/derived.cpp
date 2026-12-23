@@ -99,6 +99,20 @@ parse_vcf_info_headers(const std::vector<std::string>& preamble) {
     }
     return out;
 }
+// A VCF Float: a number, or inf / infinity / nan in any case.
+static bool vcf_float(const std::string& s, double* out) {
+    NumberLiteral v;
+    if (parse_number(s, &v)) { *out = v.as_double(); return true; }
+    std::string t;
+    for (char c : s) t += (char)std::tolower((unsigned char)c);
+    const bool neg = !t.empty() && t[0] == '-';
+    if (neg || (!t.empty() && t[0] == '+')) t.erase(0, 1);
+    if (t == "nan") { *out = std::nan(""); return true; }
+    if (t != "inf" && t != "infinity") return false;
+    *out = neg ? -HUGE_VAL : HUGE_VAL;
+    return true;
+}
+
 // ── ExpandedSource: packed key=value column → real columns ───────────────────
 //
 // A decorator over another source. VCF INFO and GFF/GTF attributes carry the
@@ -148,15 +162,19 @@ class ExpandedSource : public TabularSource {
                     case arrow::Type::INT64:
                         if (!found || val.empty()) ARROW_RETURN_NOT_OK(ib.AppendNull());
                         else {
-                            try { ARROW_RETURN_NOT_OK(ib.Append(std::stoll(val))); }
-                            catch (...) { ARROW_RETURN_NOT_OK(ib.AppendNull()); }
+                            NumberLiteral v;
+                            if (!parse_number(val, &v) || v.kind != NumberLiteral::Int)
+                                ARROW_RETURN_NOT_OK(ib.AppendNull());
+                            else
+                                ARROW_RETURN_NOT_OK(ib.Append(v.i));
                         }
                         break;
                     case arrow::Type::DOUBLE:
                         if (!found || val.empty()) ARROW_RETURN_NOT_OK(db.AppendNull());
                         else {
-                            try { ARROW_RETURN_NOT_OK(db.Append(std::stod(val))); }
-                            catch (...) { ARROW_RETURN_NOT_OK(db.AppendNull()); }
+                            double d;
+                            if (!vcf_float(val, &d)) ARROW_RETURN_NOT_OK(db.AppendNull());
+                            else                     ARROW_RETURN_NOT_OK(db.Append(d));
                         }
                         break;
                     default:

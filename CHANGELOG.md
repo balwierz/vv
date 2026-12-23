@@ -16,6 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   reader cuts its input into blocks (`Expected N columns, got M`), and
   `--on-bad-row skip` / `null`, the viewer's default, no longer drops such
   rows or, in TSV, rows with a quoted tab.
+- `--filter` (and vvg's and the terminal viewer's filter): integers compare
+  exactly. Those past 2^53 matched their neighbours in `in (…)` and against a
+  fraction, and uint64 values past 2^63 could not be written. float16
+  columns can be filtered.
+- `--filter`: what cannot match is an error instead of 0 rows: a text
+  operator on a column that is not text, a comparison on a list, struct or
+  map, a value or `in (…)` member that is not wholly a number or date
+  (`1.5abc` was read as 1.5, `day > 2024-01-01` as 2024), and a trailing
+  `AND` / `OR`. An unquoted date is accepted; numbers below 2.2e-308 are.
+- `--expand INFO`: a value that only begins with a number (`12abc`) in an
+  Integer or Float field is null instead of that number.
 
 ## [1.39.0] - 2026-12-07
 

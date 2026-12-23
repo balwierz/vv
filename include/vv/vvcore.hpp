@@ -276,16 +276,22 @@ struct FilterAtom {
               StartsWith, EndsWith, In, NotIn, IsNull, NotNull,
               Has, Lacks } op = Eq;
     // K_None: the operator takes no literal (IsNull / NotNull).
-    enum Kind { K_Int, K_Double, K_String, K_None } kind = K_String;
+    // K_UInt: an integer past int64 (u_lit).
+    enum Kind { K_Int, K_Double, K_String, K_None, K_UInt } kind = K_String;
     int64_t  i_lit = 0;
+    uint64_t u_lit = 0;
     double   f_lit = 0.0;
     std::string s_lit;                    // literal, substring, or regex source
     std::vector<std::string> set_lits;    // In / NotIn members
-    // In / NotIn members hashed at parse time: as text, and the ones that
-    // parse as numbers (for a numeric column). Shared, so copying an atom is
-    // cheap even for a set read from a file (`col in @ids.txt`).
+    // In / NotIn members hashed at parse time: as text, or for a column of
+    // numbers as doubles (float and decimal cells) and exact integers (integer,
+    // date, timestamp and boolean cells; set_uint: past int64). Shared, so
+    // copying an atom is cheap even for a set read from a file
+    // (`col in @ids.txt`).
     std::shared_ptr<const std::unordered_set<std::string>> set_text;
     std::shared_ptr<const std::unordered_set<double>>      set_num;
+    std::shared_ptr<const std::unordered_set<int64_t>>     set_int;
+    std::shared_ptr<const std::unordered_set<uint64_t>>    set_uint;
 };
 struct FilterExpr {
     // OR of AND clauses; row matches iff some clause's atoms all match.
