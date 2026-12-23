@@ -416,7 +416,8 @@ set(VV_CORE_SOURCES
     src/output/reports.cpp    src/output/table.cpp      src/output/writers.cpp
     src/render/image.cpp      src/render/markdown.cpp
 )
-set(VV_CLI_SOURCES src/cli/main.cpp src/cli/args.cpp src/tui/tui.cpp)
+set(VV_CLI_SOURCES src/cli/main.cpp src/cli/args.cpp
+    src/tui/tui.cpp src/tui/terminal.cpp src/tui/json_tree.cpp)
 
 add_executable(vv ${VV_CLI_SOURCES} $<TARGET_OBJECTS:vvcore_obj>)
 

@@ -117,7 +117,9 @@ src/formats/         one file per reader family: parquet, lociss, delimited,
 src/output/          table (non-interactive table, schema footer), writers
                      (TSV/CSV/MD/Parquet/Arrow/JSON), reports (--describe, ...)
 src/render/          markdown, image (--heatmap, inline images)
-src/tui/tui.cpp      ncurses table viewer and JSON tree (CLI only)
+src/tui/             ncurses viewers (CLI only): tui (table viewer: one TabState per
+                     tab, tab_ the one on screen), json_tree, terminal (session,
+                     signals around reads, colour pairs, line editing)
 src/cli/             args (registry, --help, parse_args), main()
 ```
 
