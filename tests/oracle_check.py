@@ -450,6 +450,104 @@ def exports_round_trip(rng):
         assert (float(g[0]) if g[0] else None) == w[0], (g, w)
 
 
+@case(needs=("sqlite3",))
+def sqlite_values_as_stored(rng):
+    """Columns hold what was stored, whatever type they were declared with."""
+    import sqlite3
+    db = path("t.sqlite")
+    c = sqlite3.connect(db)
+    c.execute("CREATE TABLE t(i INTEGER, x INT, n NUMERIC, d DATE, u, big DECIMAL, z TEXT)")
+    c.executemany("INSERT INTO t VALUES (?,?,?,?,?,?,?)", [
+        (1, "abc", 2, "2024-01-02", "a", 9007199254740993, "p"), (2, 1.25, 2.5, None, "b", 0.5, "q"),
+        (3, 7, 9, "2024-01-03", None, None, "007")])
+    generated = sqlite3.sqlite_version_info >= (3, 31)
+    if generated:
+        c.execute("CREATE TABLE g(i INTEGER, twice INT GENERATED ALWAYS AS (i * 2), z TEXT)")
+        c.execute("INSERT INTO g(i, z) VALUES (4, 'end')")
+    c.execute("CREATE TABLE late(v INTEGER)")
+    c.executemany("INSERT INTO late VALUES (?)", [(k,) for k in range(100001)] + [("text",)])
+    c.commit()
+    c.close()
+    same(rows_of(ok("--tab", "t", "--tsv", "--no-header", db)),
+         [["1", "abc", "2", "2024-01-02", "a", "9007199254740993", "p"],
+          ["2", "1.25", "2.5", "", "b", "0.5", "q"], ["3", "7", "9", "2024-01-03", "", "", "007"]], "table t")
+    same(ok("--tab", "t", "--filter", "n > 2 AND i < 3", "--count", db).strip(), "1", "a NUMERIC column is a number")
+    if generated:
+        same(rows_of(ok("--tab", "g", "--tsv", db)), [["i", "twice", "z"], ["4", "8", "end"]], "generated column")
+    rc, _out, err = run("--tab", "late", "--tsv", db)
+    assert rc == 1 and "row 100002" in err and "'text'" in err, "late text: exit %d %r" % (rc, err)
+    same(ok("--tab", "late", "--count", db).strip(), "100002", "--count")
+
+
+@case(needs=("samtools",))
+def pileup_indels_match_samtools(rng):
+    """Insertions beside deletions, pads and skips, both strands."""
+    import re
+    cigars = ["10M2D3I10M", "10M3I2D10M", "10M3I10M", "10M2D10M", "5S10M2I3D5M4S", "10M1P2I10M", "10M2I1P1I10M",
+              "8M2D8M2I2D6M", "10M3N10M", "20M"]
+    reads = []
+    for i in range(120):
+        c = rng.choice(cigars)
+        n = sum(int(k) for k, op in re.findall(r"(\d+)([MIDNSP])", c) if op in "MIS")
+        reads.append((rng.randint(1, 200), i, "\t".join(
+            ["r%d" % i, str(rng.choice([0, 16])), "1", "%d", "60", c, "*", "0", "0",
+             "".join(rng.choice("ACGT") for _ in range(n)), "I" * n])))
+    reads.sort()
+    with open(path("i.sam"), "w") as f:
+        f.write("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:1\tLN:300\n")
+        f.writelines(line % pos + "\n" for pos, _i, line in reads)
+    with open(path("i.fa"), "w") as f:
+        f.write(">1\n" + "".join(rng.choice("ACGT") for _ in range(300)) + "\n")
+    subprocess.run(["samtools", "view", "-b", "-o", path("i.bam"), path("i.sam")], check=True)
+    subprocess.run(["samtools", "index", path("i.bam")], check=True)
+    subprocess.run(["samtools", "faidx", path("i.fa")], check=True)
+    for ref in ([], ["-f", path("i.fa")]):
+        want = subprocess.run(["samtools", "mpileup", "-B", "-Q", "0", *ref, path("i.bam")], check=True,
+                              capture_output=True, text=True).stdout.splitlines()
+        got = ok("--pileup", "--min-bq", "0", *ref, "--tsv", "--no-header", path("i.bam")).splitlines()
+        same([g.split("\t")[:5] for g in got], [w.split("\t")[:5] for w in want], "mpileup %s" % " ".join(ref))
+
+
+@case()
+def files_without_records(rng):
+    """A header and no records is an empty table; so is an empty BED."""
+    vcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"
+    for name, text, cols in (
+            ("n.vcf", vcf + "\n", 8), ("ns.vcf", vcf + "\tFORMAT\tS1\n", 10),
+            ("n.sam", "@HD\tVN:1.6\n@SQ\tSN:1\tLN:9\n", 11), ("n.gff3", "##gff-version 3\n", 9),
+            ("n.gtf", "#!genome-build x\n", 9), ("n.bed", "track name=x\n# none\n", 3), ("e.bed", "", 3),
+            ("n.mtx", "%%MatrixMarket matrix coordinate integer general\n3 2 0\n", 3),
+            ("p.mtx", "%%MatrixMarket matrix coordinate pattern general\n3 2 0\n", 2)):
+        with open(path(name), "w") as f:
+            f.write(text)
+        got = ok("--tsv", path(name))
+        same([len(r) for r in rows_of(got)], [cols], name)
+        same(ok("--count", path(name)).strip(), "0", name + " --count")
+        ok("-n", "3", path(name))
+    with open(path("short.mtx"), "w") as f:
+        f.write("%%MatrixMarket matrix coordinate integer general\n3 2 4\n")
+    assert run("--tsv", path("short.mtx"))[0] == 1, "a .mtx missing its entries is an error"
+
+
+@case()
+def bed_lines_that_are_no_records(rng):
+    """`#`, track and browser lines anywhere in a BED, small and in blocks."""
+    notes = ["#mid", "# a comment\twith tab", "track name=b", "track", "browser position chr1:1-2", "track\tx=1"]
+    for name, n, pad in (("s.bed", 40, 1), ("l.bed", 9000, 2400)):
+        recs = [["track1" if i % 7 == 0 else "chr%d" % (i % 5), str(i), str(i + 9),
+                 "n%d" % i + "x" * rng.randint(1, pad)] for i in range(n)]
+        with open(path(name), "w") as f:
+            f.write("track name=a\n")
+            for i, r in enumerate(recs):
+                if rng.random() < 0.05:
+                    f.write(rng.choice(notes) + "\n")
+                f.write("\t".join(r) + "\n")
+            f.write("#last")
+        for threads in ("1", "4"):
+            same(rows_of(ok("-@", threads, "--tsv", "--no-header", path(name))), recs, name + " -@" + threads)
+        same(rows_of(ok("--on-bad-row", "skip", "--tsv", "--no-header", path(name))), recs, name + " --on-bad-row")
+
+
 def available(name):
     """A Python module or a program."""
     import importlib.util

@@ -86,8 +86,31 @@ bool is_dense_matrix_s4(const Value* v) {      // dgeMatrix and friends
     if (!v || v->type != rser::S4SXP || is_sparse_matrix(v)) return false;
     int64_t nr, nc;
     const Value* x = slot(v, "x");
-    return dims2(slot(v, "Dim"), &nr, &nc) && x && x->is_atomic() && x->length() == nr * nc;
+    if (!dims2(slot(v, "Dim"), &nr, &nc) || !x || !x->is_atomic()) return false;
+    // A packed matrix (dspMatrix, dtpMatrix) stores one triangle.
+    return x->length() == nr * nc || (nr == nc && slot(v, "uplo") && x->length() == nr * (nr + 1) / 2);
 }
+
+// The Matrix package stores one triangle of a symmetric matrix (its `uplo`
+// slot: "U" or "L"; the other one mirrors it) and of a triangular matrix (one
+// with a `diag` slot too; the other one is 0, and with diag "U" the diagonal
+// is 1 and not stored).
+struct Triangle {
+    bool one = false, upper = true;    // one: a single triangle is stored
+    bool symmetric = false, unit = false;
+    static bool letter(const Value* v, const char* c) {
+        return v && v->type == rser::STRSXP && v->strs.size() == 1 && v->strs[0] && *v->strs[0] == c;
+    }
+    explicit Triangle(const Value* v) {
+        int64_t nr = 0, nc = 0;
+        const Value* uplo = slot(v, "uplo");
+        if (!uplo || !dims2(slot(v, "Dim"), &nr, &nc) || nr != nc) return;
+        one = true;
+        upper = !letter(uplo, "L");
+        symmetric = !slot(v, "diag");
+        unit = letter(slot(v, "diag"), "U");
+    }
+};
 bool is_dframe(const Value* v) {
     return v && v->type == rser::S4SXP && slot(v, "listData") && slot(v, "nrows") &&
            (v->inherits("DFrame") || v->inherits("DataFrame"));
@@ -358,11 +381,46 @@ struct Tab {
 
 struct State {
     rser::File file;
+    mutable std::mutex full_mu;
+    mutable std::map<const Value*, std::unique_ptr<Value>> full;   // dense_values
     std::vector<Tab> tabs;
     std::string path;
     bool rds = true, matrix_long = false;
     size_t skipped_tabs = 0;
 };
+
+// Every value, column by column, of a dense Matrix-package matrix: its `x`, or
+// for one that stores a triangle the whole square made from it.
+const Value* dense_values(const State& st, const Value* v) {
+    const Value* x = slot(v, "x");
+    const Triangle t(v);
+    int64_t n = 0, nc = 0;
+    if (!t.one || !x || !dims2(slot(v, "Dim"), &n, &nc) || (x->ints.empty() && x->reals.empty())) return x;
+    const bool packed = n > 1 && x->length() != n * n;
+    std::lock_guard<std::mutex> g(st.full_mu);
+    auto& own = st.full[v];
+    if (own) return own.get();
+    own = std::make_unique<Value>();
+    own->type = x->type;
+    auto fill = [&](const auto& from, auto& to) {
+        to.assign((size_t)(n * n), 0);
+        for (int64_t c = 0; c < n; ++c)
+            for (int64_t r = 0; r < n; ++r) {
+                int64_t a = r, b = c;                         // the stored cell of (r, c)
+                if (r != c && t.upper != (r < c)) {
+                    if (!t.symmetric) continue;
+                    std::swap(a, b);
+                }
+                const int64_t k = !packed ? b * n + a
+                                : t.upper ? a + b * (b + 1) / 2
+                                          : a + b * (2 * n - b - 1) / 2;
+                to[(size_t)(c * n + r)] = r == c && t.unit ? 1 : from[(size_t)k];
+            }
+    };
+    if (!x->reals.empty()) fill(x->reals, own->reals);
+    else                   fill(x->ints, own->ints);
+    return own.get();
+}
 
 // Build a data frame / DFrame table: columns of `cols` (named by `names`),
 // `rows` rows, row names as an index column.
@@ -440,19 +498,21 @@ arrow::Result<std::shared_ptr<arrow::Table>> matrix_table(const Value* x, int64_
     return arrow::Table::Make(arrow::schema(fields), arrays, nr);
 }
 
-// A Matrix-package sparse matrix: its stored entries, whichever layout.
+// A Matrix-package sparse matrix: its entries, whichever layout, with those a
+// symmetric or unit triangular matrix leaves out (Triangle).
 struct Sparse {
     char layout = 'C';                 // C (i, p), R (j, p), T (i, j)
     int64_t nr = 0, nc = 0;
     const Value *i = nullptr, *j = nullptr, *p = nullptr, *x = nullptr;
     std::string cls;
     bool logical = false;              // l*/n* kinds: TRUE / pattern
+    bool symmetric = false, unit = false;
     int64_t nnz() const {
         const Value* idx = layout == 'R' ? j : i;
         return idx ? (int64_t)idx->ints.size() : 0;
     }
     double value(int64_t k) const {
-        if (!x) return 1.0;                                   // pattern matrix
+        if (!x || k < 0) return 1.0;                          // pattern matrix; unit diagonal
         if (x->type == rser::REALSXP) return (size_t)k < x->reals.size() ? x->reals[(size_t)k] : NAN;
         if (x->type == rser::LGLSXP || x->type == rser::INTSXP) {
             if ((size_t)k >= x->ints.size()) return NAN;
@@ -472,35 +532,37 @@ struct Sparse {
         if (s->x && !s->x->is_atomic()) s->x = nullptr;
         auto k = v->klass();
         s->cls = k.empty() ? "sparse matrix" : k[0];
+        const Triangle t(v);
+        s->symmetric = t.one && t.symmetric;
+        s->unit = t.unit;
         s->logical = !s->cls.empty() && (s->cls[0] == 'l' || s->cls[0] == 'n');
         return true;
     }
-    // Visit stored entries (row, col, index into x), skipping out-of-range
-    // indices (the file is untrusted). `f` returns false to stop.
-    template <typename F> void each(F f, int64_t max_row = INT64_MAX, int64_t max_col = INT64_MAX) const {
+    // Visit the entries (row, col, index into x), skipping out-of-range indices
+    // (the file is untrusted).
+    template <typename F> void each(F f) const {
+        auto entry = [&](int64_t r, int64_t c, int64_t k) {
+            if (r < 0 || r >= nr || c < 0 || c >= nc || (unit && r == c)) return;
+            f(r, c, k);
+            if (symmetric && r != c) f(c, r, k);
+        };
         if (layout == 'T') {
             const size_t n = std::min(i->ints.size(), j->ints.size());
-            for (size_t k = 0; k < n; ++k) {
-                const int64_t r = i->ints[k], c = j->ints[k];
-                if (r < 0 || r >= nr || c < 0 || c >= nc || r >= max_row || c >= max_col) continue;
-                if (!f(r, c, (int64_t)k)) return;
-            }
-            return;
-        }
-        const Value* idx = layout == 'C' ? i : j;
-        const int64_t outer = layout == 'C' ? nc : nr, outer_max = layout == 'C' ? max_col : max_row;
-        const int64_t inner_n = layout == 'C' ? nr : nc, inner_max = layout == 'C' ? max_row : max_col;
-        const int64_t nidx = (int64_t)idx->ints.size();
-        for (int64_t o = 0; o < outer && o < outer_max && o + 1 < (int64_t)p->ints.size(); ++o) {
-            const int64_t lo = std::clamp<int64_t>(p->ints[(size_t)o], 0, nidx);
-            const int64_t hi = std::clamp<int64_t>(p->ints[(size_t)o + 1], lo, nidx);
-            for (int64_t k = lo; k < hi; ++k) {
-                const int64_t in = idx->ints[(size_t)k];
-                if (in < 0 || in >= inner_n) continue;
-                if (in >= inner_max) break;                   // sorted within a column / row
-                if (!f(layout == 'C' ? in : o, layout == 'C' ? o : in, k)) return;
+            for (size_t k = 0; k < n; ++k) entry(i->ints[k], j->ints[k], (int64_t)k);
+        } else {
+            const Value* idx = layout == 'C' ? i : j;
+            const int64_t outer = layout == 'C' ? nc : nr, nidx = (int64_t)idx->ints.size();
+            for (int64_t o = 0; o < outer && o + 1 < (int64_t)p->ints.size(); ++o) {
+                const int64_t lo = std::clamp<int64_t>(p->ints[(size_t)o], 0, nidx);
+                const int64_t hi = std::clamp<int64_t>(p->ints[(size_t)o + 1], lo, nidx);
+                for (int64_t k = lo; k < hi; ++k) {
+                    const int64_t in = idx->ints[(size_t)k];
+                    if (layout == 'C') entry(in, o, k); else entry(o, in, k);
+                }
             }
         }
+        if (unit)
+            for (int64_t d = 0; d < nr; ++d) f(d, d, (int64_t)-1);
     }
 };
 
@@ -536,7 +598,7 @@ arrow::Result<std::shared_ptr<arrow::Table>> build(const State& st, const Tab& t
             break;
         }
         case Tab::Matrix: case Tab::Dense4: {
-            const Value* x = t.kind == Tab::Matrix ? v : slot(v, "x");
+            const Value* x = t.kind == Tab::Matrix ? v : dense_values(st, v);
             int64_t nr = 0, nc = 0;
             dims2(t.kind == Tab::Matrix ? v->attr("dim") : slot(v, "Dim"), &nr, &nc);
             std::vector<std::string> rn = t.row_names, cn = t.col_names;
@@ -1022,8 +1084,14 @@ public:
         // is untrusted, so out-of-range entries are dropped here.
         s_.each([&](int64_t r, int64_t c, int64_t k) {
             ent_.push_back({(int32_t)r, (int32_t)c, k});
-            return true;
         });
+        // Entries added to the stored ones go to their places in the order of
+        // the layout: by column, or by row for a row-compressed matrix.
+        if (s_.symmetric || s_.unit)
+            std::stable_sort(ent_.begin(), ent_.end(), [&](const Ent& a, const Ent& b) {
+                return s_.layout == 'R' ? std::tie(a.r, a.c) < std::tie(b.r, b.c)
+                                        : std::tie(a.c, a.r) < std::tie(b.c, b.r);
+            });
         auto dict = [](const std::vector<std::string>& v) {
             arrow::StringBuilder b;
             ARROW_UNUSED(b.AppendValues(v));
@@ -1094,7 +1162,7 @@ public:
     std::string tab_label() const override { return st_->tabs[idx_].label; }
     std::string footer() const override {
         return std::string("Format: R ") + (st_->rds ? ".rds" : ".RData") + "  |  " + s_.cls + " " +
-               shape(s_.nr, s_.nc) + ", one row per stored value";
+               shape(s_.nr, s_.nc) + (s_.symmetric || s_.unit ? ", one row per nonzero value" : ", one row per stored value");
     }
     arrow::Status read_status() const override {
         return ok_ ? arrow::Status::OK() : arrow::Status::IOError("not a sparse matrix");
@@ -1130,17 +1198,16 @@ public:
             if (ok_) {
                 // CSR index over the stored entries: row → (col, k), in row order.
                 row_ptr_.assign((size_t)nr_ + 1, 0);
-                s_.each([&](int64_t r, int64_t, int64_t) { ++row_ptr_[(size_t)r + 1]; return true; });
+                s_.each([&](int64_t r, int64_t, int64_t) { ++row_ptr_[(size_t)r + 1]; });
                 for (size_t r = 1; r < row_ptr_.size(); ++r) row_ptr_[r] += row_ptr_[r - 1];
                 ent_.resize((size_t)row_ptr_.back());
                 std::vector<int64_t> fill(row_ptr_.begin(), row_ptr_.end() - 1);
                 s_.each([&](int64_t r, int64_t c, int64_t k) {
                     ent_[(size_t)fill[(size_t)r]++] = {(int32_t)c, k};
-                    return true;
                 });
             }
         } else {
-            x_ = t.kind == Tab::Matrix ? t.v : slot(t.v, "x");
+            x_ = t.kind == Tab::Matrix ? t.v : dense_values(*st_, t.v);
             ok_ = dims2(t.kind == Tab::Matrix ? t.v->attr("dim") : slot(t.v, "Dim"), &nr_, &nc_) && x_;
             if (rn_.empty() && cn_.empty())
                 dimnames(t.kind == Tab::Matrix ? t.v->attr("dimnames") : slot(t.v, "Dimnames"), &rn_, &cn_);

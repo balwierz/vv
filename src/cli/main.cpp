@@ -665,6 +665,10 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
                 report(cfg.path, perr);
                 return 1;
             }
+        if (!mode.empty() && src->has_slices())
+            std::fprintf(stderr, "vv: %s: '%s' has more than two axes; %s reads its first slice "
+                                 "along the leading axis only\n",
+                         cfg.path.c_str(), src->tab_label().c_str(), mode.c_str());
     }
 
     // --list-columns: one name per line — the shape a shell completion or an

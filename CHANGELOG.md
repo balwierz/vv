@@ -41,6 +41,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   genes tab use every row; they used the first 1,000, so files that differed
   further down were reported as the same. `-n` above 1,000 shows that many
   rows, `-n 0` all.
+- **R matrices stored as one triangle.** A symmetric `Matrix` object showed
+  zeros in the half that is not stored, a unit-triangular one showed zeros on
+  its diagonal, and packed matrices were not shown. All of them read as R
+  prints them, also with `--matrix long`.
+- **SQLite columns take their type from the values they hold.** Text in a
+  column declared `INT` read as 0 and 3.5 as 3; both are kept now (the type is
+  that of the first 100,000 rows; a later value that does not fit is an error
+  naming the row). `NUMERIC` / `DECIMAL` columns that hold numbers are numbers,
+  and undeclared columns that hold text are text. Generated columns are shown;
+  before, they shifted the columns after them.
+- **`--pileup`: insertions next to a deletion.** The inserted bases after a
+  deletion were read one base too far, and a deletion right after an insertion
+  was left out. The output matches `samtools mpileup`.
+- **Files with a header and no records** (VCF, SAM, GFF / GTF, `.mtx`, BED) are
+  empty tables; they were an error.
+- **BED: `#`, `track` and `browser` lines anywhere** in the file are skipped;
+  in the middle they were an error or became records.
+- An export of a NumPy array with three or more axes says on stderr that it
+  holds the first slice only.
 
 ## [1.39.0] - 2026-12-07
 

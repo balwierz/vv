@@ -60,7 +60,7 @@ std::vector<std::string> strip_bed_preamble(
             return line.size() >= n && line.compare(0, n, p, n) == 0 &&
                    (line.size() == n || line[n] == ' ' || line[n] == '\t');
         };
-        if (has_prefix("track", 5) || has_prefix("browser", 7)) {
+        if (has_prefix("track", 5) || has_prefix("browser", 7) || (!line.empty() && line[0] == '#')) {
             headers.push_back(line);
             if (!ok) break;
         } else {

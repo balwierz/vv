@@ -11,24 +11,18 @@
 // expand into one tab per table via SqliteSource::open_sibling_tables()
 // which shares the underlying sqlite3 handle through a shared_ptr.
 //
-// Type-affinity mapping follows the SQLite documentation's substring
-// rules (https://sqlite.org/datatype3.html#determination_of_column_affinity):
+// A column's type is that of the values its first 100,000 rows hold
+// (sqlite_column_type): integers, integers and reals (double), any text
+// (string) or any blob (binary). A later value that does not fit is an error.
+// A column of nulls takes its declared type, by the SQLite documentation's
+// substring rules (https://sqlite.org/datatype3.html#determination_of_column_affinity):
 //   contains "INT"               → int64
 //   contains CHAR/CLOB/TEXT      → string
 //   contains BLOB / blank        → binary
 //   contains REAL/FLOA/DOUB      → double
 //   anything else (NUMERIC, …)   → string
-// Column accessors (sqlite3_column_int64 / _double / _text / _blob)
-// gracefully convert at read time, so a declared-INT column that
-// actually holds a string still produces a sensible integer (or 0).
-//
-// The "anything else" bucket (NUMERIC affinity) covers NUMERIC, DECIMAL,
-// DATE, DATETIME, TIMESTAMP, BOOLEAN, … — declarations that may legitimately
-// store text (ISO dates), 64-bit integers beyond a double's 2^53 exact range,
-// or booleans. Reading those through sqlite3_column_double silently corrupts
-// them ('2026-06-10' → 2026.0; a big id rounded). SQLite is dynamically typed
-// and such a column can hold mixed storage classes, so the only lossless fixed
-// Arrow type is string: sqlite3_column_text renders each value faithfully.
+// Reals beside integers beyond a double's 2^53 exact range are read as text,
+// which keeps both.
 
 static arrow::Type::type sqlite_type_to_arrow(const std::string& declared) {
     std::string u = declared;
@@ -41,8 +35,27 @@ static arrow::Type::type sqlite_type_to_arrow(const std::string& declared) {
     if (u.find("REAL") != std::string::npos
      || u.find("FLOA") != std::string::npos
      || u.find("DOUB") != std::string::npos) return arrow::Type::DOUBLE;
-    return arrow::Type::STRING;   // NUMERIC affinity — preserve verbatim
+    return arrow::Type::STRING;   // NUMERIC affinity
 }
+
+// A column's type from the values it holds: SQLite lets any column hold any
+// value, whatever type it was declared with. `kinds` is what the first
+// kSampleRows rows hold.
+struct ValueKinds {
+    bool integer = false, real = false, text = false, blob = false;
+    bool big = false;                 // an integer a double cannot hold
+};
+constexpr int64_t kExactInDouble = (int64_t)1 << 53;
+
+static arrow::Type::type sqlite_column_type(const ValueKinds& k, const std::string& declared) {
+    if (k.blob) return arrow::Type::BINARY;
+    if (k.text) return arrow::Type::STRING;
+    const arrow::Type::type said = sqlite_type_to_arrow(declared);
+    if (k.real) return k.big ? arrow::Type::STRING : arrow::Type::DOUBLE;
+    if (k.integer) return arrow::Type::INT64;
+    return said;                      // no value seen
+}
+
 // Type id -> Arrow type, for the three places that carry a type id around
 // instead of a DataType: the SQLite column mapper, the NumPy dtype mapper and
 // ExpandedSource's declared-key schema.
@@ -103,6 +116,21 @@ class SqliteSource : public TabularSource {
     mutable sqlite3_stmt*                    stmt_       = nullptr;
 
     static constexpr int BATCH_SIZE = 4096;
+    static constexpr int64_t kSampleRows = 100000;
+
+    // The value in column `i` of the current row cannot be held by the type
+    // the first rows gave the column.
+    arrow::Status misfit(int i, int64_t row) const {
+        std::string v = sqlite3_column_type(stmt_, i) == SQLITE_BLOB
+                            ? "a blob" : "'" + std::string(reinterpret_cast<const char*>(
+                                                   sqlite3_column_text(stmt_, i))) + "'";
+        if (v.size() > 60) v = v.substr(0, 56) + "...'";
+        all_read_ = true;
+        return read_status_ = arrow::Status::Invalid(
+            "SQLite table '", table_, "', row ", row, ", column '", schema_->field(i)->name(),
+            "': ", v, " does not fit ", schema_->field(i)->type()->ToString(),
+            ", the type of the column's first ", kSampleRows, " rows");
+    }
 
     static std::shared_ptr<arrow::ArrayBuilder> make_builder(arrow::Type::type t) {
         switch (t) {
@@ -133,17 +161,23 @@ class SqliteSource : public TabularSource {
                 return read_status_;
             }
             for (int i = 0; i < (int)col_types_.size(); ++i) {
-                if (sqlite3_column_type(stmt_, i) == SQLITE_NULL) {
+                const int held = sqlite3_column_type(stmt_, i);
+                if (held == SQLITE_NULL) {
                     ARROW_RETURN_NOT_OK(builders[i]->AppendNull());
                     continue;
                 }
                 switch (col_types_[i]) {
                     case arrow::Type::INT64: {
+                        if (held != SQLITE_INTEGER) return misfit(i, rows_so_far_ + count + 1);
                         auto b = static_cast<arrow::Int64Builder*>(builders[i].get());
                         ARROW_RETURN_NOT_OK(b->Append(sqlite3_column_int64(stmt_, i)));
                         break;
                     }
                     case arrow::Type::DOUBLE: {
+                        const int64_t whole = held == SQLITE_INTEGER ? sqlite3_column_int64(stmt_, i) : 0;
+                        if ((held != SQLITE_FLOAT && held != SQLITE_INTEGER) ||
+                            whole > kExactInDouble || whole < -kExactInDouble)
+                            return misfit(i, rows_so_far_ + count + 1);
                         auto b = static_cast<arrow::DoubleBuilder*>(builders[i].get());
                         ARROW_RETURN_NOT_OK(b->Append(sqlite3_column_double(stmt_, i)));
                         break;
@@ -193,9 +227,37 @@ class SqliteSource : public TabularSource {
         self->db_    = db;
         self->sibling_tables_ = siblings;
 
-        // Schema from PRAGMA table_info. Quote the table name (escaping embedded
-        // quotes) in case it contains spaces or special chars.
-        std::string q = "PRAGMA table_info(" + sqlite_quote_ident(table) + ")";
+        // The types the first rows hold.
+        const std::string sq = "SELECT * FROM " + sqlite_quote_ident(table);
+        std::vector<ValueKinds> kinds;
+        {
+            sqlite3_stmt* st = nullptr;
+            const std::string head = sq + " LIMIT " + std::to_string(kSampleRows);
+            if (sqlite3_prepare_v2(db.get(), head.c_str(), -1, &st, nullptr) != SQLITE_OK)
+                return std::string("SQLite prepare failed: ") + sqlite3_errmsg(db.get());
+            kinds.resize((size_t)sqlite3_column_count(st));
+            while (sqlite3_step(st) == SQLITE_ROW)
+                for (size_t i = 0; i < kinds.size(); ++i)
+                    switch (sqlite3_column_type(st, (int)i)) {
+                        case SQLITE_INTEGER: {
+                            const int64_t v = sqlite3_column_int64(st, (int)i);
+                            kinds[i].integer = true;
+                            kinds[i].big = kinds[i].big || v > kExactInDouble || v < -kExactInDouble;
+                            break;
+                        }
+                        case SQLITE_FLOAT: kinds[i].real = true; break;
+                        case SQLITE_TEXT:  kinds[i].text = true; break;
+                        case SQLITE_BLOB:  kinds[i].blob = true; break;
+                        default: break;
+                    }
+            sqlite3_finalize(st);
+        }
+
+        // Names and declared types from PRAGMA table_xinfo, which has the
+        // generated columns too (table_info leaves them out, SELECT * does
+        // not). Quote the table name (escaping embedded quotes) in case it
+        // contains spaces or special chars.
+        std::string q = "PRAGMA table_xinfo(" + sqlite_quote_ident(table) + ")";
         sqlite3_stmt* st = nullptr;
         if (sqlite3_prepare_v2(db.get(), q.c_str(), -1, &st, nullptr) != SQLITE_OK) {
             return std::string("SQLite prepare failed: ") + sqlite3_errmsg(db.get());
@@ -205,7 +267,10 @@ class SqliteSource : public TabularSource {
             const char* name = (const char*)sqlite3_column_text(st, 1);
             const char* type = (const char*)sqlite3_column_text(st, 2);
             int notnull      = sqlite3_column_int(st, 3);
-            auto at = sqlite_type_to_arrow(type ? type : "");
+            if (sqlite3_column_int(st, 6) == 1) continue;     // a virtual table's hidden column
+            const size_t at_col = fields.size();
+            auto at = sqlite_column_type(at_col < kinds.size() ? kinds[at_col] : ValueKinds{},
+                                         type ? type : "");
             fields.push_back(arrow::field(name ? name : "",
                                           arrow_type_for_id(at), notnull == 0));
             self->col_types_.push_back(at);
@@ -213,6 +278,8 @@ class SqliteSource : public TabularSource {
         sqlite3_finalize(st);
         if (fields.empty())
             return "SQLite table '" + table + "' has no columns (or doesn't exist)";
+        if (fields.size() != kinds.size())
+            return "SQLite table '" + table + "': its column list does not match its rows";
         self->schema_ = arrow::schema(fields);
 
         // Total row count is computed lazily (see total_rows()) — a COUNT(*) is
@@ -220,7 +287,6 @@ class SqliteSource : public TabularSource {
         // never asks for the total.
 
         // Prepare the streaming SELECT and read the first batch.
-        std::string sq = "SELECT * FROM " + sqlite_quote_ident(table);
         if (sqlite3_prepare_v2(db.get(), sq.c_str(), -1, &self->stmt_, nullptr) != SQLITE_OK)
             return std::string("SQLite prepare failed: ") + sqlite3_errmsg(db.get());
 

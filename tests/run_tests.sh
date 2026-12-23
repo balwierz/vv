@@ -1793,6 +1793,21 @@ assert_eq_file_inline "rds_sparse_select_last" \
     "$("$VV" --tab wide --tsv "$SP" | awk -F'\t' 'NR == 1 || $251 != 0 { print $1 "\t" $251 }' | tr '\t\n' ',;')"
 assert_eq_file_inline "rds_sparse_full_export" "$("$VV" --tab wide --tsv "$SP" | wc -l | tr -d ' ')x$("$VV" --tab wide --tsv "$SP" | head -1 | tr '\t' '\n' | wc -l | tr -d ' ')" "1201x251"
 assert_eq_file_inline "rds_sparse_long_count" "$("$VV" --tab wide --matrix long --count "$SP")" "3000"
+# Matrices stored as one triangle, or without their unit diagonal.
+TR="$DATA/tiny.triangles.RData"
+for t in dsC_U dsC_L dsR dsT dsy dsp; do
+    assert_eq_file_inline "rdata_symmetric_$t" "$("$VV" --tab "$t" --tsv --no-header "$TR" | tr '\t\n' ',;')" \
+        "4,1,0,2;1,5,3,0;0,3,6,0;2,0,0,7;"
+done
+assert_eq_file_inline "rdata_packed_triangle" "$("$VV" --tab dtp --tsv --no-header "$TR" | tr '\t\n' ',;')" \
+    "4,1,0,2;0,5,3,0;0,0,6,0;0,0,0,7;"
+for t in dtC dtT; do
+    assert_eq_file_inline "rdata_unit_diagonal_$t" "$("$VV" --tab "$t" --tsv --no-header "$TR" | tr '\t\n' ',;')" \
+        "1,8,0,0;0,1,0,9;0,0,1,0;0,0,0,1;"
+done
+assert_eq_file_inline "rdata_symmetric_long" "$("$VV" --tab dsC_L --matrix long --tsv --no-header "$TR" | tr '\t\n' ',;')" \
+    "1,1,4;2,1,1;4,1,2;1,2,1;2,2,5;3,2,3;2,3,3;3,3,6;1,4,2;4,4,7;"
+assert_eq_file_inline "rdata_unit_long_count" "$("$VV" --tab dtC --matrix long --count "$TR")" "6"
 assert_eq_file_inline "rdata_list_prefix" "$("$VV" --tab 'lst$df' --tsv --no-header "$SP" | tr '\n' ' ')" "1 2 "
 # Seurat v5: layers named from the assay's cell / feature maps; reductions; graphs.
 SO="$DATA/tiny.seurat.rds"
@@ -5324,9 +5339,12 @@ PYEOF
                 "$("$VV" --tab "$K" --tsv --no-header "$TMP/npzpaths_$KIND.npz" | md5sum)" "$WANT"
         done
         assert_eq_file_inline "npz_member_deflated_select_$K" \
-            "$("$VV" --tab "$K" --select 1-2 --tail 3 --tsv --no-header "$TMP/npzpaths_deflated.npz" 2>&1)" \
-            "$("$VV" --select 1-2 --tail 3 --tsv --no-header "$TMP/npzpaths_$K.npy" 2>&1)"
+            "$("$VV" --tab "$K" --select 1-2 --tail 3 --tsv --no-header "$TMP/npzpaths_deflated.npz" 2>/dev/null)" \
+            "$("$VV" --select 1-2 --tail 3 --tsv --no-header "$TMP/npzpaths_$K.npy" 2>/dev/null)"
     done
+    assert_contains "npy_export_names_its_slice" "$("$VV" --tsv "$TMP/npzpaths_t3.npy" 2>&1 >/dev/null)" \
+        "reads its first slice"
+    assert_eq_file_inline "npy_export_of_two_axes_is_quiet" "$("$VV" --tsv "$TMP/npzpaths_c2.npy" 2>&1 >/dev/null)" ""
 fi
 # A deflated member is inflated with checkpoints: a read behind the stream
 # (a --tail after the |S type scan, a slice visited out of order) restarts

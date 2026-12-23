@@ -15,6 +15,9 @@
 # tiny.sparse.RData: Matrix-package matrices (dgC / dgT / dgR / lgC / ngC /
 # dge) of one 6 x 4 pattern, a 1200 x 250 dgCMatrix (larger than the
 # preview) and a list (`lst`).
+# tiny.triangles.RData: matrices of which Matrix stores a triangle, or not
+# the unit diagonal: sparse symmetric (dsC / dsR / dsT, upper and lower) and
+# unit triangular (dtC / dtT), dense symmetric (dsy) and packed (dsp / dtp).
 # tiny.seurat.rds (Seurat v5 assay: counts and data layers, meta.data, a PCA
 # reduction, an SNN graph), tiny.seurat3.rds (a v3 assay), tiny.sce.rds
 # (SingleCellExperiment: counts, logcounts, colData, rowData, a PCA).
@@ -68,6 +71,20 @@ wide <- rsparsematrix(1200, 250, 0.01, rand.x = function(n) round(runif(n, 1, 9)
 dimnames(wide) <- list(paste0("G", 1:1200), paste0("C", 1:250))
 lst <- list(df = data.frame(k = 1:2))
 save(dgc, dgt, dgr, lgc, ngc, dge, wide, lst, file = "tiny.sparse.RData")
+
+full <- matrix(c(4, 1, 0, 2,  1, 5, 3, 0,  0, 3, 6, 0,  2, 0, 0, 7), 4)
+dsC_U <- forceSymmetric(as(full, "CsparseMatrix"), "U")
+dsC_L <- forceSymmetric(as(full, "CsparseMatrix"), "L")
+dsR <- as(dsC_U, "RsparseMatrix")
+dsT <- as(dsC_L, "TsparseMatrix")
+dtC <- new("dtCMatrix", i = c(0L, 1L), p = c(0L, 0L, 1L, 1L, 2L), x = c(8, 9), Dim = c(4L, 4L),
+           uplo = "U", diag = "U")
+dtT <- as(dtC, "TsparseMatrix")
+dsy <- forceSymmetric(as(full, "unpackedMatrix"), "L")
+dsy@x[upper.tri(matrix(0, 4, 4))] <- -1          # the half that is not read
+dsp <- pack(forceSymmetric(as(full, "unpackedMatrix"), "U"))
+dtp <- pack(triu(as(full, "unpackedMatrix")))
+save(dsC_U, dsC_L, dsR, dsT, dtC, dtT, dsy, dsp, dtp, file = "tiny.triangles.RData")
 
 counts <- sparseMatrix(i = c(1, 2, 2, 4, 5, 6, 3), j = c(1, 1, 2, 3, 3, 4, 5), x = c(3, 1, 7, 2, 5, 4, 6),
                        dims = c(6, 5), dimnames = list(paste0("gene", 1:6), paste0("cell", 1:5)))

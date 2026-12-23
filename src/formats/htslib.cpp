@@ -768,10 +768,24 @@ class BamPileupSource : public TabularSource {
                 if (q == 0xff) q = 0;
                 quals += (char)(q + 33);
             }
-            // Indel description on the current base. Insertion bases come
-            // from the read at qpos+1 .. qpos+indel; deletion bases come
-            // from the reference (we use 'N' since -f isn't supported).
-            if (p->indel > 0) {
+            // Indel description after the current base: inserted bases come
+            // from the read, deleted ones from the reference ('N' without -f).
+            int n_del = p->indel < 0 ? -p->indel : 0;
+            if (p->indel > 0 &&
+                bam_cigar2qlen((int)p->b->core.n_cigar, bam_get_cigar(p->b)) == p->b->core.l_qseq) {
+                // The inserted bases (after a deletion the read position is
+                // already on the first of them), pads as '*', and the length
+                // of a deletion that follows them.
+                kstring_t ins = KS_INITIALIZE;
+                const int len = bam_plp_insertion(p, &ins, &n_del);
+                if (len > 0) {
+                    bases += '+';
+                    bases += std::to_string(len);
+                    for (int k = 0; k < len; ++k)
+                        bases += bam_is_rev(p->b) ? (char)std::tolower((unsigned char)ins.s[k]) : ins.s[k];
+                }
+                ks_free(&ins);
+            } else if (p->indel > 0) {                  // no sequence: 'N's
                 bases += '+';
                 bases += std::to_string(p->indel);
                 bool rev = bam_is_rev(p->b);
@@ -786,8 +800,8 @@ class BamPileupSource : public TabularSource {
                     if (rev) nt = (char)std::tolower(nt);
                     bases += nt;
                 }
-            } else if (p->indel < 0) {
-                int n_del = -p->indel;
+            }
+            if (n_del > 0) {
                 bases += '-';
                 bases += std::to_string(n_del);
                 bool rev = bam_is_rev(p->b);

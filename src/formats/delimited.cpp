@@ -364,6 +364,88 @@ static std::string cut_fields(const std::string& in, int n) {
     return out;
 }
 
+// A BED line that is no record: `#`, or the words `track` / `browser`.
+// Concatenated files have them anywhere.
+static bool is_bed_note(std::string_view line) {
+    if (line.empty()) return false;
+    if (line[0] == '#') return true;
+    const std::string_view word = line[0] == 't' ? "track" : line[0] == 'b' ? "browser" : "";
+    return !word.empty() && line.substr(0, word.size()) == word &&
+           (line.size() == word.size() || line[word.size()] == ' ' || line[word.size()] == '\t' ||
+            line[word.size()] == '\r');
+}
+
+// Take such lines out of `s`, which starts at a line's start. Its last line is
+// judged only when it is whole: it ends in a newline, or `final`.
+static void drop_bed_notes(std::string* s, bool final) {
+    size_t out = 0, kept = 0;            // [0, out) is written; from `kept` on not looked at yet
+    bool any = false;
+    for (size_t b = 0; b < s->size();) {
+        const void* nl = std::memchr(s->data() + b, '\n', s->size() - b);
+        const size_t e = nl ? (size_t)(static_cast<const char*>(nl) - s->data()) + 1 : s->size();
+        const char c = (*s)[b];
+        if ((c == '#' || c == 't' || c == 'b') && (nl || final) &&
+            is_bed_note(std::string_view(*s).substr(b, e - b - (nl ? 1 : 0)))) {
+            if (any && b > kept) std::memmove(s->data() + out, s->data() + kept, b - kept);
+            out += b - kept;
+            kept = e;
+            any = true;
+        }
+        b = e;
+    }
+    if (!any) return;
+    std::memmove(s->data() + out, s->data() + kept, s->size() - kept);
+    s->resize(out + s->size() - kept);
+}
+
+// drop_bed_notes on a stream, for the serial reader.
+class BedNotesStream : public arrow::io::InputStream {
+    std::shared_ptr<arrow::io::InputStream> inner_;
+    std::string buf_, tail_;             // whole lines to hand out; the start of the next line
+    size_t      pos_ = 0;
+    bool        done_ = false;
+
+    arrow::Status refill() {
+        while (pos_ >= buf_.size() && !done_) {
+            ARROW_ASSIGN_OR_RAISE(auto b, inner_->Read(1 << 20));
+            done_ = b->size() == 0;
+            tail_.append(reinterpret_cast<const char*>(b->data()), (size_t)b->size());
+            const size_t nl = done_ ? tail_.size() : tail_.rfind('\n') + 1;   // npos + 1 = 0
+            buf_.assign(tail_, 0, nl);
+            tail_.erase(0, nl);
+            pos_ = 0;
+            drop_bed_notes(&buf_, done_);
+        }
+        return arrow::Status::OK();
+    }
+
+public:
+    explicit BedNotesStream(std::shared_ptr<arrow::io::InputStream> inner) : inner_(std::move(inner)) {}
+    arrow::Status Close() override { return inner_->Close(); }
+    bool closed() const override { return inner_->closed(); }
+    arrow::Result<int64_t> Tell() const override {
+        return arrow::Status::NotImplemented("BedNotesStream::Tell");
+    }
+    arrow::Result<int64_t> Read(int64_t n, void* out) override {
+        int64_t total = 0;
+        while (total < n) {
+            ARROW_RETURN_NOT_OK(refill());
+            const int64_t take = std::min<int64_t>(n - total, (int64_t)(buf_.size() - pos_));
+            if (take == 0) break;
+            std::memcpy(static_cast<uint8_t*>(out) + total, buf_.data() + pos_, (size_t)take);
+            pos_ += (size_t)take;
+            total += take;
+        }
+        return total;
+    }
+    arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t n) override {
+        ARROW_ASSIGN_OR_RAISE(auto buf, arrow::AllocateResizableBuffer(n));
+        ARROW_ASSIGN_OR_RAISE(int64_t actual, Read(n, buf->mutable_data()));
+        ARROW_RETURN_NOT_OK(buf->Resize(actual, false));
+        return std::shared_ptr<arrow::Buffer>(std::move(buf));
+    }
+};
+
 // The records of a piece of delimited text that starts at a record's start.
 // With `quoting`, a double quote at the start of a field opens a quoted field
 // and `""` inside one is a literal quote (Arrow's parser has the same rules: a
@@ -426,10 +508,10 @@ public:
                       std::shared_ptr<arrow::Schema> schema,
                       arrow::csv::ReadOptions ropts, arrow::csv::ParseOptions popts,
                       arrow::csv::ConvertOptions copts, int64_t block, int threads,
-                      bool skip_first, int cut = 0, bool exact = false)
+                      bool skip_first, int cut = 0, bool exact = false, bool bed_notes = false)
         : input_(std::move(input)), schema_(std::move(schema)), ropts_(std::move(ropts)),
           popts_(std::move(popts)), copts_(std::move(copts)), block_(block),
-          threads_(std::max(1, threads)), skip_first_(skip_first), cut_(cut), exact_(exact) {
+          threads_(std::max(1, threads)), skip_first_(skip_first), cut_(cut), exact_(exact), bed_notes_(bed_notes) {
         ropts_.column_names.clear();
         for (const auto& f : schema_->fields()) ropts_.column_names.push_back(f->name());
         ropts_.autogenerate_column_names = false;
@@ -530,11 +612,15 @@ private:
             blk.data = data;
             blk.open_quote = std::make_shared<bool>(false);
             blk.result = std::async(std::launch::async,
-                [data, ro, po = popts_, co = copts_, cut = cut_, check,
+                [data, ro, po = popts_, co = copts_, cut = cut_, notes = bed_notes_, check,
                  open_quote = blk.open_quote]() mutable -> arrow::Result<Batches> {
                     if (check && scan_records(*data, po.delimiter, true).open_quote) {
                         *open_quote = true;
                         return Batches{};
+                    }
+                    if (notes) {
+                        drop_bed_notes(data.get(), true);
+                        if (data->empty()) return Batches{};
                     }
                     if (cut > 0) {
                         *data = cut_fields(*data, cut);
@@ -571,6 +657,7 @@ private:
     bool                                    eof_ = false;
     std::string                             carry_;
     bool                                    exact_;    // cut at record ends only
+    bool                                    bed_notes_;   // drop_bed_notes on each block
     struct Block {
         std::future<arrow::Result<Batches>> result;
         std::shared_ptr<std::string>        data;        // its text, to cut again
@@ -666,6 +753,7 @@ class FieldCountStream : public arrow::io::InputStream {
     bool         pad_;                 // null: pad / cut; skip: drop
     int64_t      line_;
     std::shared_ptr<BadRowLog> log_;
+    bool         bed_;                 // `#`, track and browser lines are no records
     std::string  out_buf_;
     size_t       out_pos_    = 0;
     bool         inner_done_ = false;
@@ -714,7 +802,8 @@ class FieldCountStream : public arrow::io::InputStream {
             if (quoted_ && expected_ != 0 && out_buf_.find('"') != std::string::npos &&
                 scan_records(out_buf_, delim_, true).open_quote)
                 join_quoted();
-            if (out_buf_.empty() || (comment_ && out_buf_[0] == comment_)) {
+            if (out_buf_.empty() || (comment_ && out_buf_[0] == comment_) ||
+                (bed_ && is_bed_note(out_buf_))) {
                 // GFF3's FASTA section: no more feature lines to check.
                 if (comment_ == '#' && out_buf_.rfind("##FASTA", 0) == 0) expected_ = 0;
                 break;
@@ -738,9 +827,10 @@ class FieldCountStream : public arrow::io::InputStream {
 public:
     FieldCountStream(std::shared_ptr<arrow::io::InputStream> inner, char delim, bool quoted, int expected,
                      bool short_only, char comment, bool pad, int64_t first_line,
-                     std::shared_ptr<BadRowLog> log)
+                     std::shared_ptr<BadRowLog> log, bool bed)
         : inner_(inner), lr_(inner), delim_(delim), quoted_(quoted), expected_(expected),
-          short_only_(short_only), comment_(comment), pad_(pad), line_(first_line), log_(std::move(log)) {}
+          short_only_(short_only), comment_(comment), pad_(pad), line_(first_line), log_(std::move(log)),
+          bed_(bed) {}
 
     arrow::Status Close() override { return inner_->Close(); }
     bool closed() const override { return inner_->closed(); }
@@ -1323,7 +1413,8 @@ class DelimitedSource : public TabularSource {
                 std::shared_ptr<arrow::Schema>* full_out = nullptr,
                 const std::vector<std::pair<std::string, std::shared_ptr<arrow::DataType>>>*
                     user_types = nullptr,
-                std::shared_ptr<arrow::DataType> default_type = nullptr) {
+                std::shared_ptr<arrow::DataType> default_type = nullptr,
+                bool bed_notes = false) {
         if (gate_out) {
             *gate_out = std::make_shared<ReadGate>();
             input = std::make_shared<GatedInputStream>(std::move(input), *gate_out);
@@ -1399,6 +1490,7 @@ class DelimitedSource : public TabularSource {
                 buf.append(reinterpret_cast<const char*>(b->data()), (size_t)b->size());
             }
             const bool eof = (int64_t)buf.size() < sample;
+            if (bed_notes) drop_bed_notes(&buf, eof);
             RecordScan rs = scan_records(buf, delim, quoting);
             if (rs.last_end == std::string::npos) rs.last_end = buf.rfind('\n');
             // Arrow cuts its blocks at any newline unless told that values
@@ -1462,7 +1554,7 @@ class DelimitedSource : public TabularSource {
                     }
                     return std::shared_ptr<arrow::RecordBatchReader>(std::make_shared<ParallelCsvReader>(
                         std::move(input), arrow::schema(std::move(pinned_fields)), ropts, popts, copts,
-                        small, parse_threads, header, cut_to_fields, rs.quoted_newline));
+                        small, parse_threads, header, cut_to_fields, rs.quoted_newline, bed_notes));
                 }
             }
             input = std::make_shared<PrependInputStream>(std::move(buf), std::move(input));
@@ -1484,6 +1576,7 @@ class DelimitedSource : public TabularSource {
             if (peek.ok()) type_the_rest(*(*peek)->schema());
             input = std::make_shared<PrependInputStream>(std::move(head), std::move(input));
         }
+        if (bed_notes) input = std::make_shared<BedNotesStream>(std::move(input));
         // Lines to cut and no parallel parse to do it: cut them in the stream.
         if (cut_to_fields > 0)
             input = std::make_shared<TruncateFieldsStream>(std::move(input), cut_to_fields);
@@ -1897,7 +1990,8 @@ public:
         if (!bad_log_ || region_applied_) return in;
         const int64_t line = first.empty() ? 1 : physical_line_of(path_, is_gz, first);
         return std::make_shared<FieldCountStream>(std::move(in), delimiter_, quoted_fields(), expected,
-                                                  short_only, comment, on_bad_row_ == "null", line, bad_log_);
+                                                  short_only, comment, on_bad_row_ == "null", line, bad_log_,
+                                                  kind_ == DelimKind::BED);
     }
     static std::string first_line_of(const std::string& put_back) {
         return put_back.substr(0, put_back.find('\n'));
@@ -2022,6 +2116,31 @@ private:
                 return "malformed MatrixMarket size line '" + line +
                        "' (expected: rows cols entries)";
             return "";
+        }
+    }
+
+    // A record of this format (`names` columns for a VCF), or "" for one whose
+    // columns only its records or header give.
+    std::string sample_record(size_t names) const {
+        switch (kind_) {
+            case DelimKind::BED: return "chr1\t0\t1\n";
+            case DelimKind::GFF: return ".\t.\t.\t1\t1\t.\t.\t.\t.\n";
+            case DelimKind::SAM: return "r\t0\t*\t0\t0\t*\t*\t0\t0\t*\t*\n";
+            case DelimKind::PAF: {
+                std::string s = "q\t1\t0\t1\t+\tt\t1\t0\t1\t1\t1\t0";
+                for (size_t t = 0; t < paf_tags_.size(); ++t) s += '\t';
+                return s + "\n";
+            }
+            case DelimKind::Mpileup: return "chr1\t1\tN\t0\t*\t*\n";
+            case DelimKind::Mtx:
+                return mtx_nnz_ ? "" : mtx_field_ == "pattern" ? "1 1\n" : "1 1 1\n";
+            case DelimKind::VCF: {
+                if (names < 8) return "";
+                std::string s = "1\t1";
+                for (size_t c = 2; c < names; ++c) s += "\t.";
+                return s + "\n";
+            }
+            default: return "";
         }
     }
 
@@ -2301,7 +2420,7 @@ private:
                              force_string, strings_nullable, col_types, &self->gate_,
                              extra_nulls, self->parse_threads_, self->cut_fields_,
                              self->need_.active ? &self->need_ : nullptr, &self->full_schema_,
-                             &self->user_types_, self->user_default_);
+                             &self->user_types_, self->user_default_, kind == DelimKind::BED);
         if (!r.ok()) {
             // A region query whose window overlaps no records leaves the tabix
             // stream empty, and Arrow's CSV reader rejects empty input with
@@ -2325,7 +2444,22 @@ private:
                     return "";
                 }
             }
-            return "Cannot open '" + path + "': " + self->with_line(r.status()).ToString();
+            // No records at all: an empty table of the format's columns, typed
+            // from a sample record.
+            const std::string record = r.status().ToString().find("Empty CSV") != std::string::npos
+                                           ? self->sample_record(col_names.size()) : "";
+            if (!record.empty()) {
+                const auto err = r.status();
+                r = make_reader(std::make_shared<arrow::io::BufferReader>(arrow::Buffer::FromString(record)),
+                                self->delimiter_, false, autogen, col_names, force_string, strings_nullable,
+                                col_types, &self->gate_, extra_nulls, 1, 0,
+                                self->need_.active ? &self->need_ : nullptr, &self->full_schema_,
+                                &self->user_types_, self->user_default_);
+                if (!r.ok()) return "Cannot open '" + path + "': " + err.ToString();
+                self->all_read_ = true;          // the sample is not read
+            } else {
+                return "Cannot open '" + path + "': " + self->with_line(r.status()).ToString();
+            }
         }
         self->reader_ = r.ValueOrDie();
         self->schema_ = self->reader_->schema();
