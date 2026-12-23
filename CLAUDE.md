@@ -239,6 +239,10 @@ src/                      reader core + CLI/TUI (see Architecture)
 include/vv/vvcore.hpp     public reader surface (shared by CLI + GUI + plugins)
 include/vv/vvjson.hpp     JSON document lexer / writers / lazy index (CLI + GUI)
 gui/                      Qt6 desktop viewer (vvg): ArrowTableModel + window
+gui/mainwindow.h          MainWindow; its code is in mainwindow.cpp (menus, toolbar, settings),
+                          mainwindow_files.cpp (tabs, files, session) and mainwindow_table.cpp
+                          (sort, filter, find, statistics, copy, export); selftest.cpp holds
+                          the VVG_* checks
 gui/kde/                  KF6 thumbnailer + KFileMetaData plugins, MIME/.desktop
 CMakeLists.txt            build + install rules (VV_BUILD_GUI opt-in for the GUI)
 Dockerfile.almalinux8     static binary build (glibc ≥ 2.28)

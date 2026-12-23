@@ -28,6 +28,10 @@ target_link_libraries(vvgui_core PUBLIC vvcore Qt6::Widgets Qt6::Concurrent)
 
 add_executable(vvg
     main.cpp
+    mainwindow.cpp
+    mainwindow_files.cpp
+    mainwindow_table.cpp
+    selftest.cpp
     jsontreemodel.cpp
     vvcommand.cpp
     columnpanel.cpp
