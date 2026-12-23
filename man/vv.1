@@ -63,11 +63,11 @@ string, any blob \(-> binary; a later value that does not fit is an
 error naming the row. Read-only access.
 .IP \(bu 2
 \fB.xlsx\fR, \fB.xlsm\fR \(en Excel workbooks (Office Open XML). Each
-sheet becomes a TUI tab. Cell text is streamed through Arrow's CSV
-reader for column-type inference (int / float / bool / ISO 8601 date /
-string). The legacy binary \fB.xls\fR format is not supported. Requires
-\fBlibxlsxio\fR (\fBxlsxio\fR AUR on Arch, \fBlibxlsxio-dev\fR on
-Debian/Ubuntu, \fBbrew install xlsxio\fR on macOS).
+sheet with a value becomes a TUI tab. Column types are inferred from the
+cells (int / float / bool / date / time / timestamp / string); a number
+whose format is a date or time is one, in both the 1900 and the 1904 date
+system, and a formula cell has its stored result. The legacy binary
+\fB.xls\fR format is not supported.
 .IP \(bu 2
 \fB.h5ad\fR, \fB.h5mu\fR, \fB.h5\fR, \fB.hdf5\fR, \fB.loom\fR, \fB.h5seurat\fR,
 \fB.fast5\fR, \fB.nc\fR, \fB.nc4\fR \(en HDF5 containers (MuData: a summary, the

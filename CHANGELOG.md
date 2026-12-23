@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   out.
 - An HDF5 compound dataset (a PyTables / pandas table, a structured array,
   complex numbers) is a table with a column per field. It was one column of `?`.
+- xlsxio is no longer a dependency: vv reads `.xlsx` itself, with the minizip
+  and expat it uses for `.ods`.
 - A run that prints and exits holds 4 batches of a file it reads front to
   back, not 64: `--tsv` of a 3.2 M-record BAM needs 210 MB instead of 990 MB.
 
@@ -52,6 +54,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A binary file with an unknown extension opens by its content, as it did from
   a pipe; so do a VCF, GFF and SAM with a header. `.sam.gz` is read as SAM, it
   was shown as text. `--tags` reads a SAM from standard input.
+- Excel: a cell formatted as a date or time is one (`2024-02-28`, it was the
+  serial number `45350`), with both of Excel's date systems, and booleans are
+  `true` / `false`, not 1 / 0. An empty first sheet no longer ends the run:
+  the first sheet with a value opens, and empty sheets get no tab. Codes such
+  as `007` stay text wherever in the sheet they are.
 - vvg: a tab reloaded again before it was read, or closed and reopened as the
   only tab, keeps its filter, sort, hidden columns and cursor; a reload fits
   the columns of a filtered tab, and leaves text typed in the Filter box; the

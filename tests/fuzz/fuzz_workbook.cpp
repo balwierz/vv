@@ -1,4 +1,4 @@
-// libFuzzer harness for the zip-container readers: Excel .xlsx (xlsxio),
+// libFuzzer harness for the zip-container readers: Excel .xlsx,
 // OpenDocument .ods (src/formats/workbook.cpp) and NumPy .npz
 // (src/formats/npz.cpp), each opened from a file as vv opens it
 // (source_fuzz_one, src/core/open.cpp), sibling tabs included. The first

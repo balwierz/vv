@@ -39,7 +39,7 @@ def main():
         assert len(sheets) >= 2
         with zipfile.ZipFile(workbook, "w") as output:
             for name in original.namelist():
-                output.writestr(name, b"<worksheet/>" if name == sheets[1] else original.read(name))
+                output.writestr(name, b"<worksheet><broken" if name == sheets[1] else original.read(name))
     original_tabs = subprocess.run([binary, "--list-tabs", str(source / "tiny.xlsx")],
                                    text=True, capture_output=True, check=True, timeout=20).stdout
     tabs = subprocess.run([binary, "--list-tabs", str(workbook)],

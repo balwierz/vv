@@ -56,12 +56,7 @@ extern "C" {
 extern "C" {
 #include <sqlite3.h>
 }
-extern "C" {
-#include <xlsxio_read.h>
-}
-// minizip + expat power the OpenDocument Spreadsheet (.ods) reader.
-// minizip extracts content.xml from the .ods ZIP; expat parses the
-// SpreadsheetML payload.
+// minizip + expat read the spreadsheets (.xlsx, .ods): zip archives of XML.
 extern "C" {
 // minizip's `unzip.h` lives under <minizip/> with the legacy zlib-contrib
 // fork (Arch/Ubuntu/Brew) and under <minizip-ng/> with minizip-ng (our
@@ -1533,8 +1528,9 @@ public:
     }
 };
 
+// `text_cols`: positions of columns to keep as text whatever they hold.
 arrow::Result<std::shared_ptr<arrow::Table>>
-csv_buffer_to_table(const std::string& buf);
+csv_buffer_to_table(const std::string& buf, const std::vector<bool>& text_cols = {});
 
 std::string open_xlsx_source(const std::string& path, std::unique_ptr<TabularSource>* out);
 
