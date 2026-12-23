@@ -2196,9 +2196,9 @@ class H5ViewportSource final : public TabularSource {
                 std::vector<double> dense((size_t)n, 0);
                 auto lo = std::lower_bound(col->rows.begin(), col->rows.end(), off);
                 auto hi = std::lower_bound(lo, col->rows.end(), off + n);
-                // A repeated row keeps its last stored value, as a scan did.
+                // Entries stored twice for one cell add up, as in scipy.
                 for (auto it = lo; it != hi; ++it)
-                    dense[(size_t)(*it - off)] = col->vals[(size_t)(it - col->rows.begin())];
+                    dense[(size_t)(*it - off)] += col->vals[(size_t)(it - col->rows.begin())];
                 values[c] = float_column(n, f32_, [&](int64_t i) { return dense[(size_t)i]; });
             }
         } else if (sparse_ && !selected.empty()) {        // CSR: the block's rows
@@ -2229,7 +2229,7 @@ class H5ViewportSource final : public TabularSource {
                     while (row + 1 < n && k + j >= ptr[(size_t)row + 1]) ++row;
                     auto it = std::lower_bound(selected.begin(), selected.end(), v);
                     if (it != selected.end() && *it == v)
-                        dense[(size_t)(it - selected.begin())][(size_t)row] = data[(size_t)j];
+                        dense[(size_t)(it - selected.begin())][(size_t)row] += data[(size_t)j];
                 }
                 k += take;
             }
@@ -2710,7 +2710,7 @@ public:
                 if (auto st = load_band_of(r0 + r); !st.ok()) return fail(st.message());
                 for (int64_t e = csr_ptr_[(size_t)(r0 + r)] - band_base_; e < csr_ptr_[(size_t)(r0 + r) + 1] - band_base_; ++e)
                     if (const int32_t j = pos[(size_t)csr_col_[(size_t)e]]; j >= 0)
-                        dv[(size_t)(r * k + j)] = csr_val_[(size_t)e];
+                        dv[(size_t)(r * k + j)] += csr_val_[(size_t)e];
             }
         } else if (plan_.layout != Layout::Csr) {
             // Dense: each run of adjacent selected columns is one hyperslab.
@@ -2760,8 +2760,9 @@ public:
                     if (c < 0 || c >= cols_) return fail("column index out of range in " + h5_path_);
                     const int32_t j = pos[(size_t)c];
                     if (j < 0) continue;
-                    if (ints_) iv[(size_t)(r * k + j)] = ival[(size_t)e];
-                    else       dv[(size_t)(r * k + j)] = dval[(size_t)e];
+                    if (ints_) iv[(size_t)(r * k + j)] =
+                        (int64_t)((uint64_t)iv[(size_t)(r * k + j)] + (uint64_t)ival[(size_t)e]);
+                    else dv[(size_t)(r * k + j)] += dval[(size_t)e];
                 }
         }
         return arrow::Status::OK();

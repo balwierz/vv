@@ -70,6 +70,8 @@ read.
   empty tables; they were an error.
 - **BED: `#`, `track` and `browser` lines anywhere** in the file are skipped;
   in the middle they were an error or became records.
+- A cell that an AnnData or Cell Ranger sparse matrix stores twice is the sum
+  of its entries, as in scipy and anndata; the last entry was shown.
 - An export of a NumPy array with three or more axes says on stderr that it
   holds the first slice only.
 - **`-r` on Parquet** works with integer, binary, string-view and dictionary

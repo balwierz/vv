@@ -198,9 +198,8 @@ def main():
     if os.listdir(scratch):
         bad.append("scratch files left behind: %r" % os.listdir(scratch))
 
-    # Two stored entries for one cell: the later one in the column is the
-    # cell's value, through the column cache, the in-memory transpose and the
-    # scratch file.
+    # Two stored entries for one cell add up, as scipy has it, through the
+    # column cache, the in-memory transpose and the scratch file.
     dup = os.path.join(tmp, "csc_dup.h5ad")
     with h5py.File(dup, "w") as f:
         f.attrs["encoding-type"] = "anndata"
@@ -214,14 +213,38 @@ def main():
         x["indptr"] = np.array([0, 3, 4, 6], dtype=np.int64)
         index_frame(f.create_group("obs"), ["c%d" % i for i in range(6)])
         index_frame(f.create_group("var"), ["g%d" % i for i in range(3)])
-    want_dup = np.zeros((6, 3))
-    want_dup[1, 0], want_dup[4, 0], want_dup[0, 1], want_dup[5, 2] = 9.0, 2.0, 4.0, 7.0
+    want_dup = sp.csc_matrix(([1.0, 2.0, 9.0, 4.0, 5.0, 7.0], [1, 4, 1, 0, 5, 5], [0, 3, 4, 6]), shape=(6, 3)).toarray()
     for name, env in (("the column cache", {}), ("the transpose", {"VV_CSC_CACHE_BYTES": "1"}),
                       ("the scratch file", {"VV_CSC_CACHE_BYTES": "1", "VV_CSC_TRANSPOSE_BYTES": "24",
                                             "TMPDIR": scratch})):
         _, _, vals5 = export(vv, "X", dup, env)
         if not np.array_equal(vals5, want_dup):
             bad.append("anndata CSC X with a repeated entry through %s: %r" % (name, vals5.tolist()))
+
+    # The same entries by row: a CSR X, and a Cell Ranger matrix.
+    dup_row = os.path.join(tmp, "csr_twice.h5ad")
+    dup_10x = os.path.join(tmp, "twice10x.h5")
+    data, indices = np.array([1.0, 2.0, 9.0, 4.0, 5.0, 7.0]), np.array([1, 4, 1, 0, 5, 5], dtype=np.int32)
+    indptr = np.array([0, 3, 4, 6], dtype=np.int64)
+    with h5py.File(dup_row, "w") as f:
+        f.attrs["encoding-type"] = "anndata"
+        x = f.create_group("X")
+        x.attrs["encoding-type"] = "csr_matrix"
+        x.attrs["shape"] = np.array([3, 6])
+        x["data"], x["indices"], x["indptr"] = data, indices, indptr
+        index_frame(f.create_group("obs"), ["c%d" % i for i in range(3)])
+        index_frame(f.create_group("var"), ["g%d" % i for i in range(6)])
+    with h5py.File(dup_10x, "w") as f:
+        g = f.create_group("matrix")
+        g["data"], g["indices"], g["indptr"] = data.astype(np.int32), indices, indptr
+        g["shape"] = np.array([6, 3], dtype=np.int32)
+        g["barcodes"] = np.array([b"b0", b"b1", b"b2"])
+        g["features/id"] = np.array([b"i%d" % i for i in range(6)])
+        g["features/name"] = np.array([b"n%d" % i for i in range(6)])
+    for tab, path in (("X", dup_row), ("matrix", dup_10x)):
+        _, _, vals6 = export(vv, tab, path)
+        if not np.array_equal(vals6, want_dup.T):
+            bad.append("%s with a repeated entry: %r" % (os.path.basename(path), vals6.tolist()))
 
     # A CSR X holds every gene as a column; a repeated gene name gets
     # " #<index>", so --filter can name each copy.
