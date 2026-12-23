@@ -9,7 +9,7 @@ Checks:
   3. a click on a column's header sorts by it and puts the cursor on it;
   4. a filter entered from the middle of the file shows its first row;
   5. the detail pane of a sorted table names the row number the table shows;
-  6. `y` copies an integer without digit grouping;
+  6. `y` copies an integer without digit grouping, a BED position too;
   7. a search that is not a valid regex still finds its text after another
      tab was searched for something else.
 
@@ -54,6 +54,8 @@ def main():
         f.write("k\tv\n")
         for i in range(20):
             f.write("K%d\t%s\n" % (i, "A[1" if i in (5, 9) else "-"))
+    with open("pos.bed", "w") as f:
+        f.write("chr1\t1234567\t1234600\tx\n")
     rc = 0
 
     def check(what, args, ks, want, screen=None):
@@ -81,10 +83,11 @@ def main():
     check("filter", ["rows.tsv"], [b"150G", b"&", b"score > 20\r", b"y"], "r21")
     check("row number", ["rows.tsv"], keys("llss") + [b"\r"], None, "Row 299 ")
     check("copied integer", ["rows.tsv"], keys("llly"), "1234567")
+    check("copied position", ["pos.bed"], keys("ly"), "1234567")
     check("search after a tab switch", ["other.tsv", "rows.tsv"],
           [b"/", b"A[1\r", b"\t", b"/", b"zzz[\r", b"\x1b[Z", b"n", b"h", b"y"], "K9")
     if rc == 0:
-        print("tui_view: 9 checks passed")
+        print("tui_view: 10 checks passed")
     return rc
 
 

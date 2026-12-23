@@ -2063,7 +2063,7 @@ class TableTUI {
                     } else {
                         val = raw ? cell_to_string(*chunk, off) : cell_to_display_string(*chunk, off);
                     }
-                    out[vc] = src_->format_cell(sc, std::move(val));
+                    out[vc] = raw ? std::move(val) : src_->format_cell(sc, std::move(val));
                     break;
                 }
                 off -= chunk->length();
