@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `AND` / `OR`. An unquoted date is accepted; numbers below 2.2e-308 are.
 - `--expand INFO`: a value that only begins with a number (`12abc`) in an
   Integer or Float field is null instead of that number.
+- Sorting (`--sort`, vvg, the terminal viewer) compares integers, uint64,
+  timestamps and decimals exactly instead of as doubles, a categorical
+  column of numbers by number instead of by text, and puts NaN after every
+  number: a column with NaN came out in no order. The terminal viewer's `s`
+  keeps the file's order among equal values, as `--sort` does.
 
 ## [1.39.0] - 2026-12-07
 

@@ -368,7 +368,8 @@ just the last chunks.
 .BI \-\-sort " COL[:desc]"
 Order rows by column \fICOL\fR before output (ascending by default;
 append \fB:desc\fR to reverse). Numeric columns sort numerically,
-others by their rendered text; null values sort last and equal keys
+a categorical column by its values, others by their text; in both
+directions NaN comes after every number and nulls last, and equal keys
 keep input order. Repeat \fB\-\-sort\fR for more keys: each orders
 the ties of the ones before it (\fB\-\-sort chrom \-\-sort score:desc\fR).
 The interactive viewer sorts by one key; with several the rows are

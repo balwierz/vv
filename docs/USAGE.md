@@ -1454,8 +1454,9 @@ Order the rows by one column before any output. Ascending by default;
 append `:desc` to reverse. Repeat `--sort` for more keys, each ordering
 the ties of the ones before: `--sort chrom --sort score:desc` lists each
 chromosome's rows by score. Numeric columns sort numerically (`9` before
-`100`), others by their rendered text; nulls sort last and equal keys
-keep their input order (stable). It reads the whole source (honouring
+`100`), dates and times by time, a categorical column by its values, others
+by their text. In both directions NaN comes after every number and nulls
+last; equal keys keep their input order (stable). It reads the whole source (honouring
 `--filter`) into memory and then feeds the sorted result to every view /
 export mode — including the interactive viewer, which opens on the sorted
 rows. An export with `--select` holds only the selected columns and the

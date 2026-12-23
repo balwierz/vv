@@ -232,16 +232,13 @@ bool is_numeric_type(arrow::Type::type t);
 bool is_date_or_timestamp(const arrow::DataType& t);
 bool array_value_as_double(const arrow::Array& a, int64_t r, double* out);
 
-// Stable sort order (a row permutation) for one column's values: numeric
-// columns compare numerically, others by their rendered text; nulls sort last;
-// equal keys keep input order. Hand-rolled rather than arrow::compute, whose
-// kernels are GC'd from the static build and are not reliably registered in
-// every Arrow linkage — the same reason the CLI's --sort avoids them. Shared by
-// --sort and the GUI's click-to-sort.
-std::vector<int64_t> stable_sort_order(const arrow::Array& key, bool descending);
-// The same over several keys of equal length, the first deciding, each next
-// one ordering the ties of the ones before.
-std::vector<int64_t> stable_sort_order(const std::vector<std::pair<const arrow::Array*, bool>>& keys);
+// Stable sort order (a row permutation) over one or more keys of equal length
+// (a column's chunks, descending), the first deciding, each next one ordering
+// the ties of the ones before. Values compare in the column's own type,
+// dictionary columns by their values; NaN after every number, nulls last, in
+// both directions; equal keys keep input order. Shared by --sort, the terminal
+// viewer and the GUI's click-to-sort.
+std::vector<int64_t> stable_sort_order(const std::vector<std::pair<arrow::ArrayVector, bool>>& keys);
 
 // The source rows of `src` in the order of column `col` (stable_sort_order's
 // order), reading only that column, chunk by chunk. A forward-only source is

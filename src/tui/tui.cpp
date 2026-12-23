@@ -3412,8 +3412,8 @@ private:
     // Combines the two view-of-the-data features into one full-file pass:
     //   • If filter is active, each row is run through filter_fx_; only
     //     matching rows are kept.
-    //   • If sort is active, kept rows are sorted by the chosen column's
-    //     raw Arrow value (numeric) or string repr (otherwise). Nulls last.
+    //   • If sort is active, kept rows are sorted by the chosen column
+    //     (stable_sort_positions, as --sort).
     //
     // The result is stored in sort_order_, whose presence flips
     // total_rows(), search wrap-around, and the source_row() indirection
@@ -3430,15 +3430,12 @@ private:
         PassRetention retention(*this);
 
         // Resolve sort column (if any).
-        bool num = false;
         int  sc = -1;
         std::string info_key;
         std::vector<int> need;
         if (sort_col_ >= 0 && sort_col_ < (int)virt_src_col_.size()) {
             sc = virt_src_col_[sort_col_];
             if (sc >= 0) {
-                num = is_numeric_type(src_->schema()->field(sc)->type()->id())
-                      && virt_info_key_[sort_col_].empty();
                 info_key = virt_info_key_[sort_col_];
                 need.push_back(sc);
             } else {
@@ -3466,11 +3463,10 @@ private:
             return false;
         };
 
-        struct NumK { double v; bool is_null; int64_t row; };
-        struct StrK { std::string v; bool is_null; int64_t row; };
-        std::vector<NumK>     nk;
-        std::vector<StrK>     sk;
-        std::vector<int64_t>  rows_only;  // filter-only path: source order
+        arrow::ArrayVector    key;        // the sort column's chunks
+        std::vector<int64_t>  key_row;    // the source row of each position in them
+        std::vector<int64_t>  rows;       // the rows kept: positions in `key`, or source rows
+        arrow::StringBuilder  info;       // the sort key of an expanded INFO column
 
         const char* what = (sort_col_ >= 0 && filter_active_) ? "Filter+sort"
                          : (sort_col_ >= 0)                   ? "Sorting"
@@ -3488,88 +3484,40 @@ private:
                 for (size_t k = 0; k < need.size(); ++k)
                     if (need[k] == sc) { p_sort = (int)k; break; }
             }
-            int64_t n = tbl->num_rows();
-            for (int64_t r = 0; r < n; ++r) {
-                int64_t srow = meta.first_row + r;
-                if (!eval_row(*tbl, r)) continue;
-                if (sort_col_ < 0) { rows_only.push_back(srow); continue; }
-                // Sort key extraction. ReadRowGroups returns a single-chunk
-                // table for each column, so walking the chunked array is
-                // strictly speaking unnecessary — but stay defensive.
-                auto col = tbl->column(p_sort);
-                int64_t off = r;
-                std::shared_ptr<arrow::Array> ch_arr;
-                int64_t ch_off = 0;
-                for (auto& chunk : col->chunks()) {
-                    if (off < chunk->length()) {
-                        ch_arr = chunk; ch_off = off; break;
+            const int64_t n = tbl->num_rows(), base = (int64_t)key_row.size();
+            if (sort_col_ >= 0) {
+                for (const auto& ch : tbl->column(p_sort)->chunks()) {
+                    if (info_key.empty()) { key.push_back(ch); continue; }
+                    for (int64_t r = 0; r < ch->length(); ++r) {
+                        const std::string* found = nullptr;
+                        std::string value;
+                        if (!ch->IsNull(r))
+                            for (auto& kv : parse_kv_list(cell_to_string(*ch, r)))
+                                if (kv.first == info_key) {
+                                    value = kv.second.empty() ? "true" : kv.second;
+                                    found = &value;
+                                    break;
+                                }
+                        (void)(found ? info.Append(value) : info.AppendNull());
                     }
-                    off -= chunk->length();
                 }
-                if (!ch_arr) continue;
-                bool is_null = ch_arr->IsNull(ch_off);
-                if (!info_key.empty()) {
-                    std::string raw = is_null ? std::string()
-                                              : cell_to_string(*ch_arr, ch_off);
-                    if (!is_null) {
-                        auto kvs = parse_kv_list(raw);
-                        bool found = false;
-                        for (auto& kv : kvs)
-                            if (kv.first == info_key) {
-                                raw = kv.second.empty() ? "true" : kv.second;
-                                found = true; break;
-                            }
-                        if (!found) is_null = true;
-                    }
-                    if (num) {
-                        double d = 0; bool nn = is_null;
-                        if (!nn) { try { d = std::stod(raw); } catch (...) { nn = true; } }
-                        nk.push_back({d, nn, srow});
-                    } else {
-                        sk.push_back({raw, is_null, srow});
-                    }
-                    continue;
-                }
-                if (num) {
-                    double d = 0;
-                    if (!is_null) {
-                        if (!array_value_as_double(*ch_arr, ch_off, &d)) {
-                            try { d = std::stod(cell_to_string(*ch_arr, ch_off)); }
-                            catch (...) { is_null = true; }
-                        }
-                    }
-                    nk.push_back({d, is_null, srow});
-                } else {
-                    std::string s = is_null ? std::string()
-                                            : cell_to_string(*ch_arr, ch_off);
-                    sk.push_back({s, is_null, srow});
-                }
+                for (int64_t r = 0; r < n; ++r) key_row.push_back(meta.first_row + r);
             }
+            for (int64_t r = 0; r < n; ++r)
+                if (eval_row(*tbl, r)) rows.push_back(sort_col_ >= 0 ? base + r : meta.first_row + r);
         }
 
-        if (sort_col_ < 0) {
-            sort_order_ = std::move(rows_only);
-        } else if (num) {
+        if (sort_col_ >= 0) {
             tui_poll_signals();
             TuiReading reading;
-            std::sort(nk.begin(), nk.end(), [this](const NumK& a, const NumK& b) {
-                if (a.is_null != b.is_null) return !a.is_null;
-                if (a.is_null) return false;
-                return sort_desc_ ? a.v > b.v : a.v < b.v;
-            });
-            sort_order_.reserve(nk.size());
-            for (auto& e : nk) sort_order_.push_back(e.row);
-        } else {
-            tui_poll_signals();
-            TuiReading reading;
-            std::sort(sk.begin(), sk.end(), [this](const StrK& a, const StrK& b) {
-                if (a.is_null != b.is_null) return !a.is_null;
-                if (a.is_null) return false;
-                return sort_desc_ ? a.v > b.v : a.v < b.v;
-            });
-            sort_order_.reserve(sk.size());
-            for (auto& e : sk) sort_order_.push_back(e.row);
+            if (!info_key.empty()) {
+                std::shared_ptr<arrow::Array> a;
+                if (info.Finish(&a).ok()) key.push_back(std::move(a));
+            }
+            stable_sort_positions(key, sort_desc_, rows);
+            for (int64_t& r : rows) r = key_row[(size_t)r];
         }
+        sort_order_ = std::move(rows);
         filter_total_ = (int64_t)sort_order_.size();
         tui_poll_signals();
     }

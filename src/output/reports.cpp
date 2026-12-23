@@ -965,65 +965,73 @@ std::string build_tail(std::unique_ptr<TabularSource>& src,
     return "";
 }
 
-// Row permutation that stable-sorts one column's values (see vvcore.hpp).
-// Numeric columns compare numerically, others by rendered text; nulls last;
-// ties keep input order. Hand-rolled because arrow::compute's sort kernels are
-// GC'd from the static build / not reliably registered — shared by --sort and
-// the GUI's click-to-sort so their semantics stay identical.
-// Stable-sort `order` (positions into `key`) by `key`'s values.
-static void stable_sort_positions(const arrow::Array& key, bool descending,
-                                  std::vector<int64_t>& order) {
-    const int64_t N = key.length();
-    std::vector<char> kn((size_t)N);
-    auto sort_by = [&](const auto& kv) {
-        std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) -> bool {
-            if (kn[(size_t)a] != kn[(size_t)b]) return !kn[(size_t)a];  // non-null first
-            if (kn[(size_t)a]) return false;
-            return descending ? kv[(size_t)a] > kv[(size_t)b] : kv[(size_t)a] < kv[(size_t)b];
+// Stable-sort `order` (positions into the chunks of `key`, one after another)
+// by the column's values, compared in its own type: integers, dates, times and
+// timestamps as integers, floats as doubles, decimals as decimals, text and
+// binary by bytes, anything else by its rendered text; a dictionary column by
+// its values. NaN comes after every number and nulls last, in both directions;
+// ties keep their order. Hand-rolled because arrow::compute's sort kernels are
+// GC'd from the static build / not reliably registered; shared by --sort,
+// vvg's click-to-sort and the terminal viewer's `s`.
+void stable_sort_positions(const arrow::ArrayVector& key, bool descending, std::vector<int64_t>& order) {
+    int64_t n = 0;
+    for (const auto& ch : key) n += ch->length();
+    enum : char { Value, NaN, Null };
+    std::vector<char> what((size_t)n, Null);
+    // The key of each non-null cell: get(array, index) on the decoded cell.
+    auto sort_by = [&](auto zero, auto&& get) {
+        std::vector<decltype(zero)> kv((size_t)n, zero);
+        size_t at = 0;
+        for (const auto& ch : key)
+            for (int64_t i = 0; i < ch->length(); ++i, ++at) {
+                const arrow::Array* a; int64_t r;
+                if (!resolve_dict_cell(*ch, i, &a, &r)) continue;
+                kv[at] = get(*a, r);
+                what[at] = Value;
+                if constexpr (std::is_same_v<decltype(zero), double>)
+                    if (std::isnan(kv[at])) what[at] = NaN;
+            }
+        std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+            const char wa = what[(size_t)a], wb = what[(size_t)b];
+            if (wa != Value || wb != Value) return wa < wb;
+            return descending ? kv[(size_t)b] < kv[(size_t)a] : kv[(size_t)a] < kv[(size_t)b];
         });
     };
-    if (is_numeric_type(key.type_id())) {
-        std::vector<double> kv((size_t)N);
-        for (int64_t i = 0; i < N; ++i) {
-            double d = 0;
-            if (key.IsNull(i)) kn[(size_t)i] = 1;
-            else if (array_value_as_double(key, i, &d)) { kn[(size_t)i]=0; kv[(size_t)i]=d; }
-            else kn[(size_t)i] = 1;
-        }
-        sort_by(kv);
-    } else if (key.type_id() == arrow::Type::STRING || key.type_id() == arrow::Type::LARGE_STRING) {
-        // The rendered text of a string is the string: compare views into the
-        // array instead of a copy per row.
-        std::vector<std::string_view> kv((size_t)N);
-        const bool large = key.type_id() == arrow::Type::LARGE_STRING;
-        for (int64_t i = 0; i < N; ++i) {
-            if (key.IsNull(i)) { kn[(size_t)i] = 1; continue; }
-            kv[(size_t)i] = large ? static_cast<const arrow::LargeStringArray&>(key).GetView(i)
-                                  : static_cast<const arrow::StringArray&>(key).GetView(i);
-        }
-        sort_by(kv);
-    } else {
-        std::vector<std::string> kv((size_t)N);
-        for (int64_t i = 0; i < N; ++i) {
-            if (key.IsNull(i)) kn[(size_t)i] = 1;
-            else kv[(size_t)i] = cell_to_string(key, i);
-        }
-        sort_by(kv);
-    }
-}
-
-std::vector<int64_t> stable_sort_order(const arrow::Array& key, bool descending) {
-    return stable_sort_order({{&key, descending}});
+    if (key.empty()) return;
+    const arrow::DataType* type = key[0]->type().get();
+    if (type->id() == arrow::Type::DICTIONARY)
+        type = static_cast<const arrow::DictionaryType&>(*type).value_type().get();
+    const auto id = type->id();
+    if (id == arrow::Type::UINT64)
+        sort_by(uint64_t{0}, [](const arrow::Array& a, int64_t r) {
+            return static_cast<const arrow::UInt64Array&>(a).Value(r); });
+    else if (id == arrow::Type::DECIMAL128)
+        sort_by(arrow::Decimal128(), [](const arrow::Array& a, int64_t r) {
+            return arrow::Decimal128(static_cast<const arrow::Decimal128Array&>(a).GetValue(r)); });
+    else if (id == arrow::Type::DECIMAL256)
+        sort_by(arrow::Decimal256(), [](const arrow::Array& a, int64_t r) {
+            return arrow::Decimal256(static_cast<const arrow::Decimal256Array&>(a).GetValue(r)); });
+    else if (arrow::is_floating(id))
+        sort_by(0.0, [](const arrow::Array& a, int64_t r) {
+            double d = 0; array_value_as_double(a, r, &d); return d; });
+    else if (is_numeric_type(id) || id == arrow::Type::BOOL)
+        sort_by(int64_t{0}, [](const arrow::Array& a, int64_t r) {
+            int64_t v = 0; array_value_as_int64(a, r, &v); return v; });
+    else if (is_text_type(id))
+        sort_by(std::string_view(), [](const arrow::Array& a, int64_t r) {
+            std::string_view v; value_as_view(a, r, &v); return v; });
+    else
+        sort_by(std::string(), [](const arrow::Array& a, int64_t r) { return cell_to_string(a, r); });
 }
 
 // Several keys: stable sorts from the last key to the first, so the first
 // decides and each later one orders the ties before it.
-std::vector<int64_t> stable_sort_order(const std::vector<std::pair<const arrow::Array*, bool>>& keys) {
-    const int64_t N = keys.empty() ? 0 : keys.front().first->length();
-    std::vector<int64_t> order((size_t)N);
+std::vector<int64_t> stable_sort_order(const std::vector<std::pair<arrow::ArrayVector, bool>>& keys) {
+    int64_t n = 0;
+    if (!keys.empty()) for (const auto& ch : keys.front().first) n += ch->length();
+    std::vector<int64_t> order((size_t)n);
     std::iota(order.begin(), order.end(), (int64_t)0);
-    for (auto k = keys.rbegin(); k != keys.rend(); ++k)
-        stable_sort_positions(*k->first, k->second, order);
+    for (auto k = keys.rbegin(); k != keys.rend(); ++k) stable_sort_positions(k->first, k->second, order);
     return order;
 }
 
@@ -1059,23 +1067,13 @@ bool sort_rows_by_columns(TabularSource& src, const std::vector<std::pair<int, b
             for (const auto& ch : t->column((int)k)->chunks()) parts[k].push_back(ch);
     }
     if (src_row.empty()) return true;
-    std::vector<std::shared_ptr<arrow::Array>> flat(cols.size());
-    for (size_t k = 0; k < cols.size(); ++k) {
-        if (parts[k].size() == 1) flat[k] = parts[k][0];
-        else {
-            auto cc = arrow::Concatenate(parts[k]);
-            if (!cc.ok()) return true;
-            flat[k] = *cc;
-        }
-        parts[k].clear();
-    }
     if (cancel && cancel->load()) return false;
-    std::vector<std::pair<const arrow::Array*, bool>> by;
+    std::vector<std::pair<arrow::ArrayVector, bool>> by;
     for (const auto& k : keys)
-        by.push_back({flat[(size_t)(std::find(cols.begin(), cols.end(), k.first) - cols.begin())].get(),
-                      k.second});
+        by.push_back({parts[(size_t)(std::find(cols.begin(), cols.end(), k.first) - cols.begin())], k.second});
+    parts.clear();
     std::vector<int64_t> order = stable_sort_order(by);
-    flat.clear();
+    by.clear();
     if (cancel && cancel->load()) return false;
     std::vector<char> keep;
     if (subset) {
@@ -1098,9 +1096,8 @@ bool sort_rows_by_columns(TabularSource& src, const std::vector<std::pair<int, b
 // convenience; for ordering huge files, a query engine is the right tool),
 // but with `project` (an export, where --select names what is written) only
 // the selected columns and the sort column, and each column is gathered
-// straight from the chunks read and released once gathered. Numeric columns
-// sort numerically, others by their rendered text, matching the interactive
-// `s` sort; nulls sort last and ties keep input order (stable).
+// straight from the chunks read and released once gathered. The order is
+// stable_sort_positions', as in the interactive `s` sort.
 std::string build_sort(std::unique_ptr<TabularSource>& src,
                         const Config& cfg, bool project) {
     auto schema = src->schema();
@@ -1174,23 +1171,10 @@ std::string build_sort(std::unique_ptr<TabularSource>& src,
 
     std::vector<int64_t> order;
     {
-        std::vector<std::shared_ptr<arrow::Array>> flats;
-        std::vector<std::pair<const arrow::Array*, bool>> by;
-        for (const auto& k : keys) {
-            const size_t key_k = (size_t)(std::find(out_cols.begin(), out_cols.end(), k.first) - out_cols.begin());
-            const arrow::ChunkedArray key(cols[key_k], schema->field(k.first)->type());
-            std::shared_ptr<arrow::Array> flat;
-            if (key.num_chunks() == 1) flat = key.chunk(0);
-            else if (key.num_chunks() == 0)
-                flat = arrow::MakeArrayOfNull(key.type(), 0).ValueOrDie();
-            else {
-                auto cc = arrow::Concatenate(key.chunks());
-                if (!cc.ok()) return "--sort: concat column failed: " + cc.status().ToString();
-                flat = cc.ValueOrDie();
-            }
-            flats.push_back(flat);
-            by.push_back({flats.back().get(), k.second});
-        }
+        std::vector<std::pair<arrow::ArrayVector, bool>> by;
+        for (const auto& k : keys)
+            by.push_back({cols[(size_t)(std::find(out_cols.begin(), out_cols.end(), k.first) - out_cols.begin())],
+                          k.second});
         order = stable_sort_order(by);
     }
 

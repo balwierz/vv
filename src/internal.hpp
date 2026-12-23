@@ -410,6 +410,8 @@ inline bool resolve_dict_cell(const arrow::Array& a, int64_t r,
     *out_idx = idx;
     return true;
 }
+// Stable-sort `order`, positions into the chunks of `key` one after another.
+void stable_sort_positions(const arrow::ArrayVector& key, bool descending, std::vector<int64_t>& order);
 
 int effective_threads(const Config& cfg);
 

@@ -50,6 +50,20 @@ def main():
             sys.stderr.write("tui_sorted_view: %s: rows %d-%d, %d of %d not drawn: %s\n"
                              % (label, lo, hi, len(missing), len(want), " ".join(missing[:8])))
             rc = 1
+    # Equal keys keep the file's order, NaN comes after every number and nulls
+    # last, in both directions, as in --sort. (std::sort shuffled the ties, and
+    # NaN keys left the rows in no order.)
+    keys = [(1.0, 2.0, float("nan"), None)[i % 4] for i in range(80)]
+    path = os.path.join(tmp, "ties.parquet")
+    pq.write_table(pa.table({"key": pa.array(keys, pa.float64()), "name": ["t%d" % i for i in range(80)]}), path)
+    for arg, order in (("key", (0, 1, 2, 3)), ("key:desc", (1, 0, 2, 3))):
+        txt, _raw, _hung = run(vv, ["--sort", arg, path], [], cols=60, rows=95, budget=20)
+        names = list(dict.fromkeys(re.findall(r"\bt\d+\b", txt)))
+        want = ["t%d" % i for r in order for i in range(r, 80, 4)]
+        if names != want:
+            sys.stderr.write("tui_sorted_view: --sort %s: got %s, want %s\n"
+                             % (arg, " ".join(names[:30]), " ".join(want[:30])))
+            rc = 1
     return rc
 
 

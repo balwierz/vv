@@ -298,6 +298,49 @@ def sorts_as_python(rng):
 
 
 @case(needs=("pyarrow",))
+def sorts_every_type(rng):
+    """Integers past 2^53, uint64 past int64, NaN, decimals, categoricals of
+    numbers, times: ordered by value, stable, NaN then nulls last."""
+    import decimal
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    n = 600
+    pick = lambda vals: [rng.choice(vals + [None]) for _ in range(n)]
+    b = 2**60
+    nan = float("nan")
+    D = decimal.Decimal
+    big = D("12345678901234567890.12")
+    cols = {
+        "i": pa.array(pick([b, b + 1, b + 2, -b, 0]), pa.int64()),
+        "u": pa.array(pick([2**64 - 1, 2**64 - 2, 2**63, 5]), pa.uint64()),
+        "d": pa.array(pick([1.5, nan, -2.0, float("inf"), float("-inf"), 0.0])),
+        "h": pa.array([None if v is None else np.float16(v) for v in pick([1.5, nan, -2.0, 0.25])], pa.float16()),
+        "dec": pa.array(pick([big, big + D("0.01"), D("-1.00")]), pa.decimal128(30, 2)),
+        "cat": pa.array(pick([10, 9, 100, -5]), pa.int64()).dictionary_encode(),
+        "catf": pa.array(pick([10.0, 9.5, nan, -5.0])).dictionary_encode(),
+        "ts": pa.array(pick([1700000000000000001, 1700000000000000002, 5]), pa.timestamp("ns")),
+        "bl": pa.array(pick([True, False])),
+        "bin": pa.array(pick([b"b", b"a", b"\xff"]), pa.binary()),
+    }
+    t = pa.table({**cols, "row": pa.array(range(n), pa.int64())})
+    with pa.OSFile(path("st.arrow"), "wb") as f, pa.ipc.new_file(f, t.schema) as w:
+        for part in t.combine_chunks().to_batches(max_chunksize=97):
+            w.write_batch(part)
+    for c, a in cols.items():
+        vals = a.cast(pa.int64()).to_pylist() if c == "ts" else a.to_pylist()
+        isnan = lambda v: isinstance(v, (float, np.floating)) and v != v
+        for desc in (False, True):
+            real = [k for k in range(n) if vals[k] is not None and not isnan(vals[k])]
+            real.sort(key=lambda k: vals[k], reverse=desc)      # reverse keeps ties in order
+            want = real + [k for k in range(n) if vals[k] is not None and isnan(vals[k])]
+            want += [k for k in range(n) if vals[k] is None]
+            arg = c + (":desc" if desc else "")
+            same(ok("--tsv", "--no-header", "--select", "row", "--sort", arg, path("st.arrow")).split(),
+                 [str(k) for k in want], "--sort " + arg)
+
+
+@case(needs=("pyarrow",))
 def exports_round_trip(rng):
     import pyarrow.feather as feather
     import pyarrow.parquet as pq
