@@ -1632,6 +1632,7 @@ class TableTUI {
     // The narrowest clipped column worth drawing; below it the header shows a
     // "›" in the space left instead.
     static constexpr int kMinClipW = 3;
+    static constexpr int kMinOverlayCols = 24, kMinOverlayRows = 6;   // draw()
 
     bool col_is_visible(int c) const {
         return c >= 0 && c < (int)col_visible_.size() ? col_visible_[c] : true;
@@ -1818,19 +1819,24 @@ class TableTUI {
         return row_boxes_.empty() ? top_row_ : row_boxes_.back().row + 1;
     }
 
+    // `val` in exactly `w` columns, right-aligned for `ra`. A value that does
+    // not fit keeps its beginning and ends in the ellipsis: a number shown by
+    // its last digits would read as another number.
     static std::string fit(const std::string& val, int w, bool ra) {
-        int dw = display_width(val);
-        if (ra) {
-            if (dw > w) return val.substr(dw - w);
-            return std::string(w - dw, ' ') + val;
+        w = std::max(0, w);
+        const int dw = display_width(val);
+        if (dw <= w) {
+            const std::string pad((size_t)(w - dw), ' ');
+            return ra ? pad + val : val + pad;
         }
-        if (dw > w) {
-            bool has_ell = val.size() >= 3 && val.compare(val.size()-3, 3, g_box->ell) == 0;
-            std::string base = has_ell ? val.substr(0, val.size()-3) : val;
-            if ((int)base.size() > w - 1) base.resize(w - 1);
-            return base + g_box->ell;
-        }
-        return val + std::string(w - dw, ' ');
+        const int ew = display_width(g_box->ell);
+        if (w < ew) return std::string((size_t)w, '.');
+        std::string base = val;
+        if (base.ends_with(g_box->ell)) base.resize(base.size() - std::strlen(g_box->ell));
+        base.resize(utf8_prefix_for_width(base, w - ew));
+        base += g_box->ell;
+        base.append((size_t)std::max(0, w - display_width(base)), ' ');   // half of a wide character
+        return base;
     }
 
     // A cell of `col`: fitted to its width, or, for a clipped column, laid out
@@ -3843,12 +3849,16 @@ private:
                 draw_data_row(data_top_y() + y, top_row_ + y, vc);
         }
         draw_status(vc);
-        draw_detail_pane();  // overlay if detail_row_ >= 0
-        if (stats_open_)      draw_stats_overlay();
-        if (freq_open_)       draw_freq_overlay();
-        if (col_picker_open_)   draw_col_picker();
-        if (theme_picker_open_) draw_theme_picker();
-        if (help_open_)       draw_help_overlay();
+        // An overlay's frame and padding need some room; without it the
+        // window shows the table alone (the overlay's keys still work).
+        if (scr_c_ >= kMinOverlayCols && scr_r_ >= kMinOverlayRows) {
+            draw_detail_pane();  // overlay if detail_row_ >= 0
+            if (stats_open_)      draw_stats_overlay();
+            if (freq_open_)       draw_freq_overlay();
+            if (col_picker_open_)   draw_col_picker();
+            if (theme_picker_open_) draw_theme_picker();
+            if (help_open_)       draw_help_overlay();
+        }
         refresh();
     }
 

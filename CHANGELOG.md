@@ -94,6 +94,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - vvg: frozen columns follow a column's resize, hide and move and the zoom.
 - vvg: canceling a filter or sort leaves the previous one in the Filter box,
   the header, exports and *Copy Command*; they took the canceled one.
+- **Terminal viewer: a number wider than its column** ends in `…`; it lost its
+  first digits, so 9_182_736_455 in a narrowed column read as 6_455. Text is
+  cut between characters, not inside one.
+- Terminal viewer: windows of one to three columns no longer stop it.
 
 ## [1.39.0] - 2026-12-07
 

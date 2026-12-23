@@ -6432,6 +6432,14 @@ else
     echo "  skip  tui_wide_column_not_blank (python3 not found)"
 fi
 
+# A narrowed number or text ends in "…", and no window size, down to one
+# column, stops the viewers or their overlays.
+if [ -n "$TUI_PTY" ]; then
+    bg_check tui_small_windows python3 "$HERE/tui_small_window_check.py" "$VV" "$DATA/tiny.parquet" "$(bg_dir tui_small_windows)"
+else
+    echo "  skip  tui_small_windows (python3 not found)"
+fi
+
 # Auto-launched TUI that can't initialise (bad TERM, no -i) must note the
 # fallback on stderr instead of silently degrading to a static table.
 if [ -n "$TUI_PTY" ]; then
