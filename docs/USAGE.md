@@ -1210,12 +1210,39 @@ row	column	before.parquet	after.csv
 
 Two files of any formats, compared by value: the columns only one has, the
 row counts, and the first `-n` differing cells (10 by default), row by row in
-file order — there is no key and no join. Cells compare as the exporters
+file order (`--key` below matches rows by value instead). Cells compare as the exporters
 write them, so a CSV and the Parquet file made from it are the same; a
 column of another type or the columns in another order are noted without
 making the files differ. `--select`, `--filter`, `-r` and `--tab` apply to
 both. Exit 0 when the tables are the same, 1 when they differ; `--json` gives
 the counts and differences as JSON.
+
+### `--key COL[,COL]` (match the rows by key)
+
+```
+$ vv --diff --key gene_id v1.parquet v2.tsv
+note: the rows are in another order
+rows only in v1.parquet: 1 of 4
+gene_id
+g2
+rows only in v2.tsv: 1 of 4
+gene_id
+g9
+rows that differ: 1 of the 3 with a key in both
+gene_id	column	v1.parquet	v2.tsv
+g3	score	0.5	0.7
+```
+
+Row by row, one inserted row makes every row after it differ. With `--key`,
+rows are matched by the values of the named columns: the keys only one file
+has, then the cells that differ under the same key. Rows in another order are
+noted and do not make the files differ. `-n` limits each list. A key on two
+rows of one file is an error that names it; add a column that tells the rows
+apart (`--key Chr,Start,End`).
+
+The first file is read into hashes, about 35 bytes a row at any row width (10
+million rows: 0.7 GB in all, 3 s), and is read again for the rows printed. A
+file from standard input is read once; the other one is then hashed.
 
 ## `--fingerprint` (a checksum of the values)
 

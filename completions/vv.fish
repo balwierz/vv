@@ -165,6 +165,7 @@ complete -c vv -c vh -l info               -d 'How the file is stored: compressi
 complete -c vv -c vh -l contigs            -d 'BAM/CRAM/SAM, VCF/BCF: list reference sequences + detect assembly'
 complete -c vv -c vh -l check              -d 'Do the files agree on their reference sequences?'
 complete -c vv -c vh -l diff               -d 'Compare two tables: columns, row counts, differing cells'
+complete -c vv -c vh -l key -x -a '(__vv_columns)' -d 'With --diff: match rows by these columns'
 complete -c vv -c vh -l seq-stats          -d 'FASTA/FASTQ: count, lengths, N50, GC, Q20/Q30'
 complete -c vv -c vh -l bins -x            -d 'bigWig: N bins per window with mean, min, max, coverage'
 complete -c vv -c vh -l no-provenance      -d 'Write no vv.* metadata into Parquet / Arrow output'

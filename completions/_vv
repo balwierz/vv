@@ -181,6 +181,7 @@ _vv() {
         '--contigs[List reference sequences (name, length) and detect the assembly]' \
         '--check[Do the files agree on their reference sequences? (the first is the reference)]' \
         '--diff[Compare two tables: columns, row counts, differing cells]' \
+        '--key[With --diff: match rows by these columns]:columns:_vv_columns' \
         '--seq-stats[FASTA/FASTQ summary: count, lengths, N50, GC, Q20/Q30]' \
         '--bins+[bigWig: N bins per window with mean, min, max, coverage]:bins: ' \
         '--no-provenance[Write no vv.* metadata into Parquet / Arrow output]' \

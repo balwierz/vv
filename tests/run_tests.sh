@@ -7541,6 +7541,9 @@ fi
 if require "transcript annotations" python3; then
     bg_check annotations run_with_timeout 300 python3 "$HERE/annotation_check.py" "$VV" "$(bg_dir annotations)"
 fi
+if require "--diff --key" python3; then
+    bg_check diff_key run_with_timeout 300 python3 "$HERE/diff_key_check.py" "$VV" "$(bg_dir diff_key)"
+fi
 if require "Excel workbooks" python3 && python3 -c "import openpyxl" 2>/dev/null; then
     bg_check xlsx_workbooks run_with_timeout 300 python3 "$HERE/xlsx_check.py" "$VV" "$(bg_dir xlsx_workbooks)"
 fi

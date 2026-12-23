@@ -130,6 +130,7 @@ struct Config {
     bool        check          = false;  // --check A B …: do the files agree on
                                          // their reference sequences?
     bool        diff           = false;  // --diff A B: compare two tables' values
+    std::string diff_key;                // --key COL[,COL]: match --diff's rows by these
     int64_t     bins           = 0;      // --bins N: bigWig summary, N bins per window
     bool        no_provenance  = false;  // --no-provenance: no vv.* keys in output files
     bool        fingerprint    = false;  // --fingerprint: SHA-256 of the --tsv text per file

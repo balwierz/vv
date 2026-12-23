@@ -735,10 +735,16 @@ GFF, a table). Exit 1 on a mismatch; \fB\-\-json\fR for JSON.
 .B \-\-diff
 With two files: compare their tables by value \(en the columns only one
 has, the row counts and the first \fB\-n\fR differing cells (10 by default),
-row by row in file order, without a key. Cells compare as exported, so a
+row by row in file order (or by \fB\-\-key\fR). Cells compare as exported, so a
 CSV and its Parquet conversion are the same; type and column-order changes
 are noted. \fB\-\-select\fR, \fB\-\-filter\fR, \fB\-r\fR and \fB\-\-tab\fR
 apply to both. Exit 1 when they differ; \fB\-\-json\fR for JSON.
+.TP
+.BI \-\-key " col" [, col ...]
+With \fB\-\-diff\fR: match the rows by the values of these columns instead of
+by their place, and list the keys only one file has and the cells that differ
+under the same key. Another row order is noted, not a difference. A key on two
+rows of one file is an error.
 .TP
 .B \-\-fingerprint
 For each file, print the SHA-256 of the text \fB\-\-tsv\fR writes with the

@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `--per-transcript` gives one typed row per transcript. `--expand INFO,CSQ`
   unpacks both. vvg offers the same choice under its tab bar, and takes
   `--expand` and `--per-transcript`.
+- `--diff --key COL[,COL]`: match the rows of two tables by key instead of by
+  place. Lists the keys only one of them has and the cells that differ under
+  the same key; a repeated key is an error.
 
 ### Changed
 - `-r`, `--regions-file` and vvg's Region: a row that overlaps several

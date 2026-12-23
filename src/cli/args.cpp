@@ -346,12 +346,16 @@ static void print_usage(const char* prog) {
         "                      mismatch; --json for the machine-readable form\n"
         "  --diff A B          compare two tables in any formats: columns only in\n"
         "                      one, row counts, and the first -n differing cells\n"
-        "                      (default 10), row by row in file order (no key).\n"
+        "                      (default 10), row by row in file order.\n"
         "                      Values compare as exported, so a CSV and its\n"
         "                      Parquet conversion are the same (type and column\n"
         "                      order changes are noted).\n"
         "                      --select / --filter / -r apply to both. Exit 1\n"
         "                      when they differ; --json for the machine form\n"
+        "  --key <COL,...>     with --diff: match the rows by these columns, not\n"
+        "                      by their place: the rows only one file has, and\n"
+        "                      the cells that differ, named by key. A key on\n"
+        "                      two rows of a file is an error\n"
         "  --bins <N>          bigWig: N bins per -r window (else per chromosome)\n"
         "                      with mean, min, max and coverage (the share of\n"
         "                      bases with a value), from the file's zoom levels\n"
@@ -589,6 +593,10 @@ static int64_t number_arg(const char* option, const char* text, int64_t least, i
 static void refuse_two_outputs(const Config& cfg) {
     std::vector<const char*> answers, forms;
     if (cfg.check)        answers.push_back("--check");
+    if (!cfg.diff_key.empty() && !cfg.diff) {
+        std::fprintf(stderr, "--key needs --diff\n");
+        std::exit(2);
+    }
     if (cfg.diff)         answers.push_back("--diff");
     if (cfg.validate)     answers.push_back("--validate");
     if (cfg.list_columns) answers.push_back("--list-columns");
@@ -760,6 +768,8 @@ Config parse_args(int argc, char** argv) {
             cfg.check = true;
         } else if (!std::strcmp(argv[i], "--diff")) {
             cfg.diff = true;
+        } else if (!std::strcmp(argv[i], "--key") && i + 1 < argc) {
+            cfg.diff_key = argv[++i];
         } else if (!std::strcmp(argv[i], "--no-provenance")) {
             cfg.no_provenance = true;
         } else if (!std::strcmp(argv[i], "--fingerprint")) {
@@ -959,7 +969,7 @@ Config parse_args(int argc, char** argv) {
                 "--arrow", "--feather",
                 "--compression", "--unique", "--value-counts", "--percentiles", "--sample", "--filter",
                 "--select", "--cols", "--image-mode", "--tab", "--theme",
-                "--expand", "--samples", "--matrix", "--slice", "--on-bad-row", "--bad-rows", "--compute", "--types",
+                "--expand", "--samples", "--matrix", "--slice", "--key", "--on-bad-row", "--bad-rows", "--compute", "--types",
                 "--delimiter", "--in-delimiter", "-d", "--header", "--bins",
                 "-f", "--fasta", "--box", "--index",
                 "--exclude-flags", "--ff", "--require-flags", "--rf",

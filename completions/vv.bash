@@ -103,7 +103,7 @@ _vv() {
             ;;
         # Column-name lists: complete the current comma-segment from the file's
         # actual columns. -o nospace so the user can keep appending with a comma.
-        --select|--cols|--region-cols|--value-counts|--unique)
+        --select|--cols|--region-cols|--key|--value-counts|--unique)
             _vv_complete_columns ','
             (( ${#COMPREPLY[@]} )) && compopt -o nospace 2>/dev/null
             return
@@ -212,7 +212,7 @@ _vv() {
                 --parquet --arrow --feather --compression
                 --json --ndjson --md --markdown
                 --select --cols --filter
-                --schema --describe --count --stats --info --contigs --check --diff --no-provenance --fingerprint --seq-stats --flatten --tree --pretty --json-paths --no-tree --gt-stats --validate --decode-pileup --pileup --text
+                --schema --describe --count --stats --info --contigs --check --diff --key --no-provenance --fingerprint --seq-stats --flatten --tree --pretty --json-paths --no-tree --gt-stats --validate --decode-pileup --pileup --text
                 --exclude-flags --ff --require-flags --rf --min-mapq --min-bq --count-orphans --ignore-overlaps
                 --in-delimiter --header
                 --expand --per-transcript --formats --list-columns --list-tabs --on-bad-row --bad-rows --compute --types
