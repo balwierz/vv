@@ -1227,6 +1227,15 @@ jobs:
       # The suite ran on Linux only for 15+ releases, so "Build (macOS)" green
       # meant "it compiles and prints its help" — not one reader was ever
       # exercised on macOS. These two steps mirror the Linux job.
+      # duckdb, h5py and numcodecs have no wheel for Homebrew's Python; pip
+      # keeps the ones it compiles (some 20 minutes) in its cache directory.
+      - name: Python version (cache key)
+        id: py
+        run: echo "v=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/pip
+          key: pip-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.v }}-duckdb1.5.6
       - name: Install pyarrow (venv)
         run: |
           python3 -m venv /tmp/vvpy
