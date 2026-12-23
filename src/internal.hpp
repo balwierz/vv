@@ -923,11 +923,6 @@ int64_t count_filter_matches(const arrow::Table& tbl, const FilterExpr& expr,
 std::vector<int> union_with_filter(
  const std::vector<int>& base, const FilterExpr& expr);
 
-std::shared_ptr<arrow::Table> project_to_requested(
- const std::shared_ptr<arrow::Table>& tbl,
- const std::vector<int>& read_indices,
- const std::vector<int>& requested);
-
 // ── autoSql parser (minimal, hand-rolled) ────────────────────────────────────
 //
 // Parses the bigBed-embedded autoSql definition into an ordered list of

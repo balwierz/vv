@@ -4,6 +4,7 @@
 // Document modes (markdown, text, JSON documents) and shared CLI helpers.
 
 #include "internal.hpp"
+#include "rows.hpp"
 
 #include <deque>
 
@@ -154,16 +155,12 @@ bool tui_wanted(const Config& cfg) {
 //
 // Honours -n N (0 = all), --tail N and --filter 'line contains "..."'.
 int emit_text_stream(TabularSource& src, const Config& cfg) {
-    const std::vector<int> col = {0};
-    FilterExpr fx;
-    const bool have_filter = !cfg.filter_expr.empty();
-    if (have_filter) {
-        std::string ferr;
-        if (!parse_filter_expr(cfg.filter_expr, *src.schema(), &fx, &ferr)) {
-            std::fprintf(stderr, "vv: %s: --filter: %s\n",
-                         cfg.path.c_str(), ferr.c_str());
-            return 1;
-        }
+    Config line;                       // the one column, whatever --select says
+    line.filter_expr = cfg.filter_expr;
+    RowStream in;
+    if (auto e = in.open(src, line, true); !e.empty()) {
+        std::fprintf(stderr, "vv: %s: %s\n", cfg.path.c_str(), e.c_str());
+        return 1;
     }
     // A trailing line with no terminator must stay that way. Only TextSource
     // knows; anything else (stdin) is treated as newline-terminated.
@@ -181,16 +178,9 @@ int emit_text_stream(TabularSource& src, const Config& cfg) {
                               // the file's last line
     if (tail) src.set_retain_all(false);
 
-    for (int c = 0; !truncated; ++c) {
-        src.ensure(c);
-        if (c >= src.num_chunks()) break;
-        if (have_filter && !chunk_may_match(src, c, fx)) continue;   // its bounds rule it out
-        std::shared_ptr<arrow::Table> tbl;
-        if (auto st = src.read_chunk(c, col, &tbl); !st.ok() || !tbl) { note_chunk_error(st); continue; }
-        if (have_filter) {
-            tbl = apply_filter(tbl, fx, col);
-            if (!tbl) continue;
-        }
+    while (!truncated) {
+        const auto tbl = in.next();
+        if (!tbl) break;
         for (int ch = 0; ch < tbl->column(0)->num_chunks(); ++ch) {
             auto arr = std::static_pointer_cast<arrow::StringArray>(
                            tbl->column(0)->chunk(ch));

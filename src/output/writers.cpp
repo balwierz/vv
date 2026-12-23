@@ -337,9 +337,8 @@ std::string write_delimited(TabularSource& src, const Config& cfg) {
 // Cells are HTML-escaped only minimally — pipes are backslash-escaped (the
 // one character that breaks the table structure) and embedded newlines
 // become <br>. Honours --select, --filter, -n, --no-header.
-static std::string md_escape_cell(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 4);
+static void md_append_cell(std::string& out, std::string_view s) {
+    out += "| ";
     for (char c : s) {
         switch (c) {
             case '|':  out += "\\|"; break;
@@ -348,7 +347,7 @@ static std::string md_escape_cell(const std::string& s) {
             default:   out += c;
         }
     }
-    return out;
+    out += ' ';
 }
 
 // Returns "" on success, an error message otherwise (see write_delimited).
@@ -359,42 +358,30 @@ std::string write_markdown(TabularSource& src, const Config& cfg) {
     in.limit(cfg.head_rows);
     const int show_cols = (int)in.columns().size();
 
+    std::string buf;
     if (!cfg.no_header) {
-        for (int ci = 0; ci < show_cols; ++ci)
-            std::printf("| %s ", md_escape_cell(in.schema()->field(ci)->name()).c_str());
-        std::printf("|\n");
-        for (int ci = 0; ci < show_cols; ++ci) std::printf("| --- ");
-        std::printf("|\n");
+        for (int ci = 0; ci < show_cols; ++ci) md_append_cell(buf, in.schema()->field(ci)->name());
+        buf += "|\n";
+        for (int ci = 0; ci < show_cols; ++ci) buf += "| --- ";
+        buf += "|\n";
     }
-
-    struct ChunkCursor {
-        const arrow::ChunkedArray* col;
-        int     chunk_idx    = 0;
-        int64_t row_in_chunk = 0;
-        const arrow::Array& current() const { return *col->chunk(chunk_idx); }
-        void advance() {
-            if (++row_in_chunk >= col->chunk(chunk_idx)->length()) {
-                ++chunk_idx; row_in_chunk = 0;
-            }
-        }
-    };
     while (auto t = in.next()) {
-        const arrow::Table& table = *t;
-        std::vector<ChunkCursor> cursors;
-        cursors.reserve(show_cols);
-        for (int ci = 0; ci < show_cols; ++ci)
-            cursors.push_back({table.column(ci).get()});
-        for (int64_t r = 0; r < table.num_rows(); ++r) {
-            for (int ci = 0; ci < show_cols; ++ci) {
-                auto& cur = cursors[ci];
-                std::string val = cell_to_display_string(cur.current(), cur.row_in_chunk);
-                if (val == NULL_SYMBOL) val.clear();
-                std::printf("| %s ", md_escape_cell(val).c_str());
-                cur.advance();
+        std::vector<ColCursor> cur((size_t)show_cols);
+        for (int ci = 0; ci < show_cols; ++ci) {
+            cur[(size_t)ci].col = t->column(ci).get();
+            cur[(size_t)ci].seek(0);
+        }
+        for (int64_t r = 0; r < t->num_rows(); ++r) {
+            for (ColCursor& c : cur) {
+                const std::string val = cell_to_display_string(*c.arr, c.off);
+                md_append_cell(buf, val == NULL_SYMBOL ? std::string_view() : std::string_view(val));
+                c.next();
             }
-            std::printf("|\n");
+            buf += "|\n";
+            if (buf.size() > (1 << 20)) { out_write(buf.data(), buf.size()); buf.clear(); }
         }
     }
+    out_write(buf.data(), buf.size());
     return "";
 }
 

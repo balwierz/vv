@@ -5,6 +5,7 @@
 // naming style, lengths, assembly)?
 
 #include "internal.hpp"
+#include "core/rows.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -54,14 +55,9 @@ std::string scan_chrom_column(const std::string& path, const Config& cfg, Contig
     if (loc.chrom < 0)
         return "no reference sequences: no header lists them and no chromosome column was found";
     std::unordered_set<std::string> seen;
-    for (int ch = 0;; ++ch) {
-        src->ensure(ch);
-        if (ch >= src->num_chunks()) break;
-        std::shared_ptr<arrow::Table> t;
-        if (auto st = src->read_chunk(ch, {loc.chrom}, &t); !st.ok() || !t) {
-            note_chunk_error(st);
-            continue;
-        }
+    RowStream in;
+    in.open(*src, {loc.chrom});
+    while (const auto t = in.next())
         for (const auto& arr : t->column(0)->chunks())
             for (int64_t r = 0; r < arr->length(); ++r) {
                 if (arr->IsNull(r)) continue;
@@ -71,7 +67,6 @@ std::string scan_chrom_column(const std::string& path, const Config& cfg, Contig
                     out->lengths.push_back(0);
                 }
             }
-    }
     if (auto st = run_read_status(*src); !st.ok()) return shorten_reader_error(st.ToString());
     out->source = "data (column '" + schema->field(loc.chrom)->name() + "')";
     return "";
@@ -267,33 +262,24 @@ namespace {
 // `cols`.
 class RowCursor {
 public:
-    RowCursor(TabularSource& src, std::vector<int> cols, const FilterExpr* fx)
-        : src_(src), cols_(std::move(cols)), fx_(fx) {
-        read_set_ = fx_ ? union_with_filter(cols_, *fx_) : cols_;
-        for (int c : cols_)
-            pos_.push_back((int)(std::find(read_set_.begin(), read_set_.end(), c) - read_set_.begin()));
+    RowCursor(TabularSource& src, std::vector<int> cols, const FilterExpr* fx) {
+        in_.open(src, std::move(cols), fx);
     }
     // The next row's cells; false at the end.
     bool next(std::vector<std::string>* cells) {
         while (!t_ || r_ >= t_->num_rows()) {
-            src_.ensure(chunk_);
-            if (chunk_ >= src_.num_chunks()) return false;
-            std::shared_ptr<arrow::Table> t;
-            const auto st = fx_ ? read_filtered_chunk(src_, chunk_, read_set_, *fx_, &t)
-                                : src_.read_chunk(chunk_, read_set_, &t);
-            ++chunk_;
-            if (!st.ok()) { note_chunk_error(st); continue; }
-            if (!t) continue;
+            const auto t = in_.next();
+            if (!t) return false;
             auto one = t->CombineChunks();
             if (!one.ok()) { note_chunk_error(one.status()); continue; }
             t_ = *one;
             r_ = 0;
         }
-        cells->resize(cols_.size());
-        for (size_t k = 0; k < cols_.size(); ++k) {
+        cells->resize(in_.columns().size());
+        for (size_t k = 0; k < cells->size(); ++k) {
             std::string& s = (*cells)[k];
             s.clear();
-            const auto& col = t_->column(pos_[k]);
+            const auto& col = t_->column((int)k);
             const arrow::Array& a = *col->chunk(0);
             if (a.IsNull(r_)) s = std::string("\0null", 5);
             else append_cell(a, r_, s);
@@ -303,10 +289,7 @@ public:
     }
 
 private:
-    TabularSource&                src_;
-    std::vector<int>              cols_, read_set_, pos_;
-    const FilterExpr*             fx_;
-    int                           chunk_ = 0;
+    RowStream                     in_;
     std::shared_ptr<arrow::Table> t_;
     int64_t                       r_ = 0;
 };

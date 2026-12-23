@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   bar) and gives no rows, exit code 0, in every format. It was an error in tabix text, BCF, BAM and CRAM,
   which ended a query with other windows as well, and silent elsewhere. An
   absent FASTA sequence stays an error.
-
+- `--heatmap` draws the rows `--filter` keeps and the columns `--select`
+  names; both were ignored.
 - Exports of wide VCF files: 30,000 records of 2,504 samples take 1.2 s
   instead of 7.4 s and 580 MB instead of 750 MB as TSV. `--expand` reads each
   packed cell once, not once per key (120 keys, 20,000 records: 4.5 s to

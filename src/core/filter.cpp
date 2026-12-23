@@ -1435,27 +1435,6 @@ std::vector<int64_t> filter_rows(TabularSource& src, const FilterExpr& expr,
     return keep;
 }
 
-// Project `tbl` (which may contain extra columns loaded for the filter) down
-// to the user's requested columns, in `requested_indices`-source-order.
-std::shared_ptr<arrow::Table> project_to_requested(
- const std::shared_ptr<arrow::Table>& tbl,
- const std::vector<int>& read_indices,
- const std::vector<int>& requested) {
-    if (read_indices == requested) return tbl;
-    std::vector<std::shared_ptr<arrow::ChunkedArray>> cols;
-    arrow::FieldVector fields;
-    for (int r : requested) {
-        for (size_t k = 0; k < read_indices.size(); ++k) {
-            if (read_indices[k] == r) {
-                cols.push_back(tbl->column((int)k));
-                fields.push_back(tbl->schema()->field((int)k));
-                break;
-            }
-        }
-    }
-    return arrow::Table::Make(arrow::schema(fields), cols, tbl->num_rows());
-}
-
 // The windows of a --regions-file: BED lines, their first three fields
 // separated by tabs or, in a line without one, spaces. Always 0-based
 // half-open. `#`, track, browser and blank lines are skipped.

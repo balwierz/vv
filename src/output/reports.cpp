@@ -4,6 +4,7 @@
 // --validate, --describe, --unique, --sample, --tail, --sort, --distinct.
 
 #include "internal.hpp"
+#include "core/rows.hpp"
 
 #include <deque>
 
@@ -334,25 +335,15 @@ std::string validate_lociss(const std::string& path) {
 // Distinct" from summarize_columns. `Mean` / `Std` / percentiles only for
 // numeric columns; `Distinct` only for the others, capped at 16.
 std::string print_describe(TabularSource& src, const Config& cfg) {
-    std::vector<std::string> unknown;
-    std::vector<int> requested = select_field_indices(src, cfg, &unknown);
-    if (!unknown.empty()) return unknown_columns_error(src, unknown);
-
-    FilterExpr fx;
-    bool have_filter = false;
-    if (!cfg.filter_expr.empty()) {
-        std::string ferr;
-        if (!parse_filter_expr(cfg.filter_expr, *src.schema(), &fx, &ferr))
-            return "--filter: " + ferr;
-        have_filter = true;
-    }
+    RowStream in;
+    if (auto e = in.open(src, cfg, false); !e.empty()) return e;
     // --describe summarises the WHOLE table by default (Config::head_rows
     // defaults to 10, the table-view preview size — but a describe over only
     // the first 10 rows would be misleading). Honour -n only when the user set
     // it explicitly, matching the --json/--md/--parquet output paths.
     SummaryOptions opt;
-    opt.cols        = requested;
-    opt.filter      = have_filter ? &fx : nullptr;
+    opt.cols        = in.columns();
+    opt.filter      = in.filter();
     opt.max_rows    = (!cfg.head_rows_set || cfg.head_rows <= 0) ? -1 : (int64_t)cfg.head_rows;
     opt.percentiles = cfg.percentiles;
     opt.threads     = effective_threads(cfg);
@@ -454,7 +445,7 @@ std::string print_describe(TabularSource& src, const Config& cfg) {
     std::vector<std::vector<std::string>> rows;
     for (size_t k = 0; k < stats.size(); ++k) {
         auto& cs = stats[k];
-        const auto dtype = src.schema()->field(requested[k])->type();
+        const auto dtype = in.schema()->field((int)k)->type();
         const bool temporal = cs.temporal;
         auto fmt = [&](double v) { return temporal ? format_temporal_value(v, dtype) : fmt_num(v); };
         std::string mn, mx, me;
@@ -761,17 +752,11 @@ gather_table(const arrow::Table& t, const std::vector<int64_t>& idx) {
     return arrow::Table::Make(t.schema(), cols, (int64_t)idx.size());
 }
 
-// Chunk `c` of `src`, columns `cols`, through `fx` when `have_filter`; null
-// when it cannot be read or nothing is left.
-static std::shared_ptr<arrow::Table> read_filtered(TabularSource& src, int c,
-                                                   const std::vector<int>& cols,
-                                                   const FilterExpr& fx, bool have_filter,
-                                                   LateReadTally* tally = nullptr) {
-    std::shared_ptr<arrow::Table> tbl;
-    if (auto st = have_filter ? read_filtered_chunk(src, c, cols, fx, &tbl, tally) : src.read_chunk(c, cols, &tbl);
-        !st.ok() || !tbl) { note_chunk_error(st); return nullptr; }
-    if (!tbl || tbl->num_rows() == 0) return nullptr;
-    return tbl;
+// A failed read ends a report in an error, not in a shorter table: the
+// source is replaced, so no later check would see its status.
+static std::string read_error(const TabularSource& src) {
+    const auto st = run_read_status(src);
+    return st.ok() ? "" : shorten_reader_error(st.ToString());
 }
 
 // --sample N: N rows chosen uniformly without replacement (reservoir
@@ -784,18 +769,10 @@ std::string build_sample(std::unique_ptr<TabularSource>& src,
     if (N <= 0) return "";
 
     // Every column, so the user can still --select after.
-    int n_fields = src->schema()->num_fields();
-    std::vector<int> all_cols;
-    for (int i = 0; i < n_fields; ++i) all_cols.push_back(i);
-
-    FilterExpr fx;
-    bool have_filter = false;
-    if (!cfg.filter_expr.empty()) {
-        std::string ferr;
-        if (!parse_filter_expr(cfg.filter_expr, *src->schema(), &fx, &ferr))
-            return "--filter: " + ferr;
-        have_filter = true;
-    }
+    Config every;
+    every.filter_expr = cfg.filter_expr;
+    RowStream in;
+    if (auto e = in.open(*src, every, true); !e.empty()) return e;
 
     // Each sampled row: its index among the kept rows, the piece holding a
     // copy of it, and its row there (piece -1: still in the current chunk).
@@ -806,12 +783,7 @@ std::string build_sample(std::unique_ptr<TabularSource>& src,
     int64_t piece_rows = 0;
     std::mt19937_64 rng(std::random_device{}());
     int64_t M = 0;
-    LateReadTally tally;
-    for (int c = 0; ; ++c) {
-        src->ensure(c);
-        if (c >= src->num_chunks()) break;
-        auto tbl = read_filtered(*src, c, all_cols, fx, have_filter, &tally);
-        if (!tbl) continue;
+    while (auto tbl = in.next()) {
         for (int64_t r = 0; r < tbl->num_rows(); ++r, ++M) {
             if (M < N) { res.push_back({M, -1, r}); continue; }
             std::uniform_int_distribution<int64_t> dist(0, M);
@@ -851,9 +823,7 @@ std::string build_sample(std::unique_ptr<TabularSource>& src,
             piece_rows = (int64_t)res.size();
         }
     }
-    // A stream that failed part-way is an error, not a shorter table.
-    if (!src->read_status().ok())
-        return shorten_reader_error(src->read_status().ToString());
+    if (auto e = read_error(*src); !e.empty()) return e;
     auto hidden_from_src = src->hidden_for_display();
     std::string old_path = src->path();
     if (M == 0) {
@@ -892,46 +862,25 @@ std::string build_tail(std::unique_ptr<TabularSource>& src,
     int N = cfg.tail_rows;
     if (N <= 0) return "";
 
-    int n_fields = src->schema()->num_fields();
-    std::vector<int> all_cols;
-    for (int i = 0; i < n_fields; ++i) all_cols.push_back(i);
-
-    FilterExpr fx;
-    bool have_filter = false;
-    if (!cfg.filter_expr.empty()) {
-        std::string ferr;
-        if (!parse_filter_expr(cfg.filter_expr, *src->schema(), &fx, &ferr))
-            return "--filter: " + ferr;
-        have_filter = true;
-    }
+    Config every;
+    every.filter_expr = cfg.filter_expr;
+    RowStream in;
+    if (auto e = in.open(*src, every, true); !e.empty()) return e;
 
     std::deque<std::shared_ptr<arrow::Table>> kept;
     int64_t kept_rows = 0, M = 0;   // M: every row the filter keeps
     if (src->random_access()) {
         int c = src->num_chunks() - 1;
-        LateReadTally tally;
         for (; c >= 0 && kept_rows < N; --c) {
-            auto tbl = read_filtered(*src, c, all_cols, fx, have_filter, &tally);
+            auto tbl = in.read(c);
             if (!tbl) continue;
             kept_rows += tbl->num_rows();
             kept.push_front(std::move(tbl));
         }
         M = kept_rows;
-        const std::vector<int> fcols = union_with_filter({}, fx);
-        for (int i = 0; i <= c; ++i) {
-            if (!have_filter) { M += src->chunk_meta(i).num_rows; continue; }
-            if (!chunk_may_match(*src, i, fx)) continue;
-            std::shared_ptr<arrow::Table> t;
-            if (auto st = src->read_chunk(i, fcols, &t); st.ok() && t) M += count_filter_matches(*t, fx, fcols);
-            else note_chunk_error(st);
-        }
+        for (int i = 0; i <= c; ++i) M += in.count(i);
     } else {
-        LateReadTally tally;
-        for (int c = 0; ; ++c) {
-            src->ensure(c);
-            if (c >= src->num_chunks()) break;
-            auto tbl = read_filtered(*src, c, all_cols, fx, have_filter, &tally);
-            if (!tbl) continue;
+        while (auto tbl = in.next()) {
             kept_rows += tbl->num_rows();
             M += tbl->num_rows();
             kept.push_back(std::move(tbl));
@@ -941,9 +890,7 @@ std::string build_tail(std::unique_ptr<TabularSource>& src,
             }
         }
     }
-    // A stream that failed part-way is an error, not a shorter table.
-    if (!src->read_status().ok())
-        return shorten_reader_error(src->read_status().ToString());
+    if (auto e = read_error(*src); !e.empty()) return e;
     auto hidden_from_src = src->hidden_for_display();
     std::string old_path = src->path();
     if (kept.empty()) {
@@ -1115,12 +1062,10 @@ std::string build_sort(std::unique_ptr<TabularSource>& src,
         keys.push_back({idx, k.desc});
     }
 
-    FilterExpr fx; bool have_filter = false;
+    FilterExpr fx;
     if (!cfg.filter_expr.empty()) {
         std::string ferr;
-        if (!parse_filter_expr(cfg.filter_expr, *schema, &fx, &ferr))
-            return "--filter: " + ferr;
-        have_filter = true;
+        if (!parse_filter_expr(cfg.filter_expr, *schema, &fx, &ferr)) return "--filter: " + ferr;
     }
 
     // The columns of the result, in schema order: --select's, or a matrix
@@ -1139,27 +1084,16 @@ std::string build_sort(std::unique_ptr<TabularSource>& src,
     }
     const bool all = out_cols.empty();
     if (all) for (int i = 0; i < n_fields; ++i) out_cols.push_back(i);
-    const std::vector<int> read_set = have_filter ? union_with_filter(out_cols, fx) : out_cols;
-    std::vector<int> pos(out_cols.size());
-    for (size_t k = 0; k < out_cols.size(); ++k)
-        pos[k] = (int)(std::find(read_set.begin(), read_set.end(), out_cols[k]) - read_set.begin());
 
     // Each result column's chunks, as read.
     std::vector<arrow::ArrayVector> cols(out_cols.size());
-    int64_t N = 0;
-    LateReadTally tally;
-    for (int c = 0; ; ++c) {
-        src->ensure(c);
-        if (c >= src->num_chunks()) break;
-        auto tbl = read_filtered(*src, c, read_set, fx, have_filter, &tally);
-        if (!tbl) continue;
-        N += tbl->num_rows();
+    RowStream in;
+    in.open(*src, out_cols, &fx);
+    while (auto tbl = in.next())
         for (size_t k = 0; k < out_cols.size(); ++k)
-            for (const auto& ch : tbl->column(pos[k])->chunks()) cols[k].push_back(ch);
-    }
-    // A stream that failed part-way is an error, not a shorter table.
-    if (!src->read_status().ok())
-        return shorten_reader_error(src->read_status().ToString());
+            for (const auto& ch : tbl->column((int)k)->chunks()) cols[k].push_back(ch);
+    const int64_t N = in.rows();
+    if (auto e = read_error(*src); !e.empty()) return e;
     auto hidden_from_src = src->hidden_for_display();
     std::string old_path = src->path();
 
@@ -1234,8 +1168,7 @@ std::string build_row_subset(std::unique_ptr<TabularSource>& src,
         }
         N += (int64_t)local.size();
     }
-    if (!src->read_status().ok())
-        return shorten_reader_error(src->read_status().ToString());
+    if (auto e = read_error(*src); !e.empty()) return e;
     std::vector<std::shared_ptr<arrow::ChunkedArray>> cols;
     for (int k = 0; k < n; ++k)
         cols.push_back(std::make_shared<arrow::ChunkedArray>(std::move(parts[(size_t)k]),
@@ -1260,30 +1193,11 @@ std::string build_distinct(std::unique_ptr<TabularSource>& src,
     ExactFloats exact;   // the row key must not merge floats by rounding
     // The columns to compare on (and to keep) are the ones the output would
     // show: --select if given, else the visible set.
-    std::vector<std::string> unknown;
-    std::vector<int> proj = select_field_indices(*src, cfg, &unknown, false);
-    if (!unknown.empty())
-        return "--select: unknown column '" + unknown[0] + "'";
-    if (proj.empty())
-        return "--distinct: no columns to compare";
-
-    auto src_schema = src->schema();
-    arrow::FieldVector pf;
-    for (int i : proj) pf.push_back(src_schema->field(i));
-    auto proj_schema = arrow::schema(pf);
-
-    FilterExpr fx; bool have_filter = false;
-    if (!cfg.filter_expr.empty()) {
-        std::string ferr;
-        if (!parse_filter_expr(cfg.filter_expr, *src_schema, &fx, &ferr))
-            return "--filter: " + ferr;
-        have_filter = true;
-    }
-    const std::vector<int> read_set = have_filter ? union_with_filter(proj, fx) : proj;
-    const int np = (int)proj.size();
-    std::vector<int> pos((size_t)np);
-    for (int k = 0; k < np; ++k)
-        pos[(size_t)k] = (int)(std::find(read_set.begin(), read_set.end(), proj[(size_t)k]) - read_set.begin());
+    RowStream in;
+    if (auto e = in.open(*src, cfg, false); !e.empty()) return e;
+    const auto proj_schema = in.schema();
+    const int np = (int)in.columns().size();
+    if (np == 0) return "--distinct: no columns to compare";
 
     // Keep the first occurrence of each distinct projected row. The key joins
     // each cell's rendered text with a null marker and a unit separator that a
@@ -1292,18 +1206,13 @@ std::string build_distinct(std::unique_ptr<TabularSource>& src,
     std::string key;
     std::vector<std::shared_ptr<arrow::Table>> pieces;
     int64_t N = 0, M = 0;
-    LateReadTally tally;
-    for (int c = 0; ; ++c) {
-        src->ensure(c);
-        if (c >= src->num_chunks()) break;
-        auto tbl = read_filtered(*src, c, read_set, fx, have_filter, &tally);
-        if (!tbl) continue;
+    while (auto tbl = in.next()) {
         const int64_t n = tbl->num_rows();
         N += n;
         std::vector<std::shared_ptr<arrow::ChunkedArray>> pcols((size_t)np);
         std::vector<std::shared_ptr<arrow::Array>> flat((size_t)np);
         for (int k = 0; k < np; ++k) {
-            pcols[(size_t)k] = tbl->column(pos[(size_t)k]);
+            pcols[(size_t)k] = tbl->column(k);
             if (pcols[(size_t)k]->num_chunks() == 1) { flat[(size_t)k] = pcols[(size_t)k]->chunk(0); continue; }
             auto cc = arrow::Concatenate(pcols[(size_t)k]->chunks());
             if (!cc.ok()) return "--distinct: concat column failed: " + cc.status().ToString();
@@ -1330,10 +1239,7 @@ std::string build_distinct(std::unique_ptr<TabularSource>& src,
         M += (int64_t)keep.size();
         pieces.push_back(arrow::Table::Make(proj_schema, out, (int64_t)keep.size()));
     }
-    // A stream that failed part-way is an error, not fewer distinct rows: the
-    // source is replaced below, so no later check would see its status.
-    if (auto st = run_read_status(*src); !st.ok())
-        return shorten_reader_error(st.ToString());
+    if (auto e = read_error(*src); !e.empty()) return e;
     std::string old_path = src->path();
 
     std::shared_ptr<arrow::Table> distinct = empty_table(proj_schema);

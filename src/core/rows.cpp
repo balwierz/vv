@@ -63,6 +63,15 @@ std::shared_ptr<arrow::Table> RowStream::read(int chunk) {
     return project(std::move(t));
 }
 
+int64_t RowStream::count(int chunk) {
+    if (!fx_) return src_->chunk_meta(chunk).num_rows;
+    if (!chunk_may_match(*src_, chunk, *fx_)) return 0;
+    const std::vector<int> cols = union_with_filter({}, *fx_);
+    std::shared_ptr<arrow::Table> t;
+    if (auto st = src_->read_chunk(chunk, cols, &t); !st.ok() || !t) { note_chunk_error(st); return 0; }
+    return count_filter_matches(*t, *fx_, cols);
+}
+
 // Whether the first `rows` rows of `cols` columns may be built as one table:
 // up to 4 M cells. Past that they are read chunk by chunk: `-n 20000` of a
 // 28,523-gene matrix built 570 M cells (5.6 GB) before writing any.
@@ -105,7 +114,12 @@ std::shared_ptr<arrow::Table> RowStream::next() {
 arrow::Result<std::shared_ptr<arrow::Table>> RowStream::rest() {
     std::vector<std::shared_ptr<arrow::Table>> parts;
     while (auto t = next()) parts.push_back(std::move(t));
-    if (parts.empty()) return arrow::Table::MakeEmpty(schema_);
+    if (parts.empty()) {
+        std::vector<std::shared_ptr<arrow::ChunkedArray>> none;
+        for (const auto& f : schema_->fields())
+            none.push_back(std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{}, f->type()));
+        return arrow::Table::Make(schema_, none, 0);
+    }
     if (parts.size() == 1) return parts[0];
     return arrow::ConcatenateTables(parts);
 }

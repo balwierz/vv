@@ -4,6 +4,7 @@
 // The non-interactive table, vertical view and schema footer.
 
 #include "internal.hpp"
+#include "core/rows.hpp"
 
 // ── ASCII table drawing ───────────────────────────────────────────────────────
 
@@ -137,54 +138,19 @@ int detect_terminal_width() {
 std::string print_vertical_table(TabularSource& src, const Config& cfg) {
     auto schema     = src.schema();
     int  n_fields   = schema->num_fields();
-    std::vector<std::string> unknown;
-    std::vector<int> col_indices = select_field_indices(src, cfg, &unknown);
-    if (!unknown.empty()) return unknown_columns_error(src, unknown);
-    int  show_fields = (int)col_indices.size();
-    FilterExpr fx;
-    bool have_filter = false;
-    if (!cfg.filter_expr.empty()) {
-        std::string ferr;
-        if (!parse_filter_expr(cfg.filter_expr, *schema, &fx, &ferr))
-            return "--filter: " + ferr;
-        have_filter = true;
-    }
-    std::vector<int> read_indices = have_filter
-        ? union_with_filter(col_indices, fx) : col_indices;
-
-    int64_t tr          = src.total_rows();
-    int64_t rows_wanted = (cfg.head_rows <= 0) ? (tr >= 0 ? tr : INT64_MAX)
-                                               : (int64_t)cfg.head_rows;
-
-    std::shared_ptr<arrow::Table> data;
-    if (cfg.head_rows > 0 && !have_filter) {
-        note_chunk_error(src.read_first(rows_wanted, read_indices, &data));
-    } else {
-        int64_t need = rows_wanted;
-        for (int c = 0; need > 0; ++c) {
-            src.ensure(c);
-            if (c >= src.num_chunks()) break;
-            std::shared_ptr<arrow::Table> chunk;
-            if (auto st = have_filter ? read_filtered_chunk(src, c, read_indices, fx, &chunk)
-                                      : src.read_chunk(c, read_indices, &chunk);
-                !st.ok()) { note_chunk_error(st); continue; }
-            if (!chunk || chunk->num_rows() == 0) continue;
-            if (chunk->num_rows() > need) chunk = chunk->Slice(0, need);
-            need -= chunk->num_rows();
-            if (!data) data = chunk;
-            else {
-                auto r = arrow::ConcatenateTables({data, chunk});
-                if (r.ok()) data = r.ValueOrDie();
-            }
-        }
-    }
-    if (!data || data->num_rows() == 0) {
+    RowStream in;
+    if (auto e = in.open(src, cfg, false); !e.empty()) return e;
+    in.limit(cfg.head_rows);
+    const std::vector<int>& col_indices = in.columns();
+    const int show_fields = (int)col_indices.size();
+    const int64_t tr = src.total_rows();   // -1: not known before reading
+    auto read = in.rest();
+    if (!read.ok()) return read.status().ToString();
+    const std::shared_ptr<arrow::Table> data = *read;
+    if (data->num_rows() == 0) {
         std::printf("[0 rows x %d columns]\n", n_fields);
         return "";
     }
-    if (read_indices != col_indices)
-        data = project_to_requested(data, read_indices, col_indices);
-
     int64_t n_records = data->num_rows();
 
     // Per-field flag: integer columns skip the max_col_w truncation.
@@ -318,65 +284,15 @@ std::string print_vertical_table(TabularSource& src, const Config& cfg) {
 std::string print_table(TabularSource& src, const Config& cfg,
                         bool with_footer) {
     auto schema = src.schema();
-    std::vector<std::string> unknown;
-    std::vector<int> col_indices = select_field_indices(src, cfg, &unknown);
-    if (!unknown.empty()) return unknown_columns_error(src, unknown);
-    int show_cols = (int)col_indices.size();
-    FilterExpr fx;
-    bool have_filter = false;
-    if (!cfg.filter_expr.empty()) {
-        std::string ferr;
-        if (!parse_filter_expr(cfg.filter_expr, *schema, &fx, &ferr))
-            return "--filter: " + ferr;
-        have_filter = true;
-    }
-    std::vector<int> read_indices = have_filter
-        ? union_with_filter(col_indices, fx) : col_indices;
-
-    int64_t tr          = src.total_rows();
-    int64_t rows_wanted = (cfg.head_rows <= 0) ? (tr >= 0 ? tr : INT64_MAX)
-                                               : (int64_t)cfg.head_rows;
-
-    // Collect rows up to rows_wanted. For head_rows > 0 we can ask the source
-    // for a partial read (Parquet uses a RecordBatchReader to avoid decoding
-    // a whole row group just to display the first handful of rows). Skip
-    // the fast path when --filter is active.
-    std::shared_ptr<arrow::Table> data;
-    if (cfg.head_rows > 0 && !have_filter) {
-        note_chunk_error(src.read_first(rows_wanted, read_indices, &data));
-    } else {
-        int64_t need = rows_wanted;
-        for (int c = 0; need > 0; ++c) {
-            src.ensure(c);
-            if (c >= src.num_chunks()) break;
-            std::shared_ptr<arrow::Table> chunk;
-            if (auto st = have_filter ? read_filtered_chunk(src, c, read_indices, fx, &chunk)
-                                      : src.read_chunk(c, read_indices, &chunk);
-                !st.ok()) { note_chunk_error(st); continue; }
-            if (!chunk || chunk->num_rows() == 0) continue;
-            if (chunk->num_rows() > need) chunk = chunk->Slice(0, need);
-            need -= chunk->num_rows();
-            if (!data) data = chunk;
-            else {
-                auto r = arrow::ConcatenateTables({data, chunk});
-                if (r.ok()) data = r.ValueOrDie();
-            }
-        }
-    }
-    // Nothing matched (or nothing to read): draw the header and the
-    // "0 rows" footer, as for an empty file, rather than print nothing.
-    if (!data) {
-        arrow::FieldVector fv;
-        for (int i : read_indices) fv.push_back(schema->field(i));
-        auto empty = arrow::Table::MakeEmpty(arrow::schema(fv));
-        if (!empty.ok()) return "";
-        data = empty.ValueOrDie();
-    }
-    // Drop filter-only columns from `data` so the display loop's column
-    // indices line up with col_indices (the user-requested set).
-    if (read_indices != col_indices)
-        data = project_to_requested(data, read_indices, col_indices);
-
+    RowStream in;
+    if (auto e = in.open(src, cfg, false); !e.empty()) return e;
+    in.limit(cfg.head_rows);
+    const std::vector<int>& col_indices = in.columns();
+    const int show_cols = (int)col_indices.size();
+    const int64_t tr = src.total_rows();   // -1: not known before reading
+    auto read = in.rest();
+    if (!read.ok()) return read.status().ToString();
+    const std::shared_ptr<arrow::Table> data = *read;
     int64_t n_display = data->num_rows();
     int     num_cols  = schema->num_fields();
 
@@ -459,7 +375,7 @@ std::string print_table(TabularSource& src, const Config& cfg,
     int64_t total = (tr >= 0) ? tr : n_display;
     std::printf("\n%s[%lld rows x %d columns]%s%s\n",
                 g_color.meta_key, (long long)total, num_cols, g_color.reset,
-                (have_filter && n_display == 0) ? "  no rows match --filter" : "");
+                (in.filter() && n_display == 0) ? "  no rows match --filter" : "");
 
     // A matrix tab's schema lists 24 of its genes; --schema lists them all.
     if (with_footer) print_schema_block(src, src.is_matrix_tab() ? 24 : 0);

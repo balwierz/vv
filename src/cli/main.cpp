@@ -7,6 +7,7 @@
 // main(): open the input and dispatch to the requested mode.
 
 #include "internal.hpp"
+#include "core/rows.hpp"
 
 #include <functional>
 
@@ -821,18 +822,14 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
             while (src->total_rows() < 0) src->ensure(src->num_chunks());
             total = src->total_rows();
         } else {
-            FilterExpr fx; std::string ferr;
-            if (!parse_filter_expr(cfg.filter_expr, *src->schema(), &fx, &ferr)) {
-                report(cfg.path, std::string("--filter: ") + ferr); return 1;
-            }
-            std::vector<int> read_set = union_with_filter({}, fx);
+            Config every;
+            every.filter_expr = cfg.filter_expr;
+            RowStream in;
+            if (auto e = in.open(*src, every, true); !e.empty()) { report(cfg.path, e); return 1; }
             for (int c = 0; ; ++c) {
                 src->ensure(c);
                 if (c >= src->num_chunks()) break;
-                if (!chunk_may_match(*src, c, fx)) continue;   // its bounds rule it out
-                std::shared_ptr<arrow::Table> tbl;
-                if (auto st = src->read_chunk(c, read_set, &tbl); !st.ok() || !tbl) { note_chunk_error(st); continue; }
-                total += count_filter_matches(*tbl, fx, read_set);
+                total += in.count(c);
             }
         }
         if (!run_read_status(*src).ok()) {

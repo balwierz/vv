@@ -39,6 +39,8 @@ public:
     // The rows of one chunk that match, null for none; outside next()'s order
     // and limit, for a source with random access.
     std::shared_ptr<arrow::Table> read(int chunk);
+    // How many rows read(chunk) would give, from the filter's columns alone.
+    int64_t count(int chunk);
 
     int64_t rows() const { return rows_; }     // given by next() so far
     int     chunk() const { return chunk_; }   // the first one next() has not read

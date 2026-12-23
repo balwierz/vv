@@ -5,6 +5,7 @@
 // --value-counts and vvg's Column tab, in one pass over a source.
 
 #include "internal.hpp"
+#include "rows.hpp"
 
 #include <cmath>
 #include <limits>
@@ -138,15 +139,21 @@ std::string summarize_columns(TabularSource& src, const SummaryOptions& opt,
     if (const char* e = std::getenv("VV_DESCRIBE_SAMPLE_CAP"); e && std::atoll(e) > 0)
         sample_cap = std::atoll(e);
 
-    const bool have_filter = opt.filter && !opt.filter->groups.empty();
-    const std::vector<int> read_set = have_filter
-        ? union_with_filter(opt.cols, *opt.filter) : opt.cols;
-    std::vector<int> pos(n, -1);   // each column's place in read_set
-    {
-        std::vector<int> at(schema->num_fields(), -1);
-        for (size_t j = read_set.size(); j-- > 0;) at[(size_t)read_set[j]] = (int)j;
-        for (size_t k = 0; k < n; ++k) pos[k] = at[(size_t)opt.cols[k]];
-    }
+    RowStream in;
+    in.open(src, opt.cols, opt.filter);
+    in.limit(opt.max_rows);
+    // Before each chunk: the rows passed so far, for a progress bar.
+    bool cancelled = false;
+    int64_t passed = 0;
+    in.before_chunk([&] {
+        if (opt.rows_done && in.chunk() > 0) {
+            const ChunkMeta m = src.chunk_meta(in.chunk() - 1);
+            *opt.rows_done += m.first_row + m.num_rows - passed;
+            passed = m.first_row + m.num_rows;
+        }
+        cancelled = opt.cancel && opt.cancel->load();
+        return !cancelled;
+    });
     // A wide table is summarised on several threads, a column per thread at
     // a time: each column's statistics are its own, so nothing depends on the
     // thread count. Not for a column whose text cannot be computed
@@ -157,26 +164,11 @@ std::string summarize_columns(TabularSource& src, const SummaryOptions& opt,
         if (!format_thread_safe(*schema->field(opt.cols[k])->type())) threads = 1;
     const bool exact_floats = opt.value_counts;
 
-    int64_t rows_left = opt.max_rows < 0 ? INT64_MAX : opt.max_rows;
-    for (int c = 0; rows_left > 0; ++c) {
-        if (opt.cancel && opt.cancel->load()) return kExportCanceled;
-        src.ensure(c);
-        if (c >= src.num_chunks()) break;
-        if (have_filter && !chunk_may_match(src, c, *opt.filter)) {   // its bounds rule it out
-            if (opt.rows_done) *opt.rows_done += src.chunk_meta(c).num_rows;
-            continue;
-        }
-        std::shared_ptr<arrow::Table> tbl;
-        if (auto st = src.read_chunk(c, read_set, &tbl); !st.ok()) { note_chunk_error(st); continue; }
-        if (opt.rows_done && tbl) *opt.rows_done += tbl->num_rows();
-        if (have_filter) tbl = apply_filter(tbl, *opt.filter, read_set);
-        if (!tbl || tbl->num_rows() == 0) continue;
-        const int64_t take = std::min(tbl->num_rows(), rows_left);
-        if (take < tbl->num_rows()) tbl = tbl->Slice(0, take);
-
+    while (auto tbl = in.next()) {
+        const int64_t take = tbl->num_rows();
         auto summarize_column = [&](size_t k) {
             Acc& a = acc[k];
-            for (auto& ch : tbl->column(pos[k])->chunks()) {
+            for (auto& ch : tbl->column((int)k)->chunks()) {
                 const int64_t len = ch->length();
                 if (a.whole) widen(a, *ch);
                 for (int64_t r = 0; r < len; ++r) {
@@ -224,7 +216,7 @@ std::string summarize_columns(TabularSource& src, const SummaryOptions& opt,
         };
         if (threads > 1 && tbl->num_rows() * (int64_t)n >= (int64_t{1} << 16)) {
             for (size_t k = 0; k < n; ++k)
-                for (const auto& ch : tbl->column(pos[k])->chunks()) prepare_parallel_format(*ch);
+                for (const auto& ch : tbl->column((int)k)->chunks()) prepare_parallel_format(*ch);
             std::atomic<size_t> next{0};
             auto work = [&] {
                 std::optional<ExactFloats> ef;   // thread-local: hand it on
@@ -238,8 +230,8 @@ std::string summarize_columns(TabularSource& src, const SummaryOptions& opt,
         } else {
             for (size_t k = 0; k < n; ++k) summarize_column(k);
         }
-        rows_left -= take;
     }
+    if (cancelled) return kExportCanceled;
     // A stream that failed part-way (a malformed record, a truncated file)
     // must not be summarised as if the rows read so far were the whole table.
     if (!src.read_status().ok())

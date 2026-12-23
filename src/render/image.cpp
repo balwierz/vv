@@ -4,6 +4,7 @@
 // Terminal images: --heatmap and inline image protocols.
 
 #include "internal.hpp"
+#include "core/rows.hpp"
 
 // ── Terminal heatmap / image emission (kitty · sixel · half-block) ──────────
 //
@@ -299,8 +300,10 @@ static void emit(const PalImage& src, Mode mode) {
 // numeric columns), globally normalised, and emit it to the terminal.
 std::string render_heatmap(TabularSource& src, const Config& cfg) {
     auto schema = src.schema();
+    RowStream in;
+    if (auto e = in.open(src, cfg, false); !e.empty()) return e;
     std::vector<int> ncols;                          // numeric source columns
-    for (int i = 0; i < schema->num_fields(); ++i)
+    for (int i : in.columns())
         if (is_numeric_type(schema->field(i)->type()->id())) ncols.push_back(i);
     if (ncols.empty()) return "--heatmap: no numeric columns to plot";
 
@@ -315,11 +318,11 @@ std::string render_heatmap(TabularSource& src, const Config& cfg) {
     vals.reserve((size_t)W * 256);                    // avoid early reallocations
     int rows_read = 0;
     double lo = std::numeric_limits<double>::infinity(), hi = -lo;
-    for (int c = 0; rows_read < MAXROWS; ++c) {
-        src.ensure(c);
-        if (c >= src.num_chunks()) break;
-        std::shared_ptr<arrow::Table> tbl;
-        if (auto st = src.read_chunk(c, use, &tbl); !st.ok() || !tbl) { note_chunk_error(st); continue; }
+    RowStream cells;
+    cells.open(src, use, in.filter());
+    while (rows_read < MAXROWS) {
+        const auto tbl = cells.next();
+        if (!tbl) break;
         int64_t n = tbl->num_rows();
         for (int64_t r = 0; r < n && rows_read < MAXROWS; ++r, ++rows_read) {
             for (int j = 0; j < W; ++j) {
