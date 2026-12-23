@@ -1593,6 +1593,25 @@ QString MainWindow::freezeForTest(int n, int width) {
     v->selectionModel()->setCurrentIndex(m->index(3, v->frozenLogical().value(0)),
                                          QItemSelectionModel::ClearAndSelect);
     pump(100);
+    // The cursor column's tint, on a plain row and on a shaded one.
+    const int fc = v->frozenLogical().value(0);
+    const auto corner = [&](int row) {
+        const QRect r = o->visualRect(m->index(row, fc));
+        return o->viewport()->grab().toImage().pixelColor(r.right() - 2, r.top() + 2);
+    };
+    const QColor on0 = corner(0), on1 = corner(1);
+    v->selectionModel()->setCurrentIndex(m->index(3, m->columnCount() - 1), QItemSelectionModel::ClearAndSelect);
+    pump(50);
+    const int plain = on0 != corner(0), shaded = on1 != corner(1);
+    // A message shown for a moment gives the bar back to the tab's line.
+    refreshStatus();
+    const QString line = statusBar()->currentMessage();
+    statusBar()->showMessage(QStringLiteral("x"), 1);
+    pump(100);
+    std::printf("tint=%d,%d status-back=%d\n", plain, shaded, !line.isEmpty() && statusBar()->currentMessage() == line);
+    v->selectionModel()->setCurrentIndex(m->index(3, fc), QItemSelectionModel::ClearAndSelect);
+    hs->setValue(before);
+    pump(50);
     return QStringLiteral("frozen=%1 visible=%2 at-left=%3 width-ok=%4 scrolled=%5 kept=%6")
         .arg(names.join(QLatin1Char(','))).arg(o->isVisible() ? 1 : 0).arg(atLeft ? 1 : 0)
         .arg(o->width() == std::min(w, v->viewport()->width()) ? 1 : 0)

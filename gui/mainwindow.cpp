@@ -1224,6 +1224,12 @@ void MainWindow::buildProgressUI() {
     selTimer_->setInterval(100);
     connect(selTimer_, &QTimer::timeout, this, [this]{ updateSelectionSummary(); });
     statusBar()->addPermanentWidget(selSum_);
+    // A message shown for a few seconds leaves the bar empty: back to the tab's line.
+    connect(statusBar(), &QStatusBar::messageChanged, this, [this](const QString& text) {
+        if (text.isEmpty()) QMetaObject::invokeMethod(this, [this] {
+            if (statusBar()->currentMessage().isEmpty()) refreshStatus();
+        }, Qt::QueuedConnection);
+    });
     statusBar()->addPermanentWidget(progress_);
     statusBar()->addPermanentWidget(cancelBtn_);
 }

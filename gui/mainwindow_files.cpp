@@ -287,6 +287,7 @@ void MainWindow::buildTab(Tab* t, std::unique_ptr<TabularSource> src) {
                 updateDetail(cur);
                 if (cur.column() != prev.column()) {
                     view->viewport()->update();   // the column tint
+                    view->frozenView()->viewport()->update();
                     updateColumnLocation();
                     scheduleColumnWindow(view, qobject_cast<ArrowTableModel*>(view->model()));
                     if (colTimer_) colTimer_->start();

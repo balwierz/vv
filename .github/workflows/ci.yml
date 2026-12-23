@@ -551,6 +551,9 @@ jobs:
           # Frozen columns follow a resize, a zoom, a hide and a move.
           VVG_WINTEST=1 VVG_FREEZE=1,500 VVG_FREEZE_FOLLOW=1 ./build-gui/gui/vvg tests/data/tiny.parquet \
             | grep -qxF 'freeze-follow resize=1 zoom=1 hide=1 move=1'
+          # The cursor column's tint shows on plain and shaded rows; a message
+          # shown for a moment gives way to the tab's line.
+          VVG_WINTEST=1 VVG_FREEZE=1,500 ./build-gui/gui/vvg tests/data/tiny.parquet | grep -qxF 'tint=1,1 status-back=1'
           # Above VVG_STATS_AUTO_ROWS rows (default 10,000,000) the Column tab
           # summarises only on request, the cursor column only.
           VVG_WINTEST=1 VVG_STATS_AUTO_ROWS=10 VVG_COLSTATS=3 ./build-gui/gui/vvg tests/data/tiny.parquet \
@@ -1571,6 +1574,9 @@ jobs:
           # Frozen columns follow a resize, a zoom, a hide and a move.
           VVG_WINTEST=1 VVG_FREEZE=1,500 VVG_FREEZE_FOLLOW=1 ./build/gui/vvg tests/data/tiny.parquet \
             | grep -qxF 'freeze-follow resize=1 zoom=1 hide=1 move=1'
+          # The cursor column's tint shows on plain and shaded rows; a message
+          # shown for a moment gives way to the tab's line.
+          VVG_WINTEST=1 VVG_FREEZE=1,500 ./build/gui/vvg tests/data/tiny.parquet | grep -qxF 'tint=1,1 status-back=1'
           # Above VVG_STATS_AUTO_ROWS rows (default 10,000,000) the Column tab
           # summarises only on request, the cursor column only.
           VVG_WINTEST=1 VVG_STATS_AUTO_ROWS=10 VVG_COLSTATS=3 ./build/gui/vvg tests/data/tiny.parquet \

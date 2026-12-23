@@ -59,6 +59,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   back, not 64: `--tsv` of a 3.2 M-record BAM needs 210 MB instead of 990 MB.
 
 ### Fixed
+- vvg: the tint of the cursor's column was missing on shaded rows in some
+  styles and stayed on frozen columns after the cursor had left them; the
+  status bar stayed empty after a short message; a long column name left the
+  Details panel no room for the values.
 - `--describe` and `--value-counts` printed a report over part of the rows
   before the full one when a file was read again with a wider column type.
 - Terminal viewer: `:w` and `Y` after `vv --tab NAME` wrote and copied the

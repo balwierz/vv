@@ -15,6 +15,12 @@ public:
             QColor c = opt.palette.color(QPalette::Highlight);
             c.setAlpha(40);
             p->fillRect(opt.rect, c);
+            // The view has shaded the row by now; a style that shades the
+            // cell again would do it over the tint.
+            QStyleOptionViewItem o = opt;
+            o.features &= ~QStyleOptionViewItem::Alternate;
+            QStyledItemDelegate::paint(p, o, idx);
+            return;
         }
         QStyledItemDelegate::paint(p, opt, idx);
     }

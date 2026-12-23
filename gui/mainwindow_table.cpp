@@ -1065,7 +1065,15 @@ void MainWindow::showDetailRow(ArrowTableModel* m, int row) {
         put(rows - 1, 0, QStringLiteral("\u2026"));
         put(rows - 1, 1, tr("%L1 more columns: scroll the table to them").arg(more));
     }
-    if (relabel) detail_->resizeColumnToContents(0);
+    if (relabel) {
+        // A long name leaves the values half the panel; its tooltip is whole.
+        detail_->resizeColumnToContents(0);
+        // (The panel may not be laid out yet, hence 16 characters at least.)
+        const int most = std::max(detail_->viewport()->width() / 2, 16 * detail_->fontMetrics().averageCharWidth());
+        if (detail_->columnWidth(0) > most) detail_->setColumnWidth(0, most);
+        for (int r = 0; r < rows; ++r)
+            if (auto* it = detail_->item(r, 0)) it->setToolTip(it->text());
+    }
     detailModel_ = m; detailRow_ = row; detailCols_ = std::move(show);
 }
 
