@@ -448,6 +448,7 @@ private:
     void onFindReady(ArrowTableModel* m, qint64 matches);
 
     void stepSlice(int delta);
+    bool changeSlice(ArrowTableModel* m, int delta, bool absolute, int64_t target);
 
     void updateJsonDetail(JsonTab* jt, const QModelIndex& cur);
 
@@ -483,6 +484,7 @@ public:
         QStringList sort;   // one --sort per key, "COL[:asc|:desc]"
         bool ncbi = false, pileup = false, gtStats = false, contigs = false;
         int  slop = 0;
+        qint64 slice = -1;  // --slice, -1: not given
         bool session() const {
             return !region.isEmpty() || !tags.isEmpty() || pileup || gtStats || contigs || slop ||
                    !samples.isEmpty() || !matrix.isEmpty() || !types.isEmpty();
@@ -725,6 +727,7 @@ public:
     QString raceForTest(const QString& expr);
     QString detailForTest(int row, int col);
     QString columnStatsForTest(int col);
+    QString sliceForTest(int delta);
     QString computeColumnStatsForTest(int col);
     void setStatsAutoRowsForTest(int64_t n) { statsAutoRows_ = n; }
     QString waitColumnStatsForTest();

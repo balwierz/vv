@@ -1991,7 +1991,6 @@ public:
     int64_t       chunk_bytes(int i) const override { return inner_->chunk_bytes(i); }
     bool          random_access() const override { return inner_->random_access(); }
     bool          region_applied() const override { return inner_->region_applied(); }
-    bool          has_slices() const override { return inner_->has_slices(); }
     bool          is_matrix_tab() const override { return inner_->is_matrix_tab(); }
     arrow::Status read_status() const override {
         if (!status_.ok()) return status_;

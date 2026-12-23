@@ -61,6 +61,15 @@ int main(int argc, char** argv) {
         }
         else if (a == "--coords")                 { value(&tmp); view.ncbi = tmp.compare(QStringLiteral("NCBI"), Qt::CaseInsensitive) == 0; }
         else if (a == "--slop")                   { value(&tmp); view.slop = tmp.toInt(); }
+        else if (a == "--slice") {
+            value(&tmp);
+            bool ok = false;
+            view.slice = tmp.toLongLong(&ok);
+            if (!ok || view.slice < 0) {
+                std::fprintf(stderr, "vvg: --slice: '%s' is not a number of 0 or more\n", tmp.toLocal8Bit().constData());
+                return 2;
+            }
+        }
         else if (a == "--pileup")                 view.pileup = true;
         else if (a == "--gt-stats")               view.gtStats = true;
         else if (a == "--contigs")                view.contigs = true;
@@ -73,6 +82,7 @@ int main(int argc, char** argv) {
                         "  -r, --region R    region query (UCSC coordinates; --coords NCBI)\n"
                         "  --samples struct|long|text   VCF/BCF sample columns (as in vv)\n"
                         "  --matrix wide|long           HDF5 / AnnData matrix tabs (as in vv)\n"
+                        "  --slice N                    slice of a NumPy array of 3+ axes (as in vv)\n"
                         "  --types COL:TYPE,…           CSV / TSV column types (as in vv)\n"
                         "  --slop N, --tags LIST, --pileup, --gt-stats, --contigs\n"
                         "                    as in vv\n");

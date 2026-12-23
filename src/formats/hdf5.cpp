@@ -1166,7 +1166,8 @@ public:
     bool change_slice(int delta, bool absolute, int64_t target) override {
         Lock l(hdf5_mutex()); return in_->change_slice(delta, absolute, target);
     }
-    bool has_slices() const override { Lock l(hdf5_mutex()); return in_->has_slices(); }
+    int64_t slice_count() const override { Lock l(hdf5_mutex()); return in_->slice_count(); }
+    int64_t slice() const override { Lock l(hdf5_mutex()); return in_->slice(); }
     bool is_matrix_tab() const override { Lock l(hdf5_mutex()); return in_->is_matrix_tab(); }
     const std::string& path() const override { Lock l(hdf5_mutex()); return in_->path(); }
     std::string tab_label() const override { Lock l(hdf5_mutex()); return in_->tab_label(); }

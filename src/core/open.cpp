@@ -1768,13 +1768,13 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         return h5v::open_zarr_source(path, cfg, out);
     } else if (fends_ci(name, ".npz")) {
         std::unique_ptr<TabularSource> src;
-        std::string err = npz::open_npz_source(path, &src);
+        std::string err = npz::open_npz_source(path, cfg.slice, &src);
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";
     } else if (fends_ci(name, ".npy")) {
         std::unique_ptr<TabularSource> src;
-        std::string err = npz::open_npy_source(path, &src);
+        std::string err = npz::open_npy_source(path, cfg.slice, &src);
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";

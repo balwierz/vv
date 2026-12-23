@@ -108,6 +108,7 @@ std::string document_flag_error(const Config& cfg, DocKind kind) {
         {cfg.list_columns,             MD,   "--list-columns", "it has no columns"},
         {cfg.list_tabs,                BOTH, "--list-tabs", "it has no component tabs"},
         {!cfg.tab.empty(),             BOTH, "--tab",       "it has no component tabs"},
+        {cfg.slice >= 0,               BOTH, "--slice",     "it is not an array"},
         {!cfg.expand_col.empty(),      BOTH, "--expand",    md ? "it has no columns" : "its only column is `line`"},
         {!cfg.select_cols.empty(),     TX,   "--select",    "its only column is `line`"},
         {!cfg.parquet_out.empty(),     BOTH, "--parquet",   "it is not tabular"},
@@ -383,6 +384,7 @@ void fill_provenance(Config& cfg) {
     }
     if (!cfg.tab.empty())         p.emplace_back("vv.tab", cfg.tab);
     if (!cfg.region.empty())      p.emplace_back("vv.region", cfg.region);
+    if (cfg.slice >= 0)           p.emplace_back("vv.slice", std::to_string(cfg.slice));
     if (!cfg.filter_expr.empty()) p.emplace_back("vv.filter", cfg.filter_expr);
     if (!cfg.select_cols.empty()) p.emplace_back("vv.select", cfg.select_cols);
     if (!cfg.sort_col.empty()) {
@@ -486,6 +488,7 @@ std::string view_command_line(const Config& cfg) {
     }
     if (!cfg.samples.empty() && cfg.samples != "struct") opt("--samples", cfg.samples);
     if (!cfg.matrix.empty() && cfg.matrix != "wide") opt("--matrix", cfg.matrix);
+    if (cfg.slice > 0) opt("--slice", std::to_string(cfg.slice));
     if (!cfg.col_types.empty()) {
         std::string t;
         for (const auto& [c, ty] : cfg.col_types) t += (t.empty() ? "" : ",") + c + ":" + ty;

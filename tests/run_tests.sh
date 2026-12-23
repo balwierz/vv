@@ -5346,7 +5346,7 @@ PYEOF
             "$("$VV" --select 1-2 --tail 3 --tsv --no-header "$TMP/npzpaths_$K.npy" 2>/dev/null)"
     done
     assert_contains "npy_export_names_its_slice" "$("$VV" --tsv "$TMP/npzpaths_t3.npy" 2>&1 >/dev/null)" \
-        "reads its first slice"
+        "reads slice 0 of"
     assert_eq_file_inline "npy_export_of_two_axes_is_quiet" "$("$VV" --tsv "$TMP/npzpaths_c2.npy" 2>&1 >/dev/null)" ""
 fi
 # A deflated member is inflated with checkpoints: a read behind the stream

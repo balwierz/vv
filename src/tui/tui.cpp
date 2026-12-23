@@ -2667,9 +2667,13 @@ private:
         e.slop = 0;
         e.coords_one_based = false;
         if (t.has_region) e.region = t.region;
+        e.slice = src_->has_slices() ? src_->slice() : -1;
         e.tab.clear();
-        for (int i = 0; i < active_tab_; ++i)
-            if (tabs_[(size_t)i]->path == t.path) { e.tab = t.label; break; }   // not the file's first tab
+        // Named unless it is the file's first tab: a later one on screen, or
+        // the one --tab opened.
+        bool named = !base_cfg_.tab.empty() && t.path == base_cfg_.path;
+        for (int i = 0; i < active_tab_ && !named; ++i) named = tabs_[(size_t)i]->path == t.path;
+        if (named) e.tab = t.label;
         e.filter_expr = tab_->filter_active ? tab_->filter_expr_str : std::string();
         e.sort_col.clear();
         e.sort_then.clear();
@@ -2820,9 +2824,12 @@ private:
             strip_ws_inplace(arg);
             try {
                 int64_t n = std::stoll(arg);
-                if (!apply_slice_change(0, /*absolute=*/true, n)) {
+                if (!src_->has_slices())
                     cmd_err_ = "no slice axis here";
-                }
+                else if (n < 0 || n >= src_->slice_count())
+                    cmd_err_ = "slices 0 to " + std::to_string(src_->slice_count() - 1);
+                else
+                    apply_slice_change(0, /*absolute=*/true, n);
             } catch (...) {
                 cmd_err_ = "bad slice index: " + arg;
             }

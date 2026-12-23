@@ -244,6 +244,18 @@ QString MainWindow::columnStatsForTest(int col) {
     return waitColumnStatsForTest();
 }
 
+QString MainWindow::sliceForTest(int delta) {
+    auto sum = [this] {
+        const QString s = columnStatsForTest(0);
+        return s.section(QStringLiteral("sum="), 1).section(QLatin1Char(' '), 0, 0);
+    };
+    const QString before = sum();
+    stepSlice(delta);
+    const QString after = sum(), cmd = commandForActiveTab().section(QLatin1Char(' '), 0, -2);
+    reloadFile(activeTab()->fileId);
+    return QStringLiteral("sum=%1 then=%2 cmd=[%3] reloaded=%4").arg(before, after, cmd, sum());
+}
+
 // As columnStatsForTest, then a click on the Compute button when the
 // Column tab offers it.
 QString MainWindow::computeColumnStatsForTest(int col) {
@@ -1989,6 +2001,11 @@ int runWindowSelfTest(const QStringList& paths, const MainWindow::ViewOptions& v
     }
     if (const char* sr = std::getenv("VVG_RESTORE"); sr && *sr && *sr != '0' && paths.isEmpty())
         std::printf("restored files=%d\n", win.restoreSession());
+    // Optional slice step: VVG_SLICE=<delta> clicks the slice stepper of an
+    // array of 3+ axes and prints the first column's statistics before and
+    // after, the tab's command, and where a reload of the file leaves it.
+    if (const char* sl = std::getenv("VVG_SLICE"); sl && *sl)
+        std::printf("slice %s\n", win.sliceForTest(std::atoi(sl)).toUtf8().constData());
     if (const char* vs = std::getenv("VVG_VIEWSTATES"); vs && *vs && *vs != '0')
         win.dumpViewStatesForTest();
     if (const char* ss = std::getenv("VVG_SESSION_SAVE"); ss && *ss && *ss != '0') {

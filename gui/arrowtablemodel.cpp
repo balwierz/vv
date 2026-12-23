@@ -1253,9 +1253,9 @@ bool ArrowTableModel::summarize(const std::vector<int>& displayCols,
     return true;
 }
 
-bool ArrowTableModel::stepSlice(int delta) {
+bool ArrowTableModel::changeSlice(int delta, bool absolute, int64_t target) {
     if (computing_) return false;   // don't rebuild the source mid-recompute
-    if (!withSource([&](TabularSource& s) { return s.change_slice(delta, /*absolute=*/false, 0); }))
+    if (!withSource([&](TabularSource& s) { return s.change_slice(delta, absolute, target); }))
         return false;
     beginResetModel();
     clearChunkCache();

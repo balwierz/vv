@@ -727,6 +727,7 @@ TabViewState MainWindow::captureViewState(int i) const {
     ArrowTableModel* m = t ? t->model : nullptr;
     QTableView* v = t ? t->view : nullptr;
     if (!m || !v || !m->isReady()) return s;
+    s.slice = m->tabTraits().slice;
     s.filter = m->filterText();
     for (const auto& k : m->sortKeys())
         s.sort.append({m->columnName(k.col), k.order == Qt::DescendingOrder});
@@ -763,6 +764,7 @@ void MainWindow::applyViewState(ArrowTableModel* m, QTableView* v, TabViewState 
     Tab* t = tabOf(m);
     if (!t) return;
     if (!m->isReady()) { t->state = std::move(st); return; }
+    if (st.slice != m->tabTraits().slice) changeSlice(m, 0, /*absolute=*/true, st.slice);   // before the filter
     QHash<QString, int> byName;
     for (int c = m->columnCount() - 1; c >= 0; --c) byName.insert(m->columnName(c), c);   // the first wins
     auto colOf = [&byName](const QString& name) { return byName.value(name, -1); };
@@ -1507,6 +1509,10 @@ QStringList MainWindow::applyViewOptions(const ViewOptions& o) {
     auto* m = activeModel();
     auto* v = activeView();
     settle(m);                    // the tab's schema is read on its owner thread
+    if (m && o.slice >= 0) {
+        if (!m->tabTraits().slices) errs << tr("--slice: this tab has no axis to slice");
+        else changeSlice(m, 0, /*absolute=*/true, o.slice);
+    }
     if (m && v && !o.select.isEmpty()) {
         std::vector<std::string> unknown;
         const auto sel = m->selectColumns(o.select.toStdString(), &unknown);

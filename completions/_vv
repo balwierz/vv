@@ -24,7 +24,7 @@ _vv_file_arg() {
     valopts=(-n -w -c -@ --threads --decode-threads --delimiter --in-delimiter -d --header --color --theme --box
              -r --region --window --regions-file --region-cols --slop --coords
              --tail --sort --tags --expand --parquet --arrow --feather --compression
-             --on-bad-row --bad-rows --compute --types --bins --image-mode --samples --matrix -f --fasta --index --select --cols --filter --tab --unique --value-counts --percentiles
+             --on-bad-row --bad-rows --compute --types --bins --image-mode --samples --matrix --slice -f --fasta --index --select --cols --filter --tab --unique --value-counts --percentiles
              --sample --exclude-flags --ff --require-flags --rf --min-mapq --min-bq)
     local i tok
     for (( i = 2; i < CURRENT; i++ )); do
@@ -145,6 +145,7 @@ _vv() {
         '--heatmap[Render numeric columns as a terminal heatmap]' \
         '--image-mode+[Heatmap backend]:how:(auto kitty iterm sixel halfblock ascii)' \
         '--samples+[VCF/BCF sample columns]:how:(struct long text)' \
+        '--slice+[slice of a NumPy array of 3+ axes (0-based)]:slice:' \
         '--matrix+[HDF5 matrix tabs]:how:(wide long)' \
         '--json[Write a JSON array]' \
         '--ndjson[Write one JSON object per line]' \

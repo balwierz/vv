@@ -16,7 +16,7 @@ vvg -r chr17:43044295-43125483 calls.vcf.gz
 
 vvg takes vv's view flags — `--filter`, `--select`, `--sort`, `--tab`,
 `-r` / `--region` (with `--coords`, `--slop`), `--tags`, `--pileup`,
-`--gt-stats`, `--contigs`, `--samples`, `--matrix`, `--types` — and *Edit ▸ Copy as vv
+`--gt-stats`, `--contigs`, `--samples`, `--matrix`, `--slice`, `--types` — and *Edit ▸ Copy as vv
 Command* goes the other way.
 
 ![vvg: a Parquet file filtered and sorted](img/vvg/parquet.png)
@@ -46,7 +46,7 @@ Command* goes the other way.
   | BED, bedGraph, bigWig / bigBed, 2bit, FASTA, Cooler, GenBank | Region |
   | Parquet with chromosome / start / end columns | Region |
   | HDF5 / AnnData / Loom / 10x / Zarr / R sparse matrix tabs | *Matrix* wide / long |
-  | NumPy arrays of 3+ axes | *Slice* ◀ ▶ |
+  | NumPy arrays of 3+ axes | *Slice* ◀ ▶ (exports, statistics and the copied command are of the slice shown) |
 
   *Region* takes `chr1:1000-2000` (several, comma-separated; *Enter* or *Go*;
   *Ctrl+L* focuses it), 0- or 1-based coordinates and ± slop. A BAM / CRAM /

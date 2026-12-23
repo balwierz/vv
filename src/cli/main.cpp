@@ -647,6 +647,13 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
         }
     }
 
+    // The viewer opens every tab of an .npz: --slice is for those that have one.
+    if (cfg.slice >= 0 && !src->has_slices() && !(cfg.tab.empty() && tui_wanted(cfg))) {
+        report(cfg.path, "--slice: '" + src->tab_label() + "' has no axis to slice (a NumPy array of three or "
+                         "more axes has one; --tab names an array of an .npz)");
+        return 1;
+    }
+
     // A capped preview (an HDF5 / AnnData matrix, a wide NumPy array) is fine
     // to look at, but an export or an aggregate over it would present the
     // preview as the whole dataset. Refuse those modes up front.
@@ -680,10 +687,11 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
                 report(cfg.path, perr);
                 return 1;
             }
-        if (!mode.empty() && src->has_slices())
-            std::fprintf(stderr, "vv: %s: '%s' has more than two axes; %s reads its first slice "
-                                 "along the leading axis only\n",
-                         cfg.path.c_str(), src->tab_label().c_str(), mode.c_str());
+        if (!mode.empty() && cfg.slice < 0 && src->slice_count() > 1)
+            std::fprintf(stderr, "vv: %s: '%s' has more than two axes; %s reads slice 0 of %lld along "
+                                 "the leading one (--slice N reads another)\n",
+                         cfg.path.c_str(), src->tab_label().c_str(), mode.c_str(),
+                         (long long)src->slice_count());
     }
 
     // --list-columns: one name per line — the shape a shell completion or an

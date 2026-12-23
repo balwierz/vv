@@ -31,6 +31,7 @@ Config vvCommandConfig(const VvCommandSpec& s) {
     }
     if (!s.samples.isEmpty()) cfg.samples = s.samples.toStdString();
     if (!s.matrix.isEmpty())  cfg.matrix  = s.matrix.toStdString();
+    cfg.slice = s.slice;
     if (!s.types.isEmpty()) (void)parse_col_types(s.types.toStdString(), &cfg.col_types);
     cfg.filter_expr = s.filter.toStdString();
     for (const auto& [col, desc] : s.sort) {

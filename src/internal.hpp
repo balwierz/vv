@@ -1500,7 +1500,8 @@ public:
     int64_t   chunk_bytes(int i) const override { return inner_->chunk_bytes(i); }
     arrow::Status read_status() const override { return inner_->read_status(); }
     bool region_applied() const override { return inner_->region_applied(); }
-    bool has_slices() const override { return inner_->has_slices(); }
+    int64_t slice_count() const override { return inner_->slice_count(); }
+    int64_t slice() const override { return inner_->slice(); }
     bool change_slice(int d, bool abs, int64_t t) override { return inner_->change_slice(d, abs, t); }
     bool is_matrix_tab() const override { return inner_->is_matrix_tab(); }
     // full_matrix() is not the inner one's: that lacks the derived columns.
@@ -1602,9 +1603,10 @@ std::string open_cooler_source(const std::string& path, const Config& cfg,
                                std::unique_ptr<TabularSource>* out);
 namespace npz {
 
-std::string open_npz_source(const std::string& path, std::unique_ptr<TabularSource>* out);
+// `slice`: the slice an array of 3+ axes opens at (clamped to its range).
+std::string open_npz_source(const std::string& path, int64_t slice, std::unique_ptr<TabularSource>* out);
 
-std::string open_npy_source(const std::string& path, std::unique_ptr<TabularSource>* out);
+std::string open_npy_source(const std::string& path, int64_t slice, std::unique_ptr<TabularSource>* out);
 }  // namespace npz
 
 std::string open_decoded_pileup_source(std::unique_ptr<TabularSource>  src,

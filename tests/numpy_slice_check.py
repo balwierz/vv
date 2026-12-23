@@ -32,8 +32,20 @@ def main():
                         result = subprocess.run(
                             [vv, "--tsv", "--no-header", *args],
                             capture_output=True, text=True, timeout=15, check=True)
-                        assert result.stdout == expected[member.rsplit("_", 1)[0]], (
-                            member, args, result.stdout)
+                        first = expected[member.rsplit("_", 1)[0]]
+                        assert result.stdout == first, (member, args, result.stdout)
+                        # --slice N: the arrays hold 100 or 1000 more per slice.
+                        step = 100 if member.startswith("cube_") else 1000
+                        second = "".join("\t".join(str(int(v) + step) for v in row.split("\t")) + "\n"
+                                         for row in first.splitlines())
+                        for n, want in ((0, first), (1, second)):
+                            result = subprocess.run(
+                                [vv, "--tsv", "--no-header", "--slice", str(n), *args],
+                                capture_output=True, text=True, timeout=15, check=True)
+                            assert result.stdout == want and not result.stderr, (member, n, result)
+                        result = subprocess.run([vv, "--count", "--slice", "2", *args],
+                                                capture_output=True, text=True, timeout=15)
+                        assert result.returncode == 1 and "has 2 slices (0 to 1)" in result.stderr, result
                 if tui and not member.startswith("empty_"):
                     from tui_cursor_check import run
 
@@ -49,8 +61,21 @@ def main():
                     values = [int(base64.b64decode(value)) for value in copied]
                     want = [112, 12] if width == 3 else [1112, 112]
                     assert not hung and values == want, (member, values, text[-1000:])
+                    # The copied command and :w are of the slice shown.
+                    out = pathlib.Path(scratch) / "slice1.tsv"
+                    out.unlink(missing_ok=True)      # :w asks before overwriting
+                    text, raw, hung = run(vv, ["--slice", "1", *args],
+                                          [b"Y", f":w {out}\n".encode(), b"[", b"Y"], budget=12)
+                    copied = [base64.b64decode(v).decode()
+                              for v in re.findall(rb"\x1b\]52;c;([A-Za-z0-9+/=]+)", raw)]
+                    assert not hung and len(copied) == 2, (member, copied, text[-1000:])
+                    assert "--slice 1" in copied[0] and "--slice" not in copied[1], copied
+                    assert out.read_text().split("\n", 1)[1] == second, out.read_text()
+                    out.unlink()
             finally:
                 bare.unlink()
+    result = subprocess.run([vv, "--slice", "1", "--count", fixture], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 1 and "has no axis to slice" in result.stderr, result
     print("NumPy C/F 3D/4D slices and empty axes passed")
 
 

@@ -680,9 +680,17 @@ class NpyArraySource final : public TabularSource {
     }
 
 public:
-    NpyArraySource(std::string path, std::string name, bool bare, NpyHeader h, std::shared_ptr<NpyBytes> bytes)
-        : path_(std::move(path)), name_(std::move(name)), bare_(bare), h_(std::move(h)), bytes_(std::move(bytes)) {
+    NpyArraySource(std::string path, std::string name, bool bare, NpyHeader h, std::shared_ptr<NpyBytes> bytes,
+                   int64_t slice = 0)
+        : path_(std::move(path)), name_(std::move(name)), bare_(bare), h_(std::move(h)), bytes_(std::move(bytes)),
+          slice_(std::max<int64_t>(slice, 0)) {
         layout();
+        // layout() keeps the slice in range. Another one than --slice named
+        // is an error; stepping to a slice clears it.
+        if (slice_count() >= 0 && slice > slice_)
+            status_ = arrow::Status::IndexError("--slice ", slice, ": '", name_, "' has ", slice_count(),
+                                                slice_count() == 1 ? " slice" : " slices",
+                                                " (0 to ", std::max<int64_t>(slice_count() - 1, 0), ")");
     }
     std::shared_ptr<arrow::Schema> schema() const override { types(); return schema_; }
     int64_t total_rows() const override { return rows_; }
@@ -729,7 +737,8 @@ public:
         *out = arrow::Table::Make(arrow::schema(std::move(fields)), arrays, m.num_rows);
         return arrow::Status::OK();
     }
-    bool has_slices() const override { return h_.shape.size() >= 3; }
+    int64_t slice_count() const override { return h_.shape.size() >= 3 ? h_.shape[0] : -1; }
+    int64_t slice() const override { return slice_; }
     bool change_slice(int delta, bool absolute, int64_t target) override {
         if (h_.shape.size() < 3 || h_.shape[0] <= 0) return false;
         int64_t idx = absolute ? target : slice_ + delta;
@@ -1308,16 +1317,17 @@ void deflate_fuzz_one(const uint8_t* buf, size_t n) {
 class NpzSource : public WorkbookSource {
     std::shared_ptr<std::vector<Entry>> archive_;
     std::shared_ptr<const MappedFile>   map_;      // the archive, for stored members
+    int64_t                             slice_;    // where the arrays of 3+ axes open
 
     NpzSource(std::shared_ptr<arrow::Table> table, std::string path, std::string footer,
-              std::shared_ptr<std::vector<Entry>> archive, std::shared_ptr<const MappedFile> map)
+              std::shared_ptr<std::vector<Entry>> archive, std::shared_ptr<const MappedFile> map, int64_t slice)
         : WorkbookSource(std::move(table), std::move(path), std::move(footer)),
-          archive_(std::move(archive)), map_(std::move(map)) {}
+          archive_(std::move(archive)), map_(std::move(map)), slice_(slice) {}
 
 public:
     // A bare .npy is a single array with no container around it: one array
     // tab over the file, mapped, with the NPZ path's parser and hardening.
-    static std::string open_npy(const std::string& path, std::unique_ptr<TabularSource>* out) {
+    static std::string open_npy(const std::string& path, int64_t slice, std::unique_ptr<TabularSource>* out) {
         auto map = std::make_shared<MappedFile>();
         if (auto e = map->open(path); !e.empty()) return e;
         if (map->size() == 0) return "'" + path + "': empty file";
@@ -1337,11 +1347,13 @@ public:
         const int64_t size = (int64_t)(map->size() - h.data_offset);
         const MappedFile* m = map.get();
         auto bytes = std::make_shared<ViewBytes>(std::move(map), data, size, m);
-        *out = std::make_unique<NpyArraySource>(path, name, true, std::move(h), std::move(bytes));
+        auto array = std::make_unique<NpyArraySource>(path, name, true, std::move(h), std::move(bytes), slice);
+        if (auto st = array->read_status(); !st.ok()) return st.message();
+        *out = std::move(array);
         return "";
     }
 
-    static std::string open_first(const std::string& path, std::unique_ptr<NpzSource>* out) {
+    static std::string open_first(const std::string& path, int64_t slice, std::unique_ptr<NpzSource>* out) {
         auto archive = std::make_shared<std::vector<Entry>>();
         // Stored members (np.savez) are read straight from a mapping; without
         // one (an empty or unmappable file) every member goes through the zip
@@ -1357,7 +1369,8 @@ public:
         std::string footer = "Format: NumPy NPZ  |  Tab: summary  |  Arrays: " + std::to_string(archive->size());
         if (tabs) footer += "  |  +" + std::to_string(tabs) + " more tab(s)";
         auto table = summary_table(*archive);
-        out->reset(new NpzSource(std::move(table), path, std::move(footer), std::move(archive), std::move(mapped)));
+        out->reset(new NpzSource(std::move(table), path, std::move(footer), std::move(archive), std::move(mapped),
+                                 slice));
         return "";
     }
 
@@ -1369,20 +1382,20 @@ public:
         for (const auto& e : *archive_) {
             if (e.header.unsupported) continue;
             result.push_back(std::make_unique<NpyArraySource>(path(), e.name, false, e.header,
-                                                              entry_bytes(path(), e, map_)));
+                                                              entry_bytes(path(), e, map_), slice_));
         }
         return result;
     }
 };
 
-std::string open_npz_source(const std::string& path, std::unique_ptr<TabularSource>* out) {
+std::string open_npz_source(const std::string& path, int64_t slice, std::unique_ptr<TabularSource>* out) {
     std::unique_ptr<NpzSource> s;
-    std::string e = NpzSource::open_first(path, &s);
+    std::string e = NpzSource::open_first(path, slice, &s);
     if (e.empty()) *out = std::move(s);
     return e;
 }
-std::string open_npy_source(const std::string& path, std::unique_ptr<TabularSource>* out) {
-    return NpzSource::open_npy(path, out);
+std::string open_npy_source(const std::string& path, int64_t slice, std::unique_ptr<TabularSource>* out) {
+    return NpzSource::open_npy(path, slice, out);
 }
 
 }  // namespace npz

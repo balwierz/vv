@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `--slice N`: a NumPy array of three or more axes opens at slice N of its
+  leading axis, for exports and reports too, which read slice 0 only. In both
+  viewers the exports, the copied command, the column statistics and a reload
+  are of the slice shown (`vvg --slice N` as well).
+
 ### Changed
 - `-r`, `--regions-file` and vvg's Region: a row that overlaps several
   windows comes once in every format. Tabix text, BCF, Parquet, LociSSD,
@@ -41,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   back, not 64: `--tsv` of a 3.2 M-record BAM needs 210 MB instead of 990 MB.
 
 ### Fixed
+- Terminal viewer: `:w` and `Y` after `vv --tab NAME` wrote and copied the
+  file's first tab, not the one on screen.
 - A CSV / TSV on standard input or a pipe is read as the file is: without a
   header its first row was taken for one, `--header off` had no effect, `007`
   became 7, and a table with R's row names was an error.

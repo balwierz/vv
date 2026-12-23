@@ -489,6 +489,12 @@ one row per stored non-zero value, with columns \fBobs\fR, \fBvar\fR and
 it has them). The long form is the whole matrix, not a preview, in the
 viewer and in every export.
 .TP
+.BI \-\-slice " N"
+NumPy arrays of three or more axes: open slice \fIN\fR of the leading axis
+(0-based; default 0), for exports and reports too. An \fIN\fR past the last
+slice, or a tab without such an axis, is an error. In the interactive viewer
+\fB[\fR / \fB]\fR and \fB:slice\fR \fIN\fR change it.
+.TP
 .BI \-\-compute " name=expr"
 Append a column computed from each row; repeat the flag for more, in order
 (a later one may use an earlier one). \fIexpr\fR has numbers, columns (a

@@ -150,6 +150,9 @@ struct Config {
                                          // sample, fields from ##FORMAT), "long"
                                          // (one row per variant × sample), or
                                          // "text" (the packed strings)
+    int64_t slice              = -1;     // --slice: the slice (0-based, along the
+                                         // leading axis) a NumPy array of 3+ axes
+                                         // opens at; -1: not given, the first
     std::string matrix         = "wide"; // --matrix: HDF5 / AnnData matrix tabs —
                                          // "wide" (cells × genes) or "long" (one
                                          // row per stored non-zero value)
@@ -548,8 +551,12 @@ public:
                                 int64_t /*target*/) {
         return false;
     }
-    // True when change_slice() steps this tab (an NPZ array of 3+ axes).
-    virtual bool has_slices() const { return false; }
+    // How many slices change_slice() steps this tab through (the length of the
+    // leading axis of a NumPy array of 3+ axes), -1 when it has no such axis;
+    // and the slice the tab shows.
+    virtual int64_t slice_count() const { return -1; }
+    virtual int64_t slice() const { return 0; }
+    bool has_slices() const { return slice_count() >= 0; }
     // True for a matrix tab that --matrix long can show as entry rows (an
     // HDF5 / AnnData / Loom / 10x / Zarr matrix, an R sparse matrix), in
     // either layout; false for its obs / var / summary tabs.
@@ -760,6 +767,7 @@ std::vector<std::string> format_globs(const FormatInfo& f);
 struct TabTraits {
     bool matrix_tab = false;      // is_matrix_tab(): --matrix wide | long
     bool slices = false;          // has_slices(): the slice stepper
+    int64_t slice = 0;            // the slice shown
     bool coord_columns = false;   // chromosome / start / end columns (-r on Parquet)
     bool cells_in_full = false;   // show_cells_in_full(): a summary, no width cap
     std::string alphabet;         // sequence_alphabet(): an alignment's residues

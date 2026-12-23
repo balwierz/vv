@@ -24,6 +24,7 @@ struct VvCommandSpec {
     QString     expand;               // --expand column (attributes / INFO); empty = none
     QString     samples;              // --samples layout; empty / "struct" = the default
     QString     matrix;               // --matrix layout; empty / "wide" = the default
+    int64_t     slice = -1;           // --slice of an array of 3+ axes; -1 = none
     QString     filter;               // --filter expression, as applied
     QList<QPair<QString, bool>> sort; // (column, descending), first key first; empty = unsorted
     QStringList select;               // --select terms; empty = all columns

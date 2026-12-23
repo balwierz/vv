@@ -293,6 +293,9 @@ static void print_usage(const char* prog) {
         "                      stored non-zero value: obs, var, value, named\n"
         "                      after the file's indexes), in the viewer and\n"
         "                      every export\n"
+        "  --slice <N>         NumPy arrays of three or more axes: open slice N of\n"
+        "                      the leading axis (0-based; default 0), for exports\n"
+        "                      and reports too\n"
         "  --list-columns      column names, one per line\n"
         "  --list-tabs         component tab labels, one per line\n"
         "  --formats           the supported-format table (add --json)\n"
@@ -779,6 +782,8 @@ Config parse_args(int argc, char** argv) {
                              cfg.matrix.c_str());
                 std::exit(2);
             }
+        } else if (!std::strcmp(argv[i], "--slice") && i + 1 < argc) {
+            cfg.slice = number_arg("--slice", argv[++i], 0, INT64_MAX);
         } else if (!std::strcmp(argv[i], "--distinct")) {
             cfg.distinct = true;
         } else if (!std::strcmp(argv[i], "--box") && i + 1 < argc) {
@@ -944,7 +949,7 @@ Config parse_args(int argc, char** argv) {
                 "--arrow", "--feather",
                 "--compression", "--unique", "--value-counts", "--percentiles", "--sample", "--filter",
                 "--select", "--cols", "--image-mode", "--tab", "--theme",
-                "--expand", "--samples", "--matrix", "--on-bad-row", "--bad-rows", "--compute", "--types",
+                "--expand", "--samples", "--matrix", "--slice", "--on-bad-row", "--bad-rows", "--compute", "--types",
                 "--delimiter", "--in-delimiter", "-d", "--header", "--bins",
                 "-f", "--fasta", "--box", "--index",
                 "--exclude-flags", "--ff", "--require-flags", "--rf",

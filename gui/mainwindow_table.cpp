@@ -1012,9 +1012,19 @@ void MainWindow::onFindReady(ArrowTableModel* m, qint64 matches) {
 }
 
 void MainWindow::stepSlice(int delta) {
-    if (auto* m = activeModel()) {
-        if (m->stepSlice(delta)) refreshStatus();
+    if (auto* m = activeModel()) changeSlice(m, delta, /*absolute=*/false, 0);
+}
+
+// Show another slice of `m`'s array. The column statistics were the last one's.
+bool MainWindow::changeSlice(ArrowTableModel* m, int delta, bool absolute, int64_t target) {
+    if (!m->changeSlice(delta, absolute, target)) return false;
+    if (m == statsModel_) cancelColumnStats();
+    if (Tab* t = tabOf(m)) t->stats.reset();
+    if (m == activeModel()) {
+        refreshColumnStats();
+        refreshStatus();
     }
+    return true;
 }
 
 void MainWindow::updateDetail(const QModelIndex& cur) {
@@ -1189,6 +1199,7 @@ bool MainWindow::specForModel(ArrowTableModel* m, QTableView* v, VvCommandSpec* 
     s.samples = QString::fromStdString(fo.samples);
     s.matrix  = QString::fromStdString(fo.matrix);
     s.types   = QString::fromStdString(fo.types);
+    s.slice   = m->tabTraits().slices ? m->tabTraits().slice : -1;
     s.filter = m->filterText();
     for (const auto& k : m->sortKeys())
         s.sort.append({m->columnName(k.col), k.order == Qt::DescendingOrder});

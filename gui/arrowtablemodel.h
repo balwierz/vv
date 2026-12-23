@@ -251,8 +251,9 @@ public:
     bool summarize(const std::vector<int>& displayCols, std::vector<ColumnSummary>* out,
                    QString* err) const;
 
-    // Step the NPZ-style 3-D+ slice axis. Returns true if the source rebuilt.
-    bool    stepSlice(int delta);
+    // Show another slice of an array of 3+ axes: `delta` away, or `target`.
+    // False when that is the one shown.
+    bool    changeSlice(int delta, bool absolute, int64_t target);
 
     QString footer() const;
     QString columnName(int displayCol) const;
