@@ -572,6 +572,19 @@ The original column is kept and existing column indices do not move, so a
 projection or region-column auto-detection that worked before is unaffected. A
 column that does not look like a key=value list is refused rather than
 expanded into one column per distinct value.
+.IP
+A VCF's transcript annotations are named directly: \fB\-\-expand CSQ\fR (VEP),
+\fBANN\fR (SnpEff) or \fBBCSQ\fR (bcftools csq) appends one column per
+subfield, \fBCSQ.Consequence\fR, \fBCSQ.SYMBOL\fR, ..., as the key's
+\fB##INFO\fR description lists them. The values of several transcripts are
+joined with a comma, \fB.\fR standing for a missing one.
+\fB\-\-expand INFO,CSQ\fR unpacks both.
+.TP
+.B \-\-per\-transcript
+With \fB\-\-expand CSQ\fR, \fBANN\fR or \fBBCSQ\fR: one row per transcript
+instead, the other columns repeated. A record without the annotation keeps its
+row. Numeric subfields (\fBDISTANCE\fR, \fBSTRAND\fR, \fB*_AF\fR, ...) are
+typed; \fB\-\-types CSQ.AF:string\fR chooses another type.
 .TP
 .BI \-\-filter " expr"
 Keep only rows matching \fIexpr\fR. Grammar:

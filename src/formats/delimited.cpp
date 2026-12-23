@@ -3269,7 +3269,7 @@ std::string open_delimited_stream(std::shared_ptr<arrow::io::InputStream> input,
     return e;
 }
 bool parse_widen_hint(const std::string& msg, std::string* col, std::string* type) {
-    static const std::string kAnd = " MiB, and --types ", kEnd = " reads it";
+    static const std::string kAnd = ", and --types ", kEnd = " reads it";
     const size_t a = msg.rfind(kAnd);
     if (a == std::string::npos) return false;
     const size_t b = msg.find(kEnd, a + kAnd.size());

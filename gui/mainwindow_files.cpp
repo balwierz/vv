@@ -1493,6 +1493,13 @@ QStringList MainWindow::applyViewOptions(const ViewOptions& o) {
                 FileOptions fo = withQuery(f->opts, o.region, o.ncbi, o.slop, o.pileup, o.tags,
                                            o.gtStats, o.contigs, o.samples, o.matrix);
                 if (!o.types.isEmpty()) fo.types = o.types.toStdString();
+                if (!o.expand.isEmpty()) {
+                    // INFO / attributes are the Expand button's; the rest are annotations.
+                    QStringList keys = o.expand.split(QLatin1Char(','), Qt::SkipEmptyParts);
+                    fo.expand = keys.removeAll(QString::fromStdString(packed_column_for(f->path.toStdString()))) > 0;
+                    fo.annotation = keys.join(QLatin1Char(',')).toStdString();
+                    fo.perTranscript = o.perTranscript;
+                }
                 reopenFile(id, fo);
             }
     }

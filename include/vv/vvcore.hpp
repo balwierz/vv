@@ -197,6 +197,8 @@ struct Config {
     std::vector<std::pair<std::string, std::string>> col_types;
     std::vector<std::string> compute;    // --compute NAME=EXPR (repeatable): row-wise
                                          // derived columns, appended in order
+    bool per_transcript        = false;  // --per-transcript: with --expand CSQ / ANN,
+                                         // one row per annotated transcript
     std::string expand_col;              // --expand COL: unpack a packed
                                          // key=value column (VCF INFO,
                                          // GFF/GTF attributes) into real
@@ -688,6 +690,7 @@ struct FileFeatures {
     bool        variants = false;      // VCF / BCF
     bool        has_samples = false;   // VCF / BCF with sample columns (--samples, --gt-stats)
     std::string expand_column;         // packed_column_for(path)
+    std::vector<std::string> annotations;  // transcript annotations in INFO: --expand CSQ
     // The format_table() row its extension names ("VCF", "HDF5 / AnnData /
     // Loom") and that row's family; "" for a file named by none (a dataset
     // directory, an unknown extension sniffed by content).
@@ -859,6 +862,7 @@ struct GenomicHeader {
     int64_t                  read_groups = 0; // @RG lines (alignments)
     std::vector<std::string> samples;         // distinct @RG SM / VCF sample columns
     std::vector<std::string> programs;        // distinct @PG "PN VN" / VCF ##source
+    std::vector<std::string> annotations;     // INFO keys --expand takes by name (CSQ, ANN, …)
 };
 
 // Read `path`'s header into `out`. `reference` is an optional FASTA for CRAM

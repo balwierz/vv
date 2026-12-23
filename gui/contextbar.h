@@ -95,6 +95,7 @@ private:
     QButtonGroup* samples_;
     QToolButton*  gtStats_;
     QToolButton*  expand_;
+    QComboBox*    annotation_;
     QToolButton*  contigs_;
     QWidget*      matrixGroup_;
     QButtonGroup* matrix_;

@@ -87,7 +87,7 @@ Sources live under `src/`, one file per concern:
 ```
 src/internal.hpp     shared includes, types, constants, inline helpers and the
                      declarations of functions used across files
-src/core/            common (colours, themes, formatting), source (TabularSource
+src/core/            annotations (--expand CSQ / ANN, --per-transcript), common (colours, themes, formatting), source (TabularSource
                      helpers), filter (--filter / --select), region, io,
                      derived (--expand / --flatten / --gt-stats / VCF samples,
                      open_source(); each is a ForwardingSource, which hands

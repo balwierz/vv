@@ -21,6 +21,8 @@ struct FileOptions {
     bool        gtStats = false;
     bool        contigs = false;
     bool        expand = true;          // unpack GFF/GTF attributes, VCF/BCF INFO
+    std::string annotation;             // --expand CSQ / ANN: its subfields as columns
+    bool        perTranscript = false;  // --per-transcript of that annotation
     std::string samples = "struct";
     std::string matrix = "wide";
     std::string types;                  // --types COL:TYPE,… (CSV / TSV)
@@ -41,6 +43,8 @@ struct FileOptions {
                            {QStringLiteral("contigs"), contigs}, {QStringLiteral("expand"), expand},
                            {QStringLiteral("samples"), q(samples)}, {QStringLiteral("matrix"), q(matrix)},
                            {QStringLiteral("reference"), q(reference)},
+                           {QStringLiteral("annotation"), q(annotation)},
+                           {QStringLiteral("perTranscript"), perTranscript},
                            {QStringLiteral("types"), q(types)}};
     }
     static FileOptions fromJson(const QJsonObject& o) {
@@ -57,6 +61,8 @@ struct FileOptions {
         f.gtStats = o.value(QStringLiteral("gtStats")).toBool(f.gtStats);
         f.contigs = o.value(QStringLiteral("contigs")).toBool(f.contigs);
         f.expand  = o.value(QStringLiteral("expand")).toBool(f.expand);
+        f.annotation = str("annotation", f.annotation);
+        f.perTranscript = o.value(QStringLiteral("perTranscript")).toBool(f.perTranscript);
         f.samples = str("samples", f.samples);
         f.matrix  = str("matrix", f.matrix);
         f.reference = str("reference", f.reference);
@@ -73,6 +79,8 @@ struct FileOptions {
         c.bam_tags         = tags;
         c.gt_stats         = gtStats;
         c.contigs          = contigs;
+        c.expand_col       = annotation;
+        c.per_transcript   = perTranscript && !annotation.empty();
         c.samples          = samples;
         c.matrix           = matrix;
         c.index_path       = index;

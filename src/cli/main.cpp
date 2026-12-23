@@ -839,6 +839,7 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
         if (cfg.filter_expr.empty() && cfg.region.empty() && !cfg.no_windows && !cfg.distinct &&
             cfg.sample_n == 0 && !cfg.tail_rows_set &&
             !cfg.pileup && !cfg.contigs && cfg.tab.empty() && cfg.samples != "long" &&
+            !cfg.per_transcript &&
             read_index_stats(cfg.path, &ix, cfg.index_path)) {
             total = (int64_t)ix.total();
         } else if (cfg.filter_expr.empty()) {

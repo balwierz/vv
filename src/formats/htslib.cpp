@@ -2204,6 +2204,15 @@ std::string read_genomic_header(const std::string& path, const std::string& refe
                 std::strcmp(r->key, "source") == 0)
                 push_distinct(g.programs, r->value);
         }
+        kstring_t text = KS_INITIALIZE;
+        if (bcf_hdr_format(h, 0, &text) == 0) {
+            std::vector<std::string> lines;
+            std::istringstream in(std::string(ks_c_str(&text), ks_len(&text)));
+            for (std::string l; std::getline(in, l);)
+                if (l.rfind("##INFO=<", 0) == 0) lines.push_back(std::move(l));
+            for (auto& k : annotation_keys(lines)) g.annotations.push_back(std::move(k.name));
+        }
+        ks_free(&text);
         bcf_hdr_destroy(h);
     } else {
         sam_hdr_t* h = sam_hdr_read(fp);

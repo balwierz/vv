@@ -21,7 +21,8 @@ struct VvCommandSpec {
     QString     types;                // --types COL:TYPE,…
     bool        gtStats  = false;
     bool        contigs  = false;
-    QString     expand;               // --expand column (attributes / INFO); empty = none
+    QString     expand;               // --expand (attributes / INFO, CSQ); empty = none
+    bool        perTranscript = false;
     QString     samples;              // --samples layout; empty / "struct" = the default
     QString     matrix;               // --matrix layout; empty / "wide" = the default
     int64_t     slice = -1;           // --slice of an array of 3+ axes; -1 = none

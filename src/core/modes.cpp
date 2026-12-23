@@ -385,6 +385,8 @@ void fill_provenance(Config& cfg) {
     if (!cfg.tab.empty())         p.emplace_back("vv.tab", cfg.tab);
     if (!cfg.region.empty())      p.emplace_back("vv.region", cfg.region);
     if (cfg.slice >= 0)           p.emplace_back("vv.slice", std::to_string(cfg.slice));
+    if (!cfg.expand_col.empty())  p.emplace_back("vv.expand", cfg.expand_col);
+    if (cfg.per_transcript)       p.emplace_back("vv.per_transcript", "true");
     if (!cfg.filter_expr.empty()) p.emplace_back("vv.filter", cfg.filter_expr);
     if (!cfg.select_cols.empty()) p.emplace_back("vv.select", cfg.select_cols);
     if (!cfg.sort_col.empty()) {
@@ -485,6 +487,7 @@ std::string view_command_line(const Config& cfg) {
         if (!cfg.bam_tags.empty()) opt("--tags", cfg.bam_tags);
         if (cfg.gt_stats) w += " --gt-stats";
         if (!cfg.expand_col.empty()) opt("--expand", cfg.expand_col);
+        if (cfg.per_transcript) w += " --per-transcript";
     }
     if (!cfg.samples.empty() && cfg.samples != "struct") opt("--samples", cfg.samples);
     if (!cfg.matrix.empty() && cfg.matrix != "wide") opt("--matrix", cfg.matrix);

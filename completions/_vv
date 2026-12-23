@@ -23,7 +23,7 @@ _vv_file_arg() {
     local -a valopts
     valopts=(-n -w -c -@ --threads --decode-threads --delimiter --in-delimiter -d --header --color --theme --box
              -r --region --window --regions-file --region-cols --slop --coords
-             --tail --sort --tags --expand --parquet --arrow --feather --compression
+             --tail --sort --tags --expand --per-transcript --parquet --arrow --feather --compression
              --on-bad-row --bad-rows --compute --types --bins --image-mode --samples --matrix --slice -f --fasta --index --select --cols --filter --tab --unique --value-counts --percentiles
              --sample --exclude-flags --ff --require-flags --rf --min-mapq --min-bq)
     local i tok
@@ -154,6 +154,7 @@ _vv() {
         '--validate[Check LociSSD invariants and exit]' \
         '--text[Read the file as plain text whatever its extension]' \
         '--expand+[Unpack a packed key=value column into real columns]:column:_vv_column' \
+        '--per-transcript[With --expand CSQ / ANN / BCSQ: one row per transcript]' \
         '--sort+[Order rows by a column before output (COL or COL:desc)]:column:_vv_column' \
         '--tags+[BAM/CRAM/SAM/PAF: add a typed column per aux tag (comma-separated, e.g. NM,AS,RG)]:tags:' \
         '--formats[Print the supported-format table and exit]' \

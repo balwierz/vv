@@ -23,7 +23,7 @@ _vv_input_file() {
     local i tok
     local val_opts=' -n -w -c -@ --threads --decode-threads --delimiter --in-delimiter -d --header --color
         --theme --box -r --region --window --regions-file --region-cols --slop --coords
-        --tail --sort --tags --expand --parquet --arrow --feather --compression --on-bad-row --bad-rows --compute --types --bins --image-mode
+        --tail --sort --tags --expand --per-transcript --parquet --arrow --feather --compression --on-bad-row --bad-rows --compute --types --bins --image-mode
         --samples --matrix --slice -f --fasta --index --select --cols --filter --tab --unique --value-counts --percentiles --sample
         --exclude-flags --ff --require-flags --rf --min-mapq --min-bq '
     for (( i = 1; i < ${#words[@]}; i++ )); do
@@ -215,7 +215,7 @@ _vv() {
                 --schema --describe --count --stats --info --contigs --check --diff --no-provenance --fingerprint --seq-stats --flatten --tree --pretty --json-paths --no-tree --gt-stats --validate --decode-pileup --pileup --text
                 --exclude-flags --ff --require-flags --rf --min-mapq --min-bq --count-orphans --ignore-overlaps
                 --in-delimiter --header
-                --expand --formats --list-columns --list-tabs --on-bad-row --bad-rows --compute --types
+                --expand --per-transcript --formats --list-columns --list-tabs --on-bad-row --bad-rows --compute --types
                 -f --fasta --index
                 --tab
                 --value-counts --unique --percentiles --distinct --sample --sort --tags

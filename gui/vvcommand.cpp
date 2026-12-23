@@ -28,6 +28,7 @@ Config vvCommandConfig(const VvCommandSpec& s) {
         cfg.bam_tags = s.tags.toStdString();
         cfg.gt_stats = s.gtStats;
         cfg.expand_col = s.expand.toStdString();
+        cfg.per_transcript = s.perTranscript;
     }
     if (!s.samples.isEmpty()) cfg.samples = s.samples.toStdString();
     if (!s.matrix.isEmpty())  cfg.matrix  = s.matrix.toStdString();

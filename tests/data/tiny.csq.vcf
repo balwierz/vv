@@ -1,0 +1,9 @@
+##fileformat=VCFv4.2
+##contig=<ID=chr1,length=10000>
+##INFO=<ID=DP,Number=1,Type=Integer,Description="Depth">
+##INFO=<ID=CSQ,Number=.,Type=String,Description="Consequence annotations from Ensembl VEP. Format: Allele|Consequence|IMPACT|SYMBOL|DISTANCE|gnomADe_AF">
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	S1
+chr1	100	rs1	A	G	30	PASS	DP=8;CSQ=G|missense_variant|HIGH|BRCA2||0.01,G|upstream_gene_variant|MODIFIER|ZAR1L|412|	GT	0/1
+chr1	200	.	C	T	40	PASS	DP=9	GT	1/1
+chr1	300	.	G	A	50	PASS	CSQ=A|stop_gained|HIGH|TP53||0.25;DP=7	GT	0/1

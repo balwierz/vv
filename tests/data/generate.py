@@ -433,6 +433,22 @@ chr1\t1500\t.\tG\tA\t50\tPASS\tAF=0.3
 chr2\t200\t.\tT\tC\t35\tPASS\tAF=0.2
 """
 (HERE / "tiny.vcf").write_text(vcf)
+
+# tiny.csq.vcf: VEP's CSQ, no, one and several transcripts per record, with a
+# sample column (--expand CSQ, --per-transcript; vvg's annotation choice).
+(HERE / "tiny.csq.vcf").write_text("\n".join([
+    "##fileformat=VCFv4.2",
+    "##contig=<ID=chr1,length=10000>",
+    '##INFO=<ID=DP,Number=1,Type=Integer,Description="Depth">',
+    '##INFO=<ID=CSQ,Number=.,Type=String,Description="Consequence annotations from Ensembl VEP. '
+    'Format: Allele|Consequence|IMPACT|SYMBOL|DISTANCE|gnomADe_AF">',
+    '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1",
+    "chr1\t100\trs1\tA\tG\t30\tPASS\tDP=8;CSQ=G|missense_variant|HIGH|BRCA2||0.01,"
+    "G|upstream_gene_variant|MODIFIER|ZAR1L|412|\tGT\t0/1",
+    "chr1\t200\t.\tC\tT\t40\tPASS\tDP=9\tGT\t1/1",
+    "chr1\t300\t.\tG\tA\t50\tPASS\tCSQ=A|stop_gained|HIGH|TP53||0.25;DP=7\tGT\t0/1",
+]) + "\n")
 if have("bgzip") and have("tabix"):
     vcf_gz = HERE / "tiny.vcf.gz"
     if vcf_gz.exists():

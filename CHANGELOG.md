@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   leading axis, for exports and reports too, which read slice 0 only. In both
   viewers the exports, the copied command, the column statistics and a reload
   are of the slice shown (`vvg --slice N` as well).
+- `--expand CSQ`, `ANN`, `BCSQ`: the transcript annotations of VEP, SnpEff and
+  `bcftools csq` as one column per subfield (`CSQ.SYMBOL`, `CSQ.Consequence`,
+  …), values joined over transcripts as `bcftools +split-vep` joins them.
+  `--per-transcript` gives one typed row per transcript. `--expand INFO,CSQ`
+  unpacks both. vvg offers the same choice under its tab bar, and takes
+  `--expand` and `--per-transcript`.
 
 ### Changed
 - `-r`, `--regions-file` and vvg's Region: a row that overlaps several
@@ -47,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   back, not 64: `--tsv` of a 3.2 M-record BAM needs 210 MB instead of 990 MB.
 
 ### Fixed
+- `--describe` and `--value-counts` printed a report over part of the rows
+  before the full one when a file was read again with a wider column type.
 - Terminal viewer: `:w` and `Y` after `vv --tab NAME` wrote and copied the
   file's first tab, not the one on screen.
 - A CSV / TSV on standard input or a pipe is read as the file is: without a

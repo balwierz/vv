@@ -1327,8 +1327,79 @@ std::string open_source(const std::string& path, const Config& cfg,
     return "";
 }
 
-static std::string open_source_windows(const std::string& path, const Config& cfg,
+std::vector<std::string> expand_terms(const std::string& spec) {
+    std::vector<std::string> out;
+    for (size_t a = 0; a <= spec.size();) {
+        const size_t b = std::min(spec.find(',', a), spec.size());
+        std::string t = spec.substr(a, b - a);
+        while (!t.empty() && (t.front() == ' ' || t.front() == '\t')) t.erase(t.begin());
+        while (!t.empty() && (t.back() == ' ' || t.back() == '\t')) t.pop_back();
+        if (!t.empty() && std::find(out.begin(), out.end(), t) == out.end()) out.push_back(std::move(t));
+        a = b + 1;
+    }
+    return out;
+}
+
+// --expand: each term is a packed column, else an annotation key of INFO.
+// `types`: the --types entries of annotation columns.
+static std::string apply_expand(const Config& cfg, const std::vector<std::pair<std::string, std::string>>& types,
+                                std::unique_ptr<TabularSource>* out) {
+    if (cfg.expand_col.empty())
+        return cfg.per_transcript ? "--per-transcript needs --expand with a transcript annotation (CSQ, ANN, BCSQ)" : "";
+    const auto schema = (*out)->schema();
+    std::vector<std::string> terms = expand_terms(cfg.expand_col), columns;
+    if (terms.size() != 1 && schema->GetFieldIndex(cfg.expand_col) >= 0) terms = {cfg.expand_col};
+    if (terms.empty()) return "--expand: no column given";
+    std::vector<AnnotationKey> known, keys;
+    if (schema->GetFieldIndex("INFO") >= 0) {
+        known = annotation_keys((*out)->preamble_below());
+        if (known.empty()) known = annotation_keys((*out)->preamble_above());
+    }
+    std::string names;
+    for (const auto& k : known) names += (names.empty() ? "" : ", ") + k.name;
+    for (const auto& t : terms) {
+        if (schema->GetFieldIndex(t) >= 0) { columns.push_back(t); continue; }
+        auto k = std::find_if(known.begin(), known.end(), [&](const AnnotationKey& a) { return a.name == t; });
+        if (k == known.end())
+            return "--expand: no column named '" + t + "'" +
+                   (names.empty() ? "" : ", and the transcript annotations in INFO are " + names);
+        keys.push_back(*k);
+    }
+    if (cfg.per_transcript && keys.size() != 1)
+        return std::string("--per-transcript takes one annotation in --expand") +
+               (keys.empty() ? names.empty() ? "; this file declares none (an ##INFO key whose Description lists "
+                                               "its subfields)"
+                                             : "; this file has " + names
+                             : ", and " + cfg.expand_col + " names " + std::to_string(keys.size()));
+    for (const auto& c : columns) {
+        std::unique_ptr<TabularSource> wrapped;
+        if (auto e = ExpandedSource::open(std::move(*out), c, &wrapped); !e.empty()) return e;
+        *out = std::move(wrapped);
+    }
+    if (keys.empty()) return "";
+    std::unique_ptr<TabularSource> wrapped;
+    if (auto e = open_annotation_source(std::move(*out), keys, cfg.per_transcript, types, &wrapped); !e.empty())
+        return e;
+    *out = std::move(wrapped);
+    return "";
+}
+
+static std::string open_source_windows(const std::string& path, const Config& given,
                                        std::unique_ptr<TabularSource>* out) {
+    // --types of an annotation column (CSQ.AF) is for --expand, not the file.
+    Config cfg = given;
+    std::vector<std::pair<std::string, std::string>> annotation_types;
+    if (!cfg.col_types.empty() && !cfg.expand_col.empty()) {
+        const auto terms = expand_terms(cfg.expand_col);
+        auto of_term = [&](const std::pair<std::string, std::string>& t) {
+            return std::any_of(terms.begin(), terms.end(),
+                               [&](const std::string& k) { return t.first.rfind(k + ".", 0) == 0; });
+        };
+        auto rest = std::stable_partition(cfg.col_types.begin(), cfg.col_types.end(),
+                                          [&](const auto& t) { return !of_term(t); });
+        annotation_types.assign(rest, cfg.col_types.end());
+        cfg.col_types.erase(rest, cfg.col_types.end());
+    }
     // Arrow's CPU and IO thread pools are function-local statics created on
     // first use, so they are destroyed at exit in reverse order of creation.
     // The streaming CSV reader creates the IO pool first; the CPU pool would
@@ -1360,12 +1431,7 @@ static std::string open_source_windows(const std::string& path, const Config& cf
     // packed text, so it runs before they become structs (or rows); --flatten
     // runs last, so it turns sample structs into S1.GT, S1.DP, ...
     const std::vector<std::string> samples = vcf_sample_names(*(*out)->schema());
-    if (!cfg.expand_col.empty()) {
-        std::unique_ptr<TabularSource> wrapped;
-        err = ExpandedSource::open(std::move(*out), cfg.expand_col, &wrapped);
-        if (!err.empty()) return err;
-        *out = std::move(wrapped);
-    }
+    if (err = apply_expand(cfg, annotation_types, out); !err.empty()) return err;
     if (cfg.gt_stats) {
         std::unique_ptr<TabularSource> wrapped;
         err = GenotypeStatsSource::open(std::move(*out), &wrapped, samples);

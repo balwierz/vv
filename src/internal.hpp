@@ -1692,6 +1692,21 @@ parse_vcf_info_headers(const std::vector<std::string>& preamble);
 
 bool is_expanded_source(const TabularSource& src);
 
+// Transcript annotations packed in one INFO key (core/annotations.cpp): VEP's
+// CSQ, SnpEff's ANN, bcftools' BCSQ, or any other key whose ##INFO
+// Description lists its '|'-separated subfields.
+struct AnnotationKey { std::string name; std::vector<std::string> subfields; };
+std::vector<AnnotationKey> annotation_keys(const std::vector<std::string>& header);
+// `inner` with a column KEY.SUBFIELD per subfield of `keys` (from its INFO
+// column), or one row per transcript of the one key. `types`: --types entries
+// of those columns.
+std::string open_annotation_source(std::unique_ptr<TabularSource> inner, const std::vector<AnnotationKey>& keys,
+                                   bool per_transcript,
+                                   const std::vector<std::pair<std::string, std::string>>& types,
+                                   std::unique_ptr<TabularSource>* out);
+// The terms of --expand ("INFO,CSQ").
+std::vector<std::string> expand_terms(const std::string& spec);
+
 // --compute 'name=expr' (core/compute.cpp): `inner` with one column appended
 // per spec; "" or the error (syntax with a caret, unknown column, a text
 // column in arithmetic, a name in use).

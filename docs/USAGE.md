@@ -1567,6 +1567,32 @@ come from the first chunk — a `-n` preview and a full scan can differ in the
 column set. The raw column is kept and existing column positions do not move.
 The interactive viewer and vvg expand `INFO` by default.
 
+### Transcript annotations: `--expand CSQ`, `ANN`, `BCSQ`, and `--per-transcript`
+
+```sh
+$ vv vep.vcf.gz --expand CSQ --select CHROM,POS,CSQ.SYMBOL,CSQ.Consequence
+$ vv vep.vcf.gz --expand CSQ --per-transcript --filter 'CSQ.IMPACT == "HIGH"' --tsv
+$ vv snpeff.vcf --expand INFO,ANN --list-columns
+```
+
+VEP (`CSQ`), SnpEff (`ANN`) and `bcftools csq` (`BCSQ`) pack one record per
+transcript, with `|` between its subfields, into a single INFO key. Naming the
+key gives a column per subfield, `CSQ.Consequence`, `CSQ.SYMBOL`, …, from the
+list in its `##INFO` description; any other key whose description has such a
+list works too, and `--expand INFO,CSQ` unpacks both levels.
+
+A variant with several transcripts keeps one row: the values are joined with
+`,` and a transcript without one holds `.`, as `bcftools +split-vep` prints
+them. `--per-transcript` writes one row per transcript instead, the other
+columns repeated; a variant without the annotation keeps its row. Its numeric
+subfields are typed: `DISTANCE`, `STRAND`, `AF` and `*_AF`, … (the list of
+`bcftools +split-vep --columns-types -`), when the first records agree.
+`--types CSQ.gnomADe_AF:string` chooses a type; positions such as
+`CSQ.Protein_position` are text, since they can be a range (`12-14`).
+
+A subfield with spaces or a slash in its name is written in backticks in a
+filter: ``--filter '`ANN.cDNA.pos / cDNA.length` is not null'``.
+
 ## `--tab NAME` (sheets, tables, components)
 
 ```sh

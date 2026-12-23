@@ -1196,6 +1196,7 @@ bool MainWindow::specForModel(ArrowTableModel* m, QTableView* v, VvCommandSpec* 
     s.gtStats = fo.gtStats;
     s.contigs = fo.contigs;
     s.expand  = t->expand;
+    s.perTranscript = fo.perTranscript && !fo.annotation.empty() && !fo.contigs;
     s.samples = QString::fromStdString(fo.samples);
     s.matrix  = QString::fromStdString(fo.matrix);
     s.types   = QString::fromStdString(fo.types);

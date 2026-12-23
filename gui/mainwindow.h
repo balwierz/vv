@@ -480,14 +480,14 @@ public:
 
     // vv's view flags on vvg's command line (vvg --filter … --sort … file).
     struct ViewOptions {
-        QString filter, select, tab, region, tags, samples, matrix, types;
+        QString filter, select, tab, region, tags, samples, matrix, types, expand;
         QStringList sort;   // one --sort per key, "COL[:asc|:desc]"
-        bool ncbi = false, pileup = false, gtStats = false, contigs = false;
+        bool ncbi = false, pileup = false, gtStats = false, contigs = false, perTranscript = false;
         int  slop = 0;
         qint64 slice = -1;  // --slice, -1: not given
         bool session() const {
             return !region.isEmpty() || !tags.isEmpty() || pileup || gtStats || contigs || slop ||
-                   !samples.isEmpty() || !matrix.isEmpty() || !types.isEmpty();
+                   !samples.isEmpty() || !matrix.isEmpty() || !types.isEmpty() || !expand.isEmpty();
         }
     };
     QStringList applyViewOptions(const ViewOptions& o);

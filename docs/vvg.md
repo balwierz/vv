@@ -16,7 +16,7 @@ vvg -r chr17:43044295-43125483 calls.vcf.gz
 
 vvg takes vv's view flags — `--filter`, `--select`, `--sort`, `--tab`,
 `-r` / `--region` (with `--coords`, `--slop`), `--tags`, `--pileup`,
-`--gt-stats`, `--contigs`, `--samples`, `--matrix`, `--slice`, `--types` — and *Edit ▸ Copy as vv
+`--gt-stats`, `--contigs`, `--samples`, `--matrix`, `--expand`, `--per-transcript`, `--slice`, `--types` — and *Edit ▸ Copy as vv
 Command* goes the other way.
 
 ![vvg: a Parquet file filtered and sorted](img/vvg/parquet.png)
@@ -41,7 +41,7 @@ Command* goes the other way.
   |---|---|
   | BAM / CRAM | Region, *Pileup* (mpileup rows), *Tags* (`NM,AS,RG` → typed columns), *Contigs* |
   | SAM / PAF | Region, *Tags* (SAM also *Contigs*) |
-  | VCF / BCF | Region, *Samples* struct / long / text and *GT stats* (with samples), *Expand INFO*, *Contigs* |
+  | VCF / BCF | Region, *Samples* struct / long / text and *GT stats* (with samples), *Expand INFO*, the transcript annotation (`CSQ`, `ANN`, …) as columns or as a row per transcript, *Contigs* |
   | GFF / GTF | Region, *Expand attributes* |
   | BED, bedGraph, bigWig / bigBed, 2bit, FASTA, Cooler, GenBank | Region |
   | Parquet with chromosome / start / end columns | Region |

@@ -61,6 +61,8 @@ int main(int argc, char** argv) {
         }
         else if (a == "--coords")                 { value(&tmp); view.ncbi = tmp.compare(QStringLiteral("NCBI"), Qt::CaseInsensitive) == 0; }
         else if (a == "--slop")                   { value(&tmp); view.slop = tmp.toInt(); }
+        else if (a == "--expand")                 value(&view.expand);
+        else if (a == "--per-transcript")         view.perTranscript = true;
         else if (a == "--slice") {
             value(&tmp);
             bool ok = false;
@@ -82,6 +84,8 @@ int main(int argc, char** argv) {
                         "  -r, --region R    region query (UCSC coordinates; --coords NCBI)\n"
                         "  --samples struct|long|text   VCF/BCF sample columns (as in vv)\n"
                         "  --matrix wide|long           HDF5 / AnnData matrix tabs (as in vv)\n"
+                        "  --expand LIST                INFO, CSQ, ANN, attributes (as in vv)\n"
+                        "  --per-transcript             a row per transcript of --expand CSQ\n"
                         "  --slice N                    slice of a NumPy array of 3+ axes (as in vv)\n"
                         "  --types COL:TYPE,…           CSV / TSV column types (as in vv)\n"
                         "  --slop N, --tags LIST, --pileup, --gt-stats, --contigs\n"

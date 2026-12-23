@@ -365,6 +365,7 @@ endif()
 # and the ncurses viewers.
 set(VV_CORE_SOURCES
     src/core/common.cpp   src/core/compress.cpp src/core/compute.cpp
+    src/core/annotations.cpp
     src/core/derived.cpp  src/core/details.cpp
     src/core/features.cpp
     src/core/formats.cpp

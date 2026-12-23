@@ -334,6 +334,14 @@ std::string validate_lociss(const std::string& path) {
 // Print "Column | Type | Count | Nulls | Min | Max | Mean | Std | percentiles |
 // Distinct" from summarize_columns. `Mean` / `Std` / percentiles only for
 // numeric columns; `Distinct` only for the others, capped at 16.
+// The scan met a value its column's type cannot hold: main reads the file
+// again with a wider one, so a report returns this before it prints.
+static std::string widen_error(const TabularSource& src) {
+    std::string col, type;
+    const arrow::Status st = run_read_status(src);
+    return !st.ok() && parse_widen_hint(st.message(), &col, &type) ? st.message() : std::string();
+}
+
 std::string print_describe(TabularSource& src, const Config& cfg) {
     RowStream in;
     if (auto e = in.open(src, cfg, false); !e.empty()) return e;
@@ -349,6 +357,7 @@ std::string print_describe(TabularSource& src, const Config& cfg) {
     opt.threads     = effective_threads(cfg);
     std::vector<ColumnSummary> stats;
     if (auto err = summarize_columns(src, opt, &stats); !err.empty()) return err;
+    if (auto err = widen_error(src); !err.empty()) return err;
     int64_t n_numeric = 0;
     for (auto& cs : stats) n_numeric += cs.numeric;
 
@@ -555,6 +564,7 @@ std::string print_unique(TabularSource& src, const Config& cfg) {
     opt.threads      = effective_threads(cfg);
     std::vector<ColumnSummary> sums;
     if (auto err = summarize_columns(src, opt, &sums); !err.empty()) return err;
+    if (auto err = widen_error(src); !err.empty()) return err;
     // Every column saw the same rows.
     const int64_t total = sums.empty() ? 0 : sums[0].count + sums[0].nulls;
     auto pct_of = [&](int64_t n) {

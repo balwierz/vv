@@ -280,6 +280,14 @@ static void print_usage(const char* prog) {
         "                      GFF/GTF declares nothing, so keys are taken\n"
         "                      from the first chunk: a -n preview and a full\n"
         "                      scan CAN disagree on the column set.\n"
+        "                      CSQ (VEP), ANN (SnpEff), BCSQ (bcftools csq): a\n"
+        "                      column per subfield, CSQ.Consequence, CSQ.SYMBOL,\n"
+        "                      ..., the values of several transcripts joined\n"
+        "                      with `,`. --expand INFO,CSQ does both\n"
+        "  --per-transcript    with --expand CSQ / ANN / BCSQ: one row per\n"
+        "                      transcript instead, its numbers typed, e.g.\n"
+        "                        vv v.vcf --expand CSQ --per-transcript \\\n"
+        "                          --filter \'CSQ.IMPACT == \"HIGH\"\'\n"
         "  --flatten           struct columns become one column per leaf, named\n"
         "                      by path (st.a, st.b.c); lists and maps are kept\n"
         "  --samples <how>     VCF/BCF sample columns: struct (default; one\n"
@@ -717,6 +725,8 @@ Config parse_args(int argc, char** argv) {
             cfg.compression = argv[++i];
         } else if (!std::strcmp(argv[i], "--expand") && i + 1 < argc) {
             cfg.expand_col = argv[++i];
+        } else if (!std::strcmp(argv[i], "--per-transcript")) {
+            cfg.per_transcript = true;
         } else if (!std::strcmp(argv[i], "--compute") && i + 1 < argc) {
             cfg.compute.push_back(argv[++i]);
         } else if (!std::strcmp(argv[i], "--on-bad-row") && i + 1 < argc) {

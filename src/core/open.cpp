@@ -1133,14 +1133,19 @@ static bool vcf_sites_only_run(const Config& cfg) {
         cfg.contigs || cfg.heatmap || cfg.validate || cfg.stats_only || cfg.info || cfg.samples == "long" ||
         !cfg.compute.empty())
         return false;
-    if (!cfg.expand_col.empty() && cfg.expand_col != "INFO") return false;
+    // --expand INFO, and annotation keys of INFO (CSQ.SYMBOL is a site column).
+    const std::vector<std::string> terms = expand_terms(cfg.expand_col);
     static const char* const kSite[] = {"CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"};
-    auto is_site = [](std::string n) {
+    auto is_site = [&terms](std::string n) {
         while (!n.empty() && (n.front() == ' ' || n.front() == '\t')) n.erase(n.begin());
         while (!n.empty() && (n.back() == ' ' || n.back() == '\t')) n.pop_back();
         for (const char* k : kSite) if (n == k) return true;
+        for (const auto& t : terms)
+            if (n.rfind(t + ".", 0) == 0 && n.find_first_of("*?[") == std::string::npos) return true;
         return false;
     };
+    for (const auto& t : terms)
+        if (t.rfind("FORMAT", 0) == 0) return false;
     auto all_site = [&](const std::string& list) {
         if (list.empty()) return false;
         size_t b = 0;
@@ -1169,9 +1174,23 @@ static bool vcf_sites_only_run(const Config& cfg) {
                                    arrow::field("ID", arrow::utf8()), arrow::field("REF", arrow::utf8()),
                                    arrow::field("ALT", arrow::utf8()), arrow::field("QUAL", arrow::float64()),
                                    arrow::field("FILTER", arrow::utf8()), arrow::field("INFO", arrow::utf8())});
+        // An annotation column named in it is text or a number: either parse will do.
+        auto with = [&](const std::shared_ptr<arrow::DataType>& type) {
+            arrow::FieldVector f = site->fields();
+            const std::string& x = cfg.filter_expr;
+            for (const auto& t : terms)
+                for (size_t a = x.find(t + "."); a != std::string::npos; a = x.find(t + ".", a + 1)) {
+                    const size_t e = a > 0 && x[a - 1] == '`' ? x.find('`', a)
+                                                              : x.find_first_of(" \t<>=!()~,&|", a);
+                    f.push_back(arrow::field(x.substr(a, e == std::string::npos ? e : e - a), type));
+                }
+            return arrow::schema(std::move(f));
+        };
         FilterExpr fx;
         std::string err;
-        if (!parse_filter_expr(cfg.filter_expr, *site, &fx, &err)) return false;
+        if (!parse_filter_expr(cfg.filter_expr, *with(arrow::utf8()), &fx, &err) &&
+            (terms.empty() || !parse_filter_expr(cfg.filter_expr, *with(arrow::float64()), &fx, &err)))
+            return false;
     }
     return true;
 }

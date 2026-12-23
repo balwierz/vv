@@ -136,6 +136,7 @@ FileFeatures file_features(const std::string& path) {
         if (err.empty()) {
             f.contigs = !h.contig_names.empty();
             f.has_samples = f.variants && !h.samples.empty();
+            f.annotations = h.annotations;
         }
     }
     f.expand_column = packed_column_for(path);

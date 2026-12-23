@@ -299,6 +299,14 @@ ContextBar::ContextBar(QWidget* parent) : QWidget(parent) {
     lay->addWidget(gtStats_);
     expand_ = toggle(tr("Expand"), QString());
     lay->addWidget(expand_);
+    // A variant file's transcript annotations (VEP's CSQ, SnpEff's ANN, …).
+    annotation_ = new QComboBox(this);
+    annotation_->setToolTip(tr("The transcript annotation packed in INFO: one column per subfield "
+                               "(CSQ.Consequence), the transcripts of a record joined with commas or "
+                               "one row per transcript"));
+    annotation_->setAccessibleName(tr("Transcript annotation"));
+    connect(annotation_, &QComboBox::currentIndexChanged, this, [this](int) { apply(); });
+    lay->addWidget(annotation_);
     contigs_ = toggle(tr("Contigs"), tr("List the reference sequences the header names (name, length) "
                                         "and the assembly, instead of the records"));
     lay->addWidget(contigs_);
@@ -361,6 +369,11 @@ FileOptions ContextBar::current() const {
         o.samples = kSampleLayouts[samples_->checkedId()];
     if (gtStats_->isVisibleTo(this)) o.gtStats = gtStats_->isChecked();
     if (expand_->isVisibleTo(this)) o.expand = expand_->isChecked();
+    if (annotation_->isVisibleTo(this)) {
+        const QStringList a = annotation_->currentData().toStringList();
+        o.annotation    = a.value(0).toStdString();
+        o.perTranscript = a.size() > 1;
+    }
     if (contigs_->isVisibleTo(this)) o.contigs = contigs_->isChecked();
     if (matrixGroup_->isVisibleTo(this) && matrix_->checkedId() >= 0)
         o.matrix = kMatrixLayouts[matrix_->checkedId()];
@@ -374,7 +387,7 @@ void ContextBar::setState(const FileFeatures& file, const TabTraits& tab, const 
     error_->hide();
     // Nothing emits while the controls take the file's options.
     const QSignalBlocker b1(regionEdit_), b2(coords_), b3(slop_), b4(pileup_), b5(tagsEdit_),
-                         b6(samples_), b7(gtStats_), b8(expand_), b9(contigs_), b10(matrix_);
+                         b6(samples_), b7(gtStats_), b8(expand_), b9(contigs_), b10(matrix_), b11(annotation_);
 
     FileFeatures::Region region = file.region;
     if (region == FileFeatures::Region::None && file.region_by_columns && tab.coord_columns)
@@ -398,6 +411,23 @@ void ContextBar::setState(const FileFeatures& file, const TabTraits& tab, const 
     expand_->setToolTip(tr("One column per key of the packed %1 column (the column itself is kept)")
                             .arg(QString::fromStdString(file.expand_column)));
     expand_->setChecked(opts.expand);
+    annotation_->clear();
+    annotation_->addItem(tr("Annotations packed"), QStringList{QString()});
+    for (const auto& k : file.annotations) {
+        const QString key = QString::fromStdString(k);
+        annotation_->addItem(tr("%1 columns").arg(key), QStringList{key});
+        annotation_->addItem(tr("%1, a row per transcript").arg(key), QStringList{key, QStringLiteral("rows")});
+    }
+    const QString shown = QString::fromStdString(opts.annotation);
+    int at = shown.isEmpty() ? 0
+                             : annotation_->findData(opts.perTranscript ? QStringList{shown, QStringLiteral("rows")}
+                                                                        : QStringList{shown});
+    if (at < 0) {                       // several, from the command line
+        at = annotation_->count();
+        annotation_->addItem(tr("%1 columns").arg(shown), QStringList{shown});
+    }
+    annotation_->setCurrentIndex(at);
+    annotation_->setVisible(!file.annotations.empty());
     contigs_->setVisible(file.contigs);
     contigs_->setChecked(opts.contigs);
     matrixGroup_->setVisible(tab.matrix_tab);
@@ -409,7 +439,7 @@ void ContextBar::setState(const FileFeatures& file, const TabTraits& tab, const 
     const QString byContigs = tr("Off while Contigs lists the header's reference sequences");
     const bool records = !opts.contigs;
     for (QWidget* w : std::initializer_list<QWidget*>{regionGroup_, alignGroup_, tagsGroup_, samplesGroup_,
-                                                      gtStats_, expand_}) {
+                                                      gtStats_, expand_, annotation_}) {
         w->setEnabled(records);
     }
     if (records && opts.pileup) tagsGroup_->setEnabled(false);
@@ -442,7 +472,7 @@ void ContextBar::clearState() {
     hint_->clear();
     hint_->hide();
     for (QWidget* w : std::initializer_list<QWidget*>{regionGroup_, alignGroup_, tagsGroup_,
-                                                      samplesGroup_, gtStats_, expand_, contigs_,
+                                                      samplesGroup_, gtStats_, expand_, annotation_, contigs_,
                                                       matrixGroup_, sliceGroup_})
         w->hide();
     updateVisibility();
@@ -498,6 +528,7 @@ void ContextBar::updateVisibility() {
                      regionGroup_->isVisibleTo(this) || alignGroup_->isVisibleTo(this) ||
                      tagsGroup_->isVisibleTo(this) || samplesGroup_->isVisibleTo(this) ||
                      gtStats_->isVisibleTo(this) || expand_->isVisibleTo(this) ||
+                     annotation_->isVisibleTo(this) ||
                      contigs_->isVisibleTo(this) || matrixGroup_->isVisibleTo(this) ||
                      sliceGroup_->isVisibleTo(this);
     setVisible(any);
@@ -536,6 +567,7 @@ QString ContextBar::describeForTest() const {
     if (samplesGroup_->isVisibleTo(this)) parts << QStringLiteral("samples");
     if (gtStats_->isVisibleTo(this)) parts << QStringLiteral("gtstats");
     if (expand_->isVisibleTo(this)) parts << QStringLiteral("expand");
+    if (annotation_->isVisibleTo(this)) parts << QStringLiteral("annotations");
     if (contigs_->isVisibleTo(this)) parts << QStringLiteral("contigs");
     if (matrixGroup_->isVisibleTo(this)) parts << QStringLiteral("matrix");
     if (sliceGroup_->isVisibleTo(this)) parts << QStringLiteral("slices");

@@ -5,8 +5,10 @@ LoadResult loadSources(const Config& base, const QStringList& paths, bool expand
     for (const QString& p : paths) {
         Config cfg = base;
         cfg.path = p.toStdString();
-        if (expand && !cfg.contigs && cfg.expand_col.empty())
-            cfg.expand_col = packed_column_for(cfg.path);
+        // The annotation asked for (FileOptions::config) after the packed column.
+        const std::string packed = expand ? packed_column_for(cfg.path) : std::string();
+        if (cfg.contigs) { cfg.expand_col.clear(); cfg.per_transcript = false; }
+        else if (!packed.empty()) cfg.expand_col = packed + (cfg.expand_col.empty() ? "" : "," + cfg.expand_col);
         std::unique_ptr<TabularSource> src;
         std::string err = open_source(cfg.path, cfg, &src);
         if (!err.empty() || !src) {
