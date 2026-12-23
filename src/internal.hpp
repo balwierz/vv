@@ -1357,8 +1357,18 @@ protected:
     std::vector<std::string>          hidden_;
     bool                              is_text_ = false;
     bool                              region_applied_ = false;
+    std::shared_ptr<arrow::Schema>    full_schema_;   // keep_schema(): else null
+    std::vector<int>                  place_;         // its columns' places in table_, -1: not held
 
 public:
+    // The table holds only the columns `held` of `full`: the source keeps the
+    // schema (and so what a position, a range or a type class in --select
+    // means) of the file, and refuses to read a column it does not hold.
+    void keep_schema(std::shared_ptr<arrow::Schema> full, const std::vector<int>& held) {
+        place_.assign((size_t)full->num_fields(), -1);
+        for (size_t k = 0; k < held.size(); ++k) place_[(size_t)held[k]] = (int)k;
+        full_schema_ = std::move(full);
+    }
     // Set when this table was derived from a plain-text source (--tail on a
     // .log), so the frontends keep rendering it as text rather than as a
     // one-column table.
@@ -1383,7 +1393,9 @@ public:
           footer_str_(std::move(footer)),
           hidden_(std::move(hidden)) {}
 
-    std::shared_ptr<arrow::Schema> schema() const override { return table_->schema(); }
+    std::shared_ptr<arrow::Schema> schema() const override {
+        return full_schema_ ? full_schema_ : table_->schema();
+    }
     int64_t total_rows() const override { return table_->num_rows(); }
     int     num_chunks() const override { return 1; }
     ChunkMeta chunk_meta(int) const override {
@@ -1394,8 +1406,11 @@ public:
         std::vector<std::shared_ptr<arrow::ChunkedArray>> cols;
         arrow::FieldVector fields;
         for (int c : col_indices) {
-            cols.push_back(table_->column(c));
-            fields.push_back(table_->schema()->field(c));
+            const int at = full_schema_ ? place_[(size_t)c] : c;
+            if (at < 0)
+                return arrow::Status::Invalid("column '", full_schema_->field(c)->name(), "' was not read");
+            cols.push_back(table_->column(at));
+            fields.push_back(table_->schema()->field(at));
         }
         *out = arrow::Table::Make(arrow::schema(fields), cols,
                                   table_->num_rows());

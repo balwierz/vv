@@ -1190,7 +1190,7 @@ std::string build_sort(std::unique_ptr<TabularSource>& src,
     }
     auto sorted = arrow::Table::Make(out_schema, sorted_cols, N);
 
-    src = std::make_unique<MemoryTableSource>(sorted,
+    auto mem = std::make_unique<MemoryTableSource>(sorted,
         "<sorted " + old_path + ">",
         "Sorted by " + [&] {
             std::string by;
@@ -1199,6 +1199,8 @@ std::string build_sort(std::unique_ptr<TabularSource>& src,
         }() +
         "  |  Rows: " + std::to_string(N),
         hidden_from_src);
+    if (!all) mem->keep_schema(schema, out_cols);
+    src = std::move(mem);
     return "";
 }
 

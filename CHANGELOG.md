@@ -40,6 +40,10 @@ read.
   column of numbers by number instead of by text, and puts NaN after every
   number: a column with NaN came out in no order. The terminal viewer's `s`
   keeps the file's order among equal values, as `--sort` does.
+- `--sort` with a `--select` of positions, ranges, exclusions or type classes
+  (`2-3`, `!id`, `@numeric`) writes the columns the same `--select` gives
+  without it. The sort dropped the other columns first and the positions were
+  then counted among those left: `--sort c --select 2-3` wrote column `c` alone.
 - AnnData (`.h5ad`, `.zarr`): nullable integer and boolean columns of obs and
   var are shown, with their missing values; they were left out without a
   message. A column in an encoding vv does not read is named on stderr.

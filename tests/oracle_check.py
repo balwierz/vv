@@ -297,6 +297,23 @@ def sorts_as_python(rng):
                  "--sort " + arg)
 
 
+@case()
+def select_means_the_same_when_sorted(rng):
+    """Positions, ranges, exclusions and type classes in --select name the
+    file's columns, with --sort as without."""
+    names = ["c%d" % i for i in range(8)]
+    rows = [[str(rng.randint(0, 9)) if c % 2 else "t%d" % rng.randint(0, 99) for c in range(8)] for _ in range(60)]
+    with open(path("sel.tsv"), "w") as f:
+        f.writelines("\t".join(r) + "\n" for r in [names] + rows)
+    for spec in ("2-3", "5-", "!c0", "!2-4", "@numeric", "c6,1-2"):
+        head = ok("--tsv", "--select", spec, "-n", "1", path("sel.tsv")).splitlines()[0].split("\t")
+        key = rng.randrange(8)
+        kv = (lambda r: int(r[key])) if key % 2 else (lambda r: r[key])
+        want = [head] + [[r[names.index(c)] for c in head] for r in sorted(rows, key=kv)]
+        same(rows_of(ok("--tsv", "--sort", names[key], "--select", spec, path("sel.tsv"))), want,
+             "--select %s --sort %s" % (spec, names[key]))
+
+
 @case(needs=("pyarrow",))
 def sorts_every_type(rng):
     """Integers past 2^53, uint64 past int64, NaN, decimals, categoricals of
