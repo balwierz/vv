@@ -7518,13 +7518,18 @@ fi
 # static binary) says so instead.
 REMOTE=$("$VV" --formats | sed -n 's/^remote: URL schemes this build reads: //p')
 assert_contains "remote_schemes_listed" "$("$VV" --formats)" "remote: URL schemes this build reads:"
-R_ERR=$(run_with_timeout 60 "$VV" --count "https://127.0.0.1:9/x.parquet" 2>&1)
-assert_exit_code "remote_unreachable_exits_1" 1 run_with_timeout 60 "$VV" --count "https://127.0.0.1:9/x.parquet"
-case "$R_ERR" in
-    *"cannot open https:// URLs"*|*"cannot open the URL"*|*"Cannot open"*)
-        PASS=$((PASS+1)); echo "  ok    remote_unreachable_message" ;;
-    *)  FAIL=$((FAIL+1)); echo "  FAIL  remote_unreachable_message: $R_ERR" ;;
-esac
+# A closed port: exit 1 and a message. htslib tries four times, and Windows
+# takes some seconds to refuse each, so this runs beside the suite.
+remote_unreachable() {
+    local err rc
+    err=$(run_with_timeout 300 "$VV" --count "https://127.0.0.1:9/x.parquet" 2>&1); rc=$?
+    case "$rc:$err" in
+        1:*"cannot open https:// URLs"*|1:*"cannot open the URL"*|1:*"Cannot open"*) return 0 ;;
+    esac
+    echo "exit $rc: $err"
+    return 1
+}
+bg_check remote_unreachable remote_unreachable
 case " $REMOTE " in
     *" http "*) HAVE_HTTP=1 ;;
     *)          HAVE_HTTP=0; SKIP=$((SKIP+1)); echo "  skip  remote URLs (this build reads no http:// URLs)" ;;

@@ -15,9 +15,10 @@ assert_eq_file() {
     # Also normalise the writer library version in the "Created by:" footer
     # (e.g. "parquet-cpp-arrow version 24.0.0") — fixtures are regenerated in CI
     # with whatever pyarrow is installed, so the exact version drifts and isn't
-    # something vv controls or should diff on.
+    # something vv controls or should diff on. The same goes for the compressed
+    # size in the footer (parquet_info_check.py compares it with pyarrow's).
     local _a="$TMP/vv-test.a" _b="$TMP/vv-test.b"
-    local _norm='s@(File: |/)/?[^[:space:]]*tests/data/@\1tests/data/@g; s@(parquet-cpp-arrow version )[0-9][0-9.]*@\1X@g'
+    local _norm='s@(File: |/)/?[^[:space:]]*tests/data/@\1tests/data/@g; s@(parquet-cpp-arrow version )[0-9][0-9.]*@\1X@g; s@(Compressed: )[0-9][0-9.]* (B|KiB|MiB)@\1N@g'
     sed -E "$_norm" "$2" > "$_a"
     sed -E "$_norm" "$3" > "$_b"
     if diff -u "$_b" "$_a" > "$TMP/vv-test.diff" 2>&1; then
