@@ -168,15 +168,6 @@ std::string h5_read_failure(hid_t dset) {
 // obs/var row labels are read best-effort — build_table then fails the tab
 // instead of showing a table with columns silently zeroed or missing.
 static thread_local std::string t_h5_read_error;
-// Set by a tab builder that reads only part of a dataset (the preview caps):
-// the shown and full shape. Collected by Hdf5Source::build_table, the same way
-// as t_h5_read_error, so the cap sites need no extra parameters.
-static thread_local PreviewLimit t_h5_preview;
-static void h5_note_preview(int64_t shown_rows, int64_t full_rows,
-                            int64_t shown_cols, int64_t full_cols) {
-    t_h5_preview = PreviewLimit{shown_rows, full_rows, shown_cols, full_cols};
-}
-
 // Make matrix column names unique, so every gene can be named (--select,
 // --filter, --sort look a name up, and a repeated one is ambiguous): a name
 // that repeats gets its second ID appended, " (<alt[i]>)" (Loom's Accession,
@@ -307,6 +298,8 @@ static std::string dtype_to_string(hid_t t) {
         case H5T_REFERENCE:return "ref";
         case H5T_OPAQUE:   return "opaque";
         case H5T_BITFIELD: return "bitfield";
+        case H5T_VLEN:     return "vlen";
+        case H5T_ARRAY:    return "array";
         default:           return "?";
     }
 }
@@ -321,21 +314,16 @@ static std::string shape_to_string(const std::vector<hsize_t>& dims) {
     return s;
 }
 
-// Read all immediate children of a group. Order: as returned by HDF5.
+// The names of a group's children, in name order, in one pass over its links
+// (looking each up by its index takes time in the square of their number).
 static std::vector<std::string> list_children(hid_t group) {
     std::vector<std::string> names;
-    H5G_info_t info;
-    if (H5Gget_info(group, &info) < 0) return names;
-    for (hsize_t i = 0; i < info.nlinks; ++i) {
-        ssize_t len = H5Lget_name_by_idx(group, ".", H5_INDEX_NAME,
-                                           H5_ITER_INC, i, nullptr, 0,
-                                           H5P_DEFAULT);
-        if (len <= 0) continue;
-        std::string nm((size_t)len, '\0');
-        H5Lget_name_by_idx(group, ".", H5_INDEX_NAME, H5_ITER_INC, i,
-                            nm.data(), len + 1, H5P_DEFAULT);
-        names.push_back(std::move(nm));
-    }
+    VV_H5Literate(group, H5_INDEX_NAME, H5_ITER_INC, nullptr,
+                  [](hid_t, const char* name, const VV_H5L_INFO_T*, void* out) -> herr_t {
+                      static_cast<std::vector<std::string>*>(out)->emplace_back(name);
+                      return 0;
+                  },
+                  &names);
     return names;
 }
 
@@ -552,6 +540,36 @@ public:
             return out;
         }, std::vector<int64_t>{});
     }
+    std::vector<std::string> attr_strings(const std::string& path, const char* name) const override {
+        return with_object(path, [&](hid_t o) {
+            std::vector<std::string> out;
+            if (H5Aexists(o, name) <= 0) return out;
+            hid_t a = H5Aopen(o, name, H5P_DEFAULT);
+            if (a < 0) return out;
+            hid_t sp = H5Aget_space(a), t = H5Aget_type(a);
+            const hssize_t n = sp >= 0 ? H5Sget_simple_extent_npoints(sp) : -1;
+            if (n >= 1 && n <= 1000000 && t >= 0 && H5Tget_class(t) == H5T_STRING) {
+                if (H5Tis_variable_str(t) > 0) {
+                    std::vector<char*> p((size_t)n, nullptr);
+                    if (H5Aread(a, t, p.data()) >= 0) {
+                        for (char* c : p) out.emplace_back(c ? c : "");
+                        H5Dvlen_reclaim(t, sp, H5P_DEFAULT, p.data());
+                    }
+                } else if (const size_t sz = H5Tget_size(t); sz > 0 && sz <= (64u << 20) / (size_t)n) {
+                    std::vector<char> buf((size_t)n * sz);
+                    if (H5Aread(a, t, buf.data()) >= 0)
+                        for (hssize_t i = 0; i < n; ++i) {
+                            const char* c = buf.data() + (size_t)i * sz;
+                            out.emplace_back(c, strnlen(c, sz));
+                        }
+                }
+            }
+            if (t >= 0) H5Tclose(t);
+            if (sp >= 0) H5Sclose(sp);
+            H5Aclose(a);
+            return out;
+        }, std::vector<std::string>{});
+    }
     // A scalar boolean attribute (anndata writes `ordered` as a numpy bool,
     // i.e. an int8 / enum); false when absent or unreadable.
     bool attr_bool(const std::string& path, const char* name) const override {
@@ -589,6 +607,13 @@ public:
         return ai;
     }
     arrow::Result<std::shared_ptr<arrow::Array>> read_column(const std::string& path, int64_t off,
+                                                             int64_t len) const override {
+        return read_member(path, {}, off, len);
+    }
+    std::vector<Member> members(const std::string& path) const override;
+    // read_column is this for the whole element (an empty `index`).
+    arrow::Result<std::shared_ptr<arrow::Array>> read_member(const std::string& path,
+                                                             const std::vector<int>& index, int64_t off,
                                                              int64_t len) const override;
     arrow::Status read_i64(const std::string& path, int64_t off, int64_t len, int64_t* out) const override {
         return read_slab(path, off, len, 0, 0, H5T_NATIVE_INT64, out, false);
@@ -650,9 +675,8 @@ private:
 // Render a small dataset's value(s) as a display string for the uns tab:
 // scalars and short 1-D arrays show their actual values (joined with ", "),
 // anything larger / multi-dimensional shows a "<dtype>  <shape>" descriptor.
-// Mirrors read_1d_dataset_table's type handling but also accepts 0-D (scalar)
-// datasets — which uns is full of (a title string, an int n_pcs, a float
-// threshold) and read_1d_dataset_table rejects.
+// 0-D (scalar) datasets count as one value: uns is full of them (a title
+// string, an int n_pcs, a float threshold).
 static std::string h5_value_to_string(const Store& store, const std::string& path,
                                       int max_elems = 10) {
     auto ai = store.info(path);
@@ -735,11 +759,6 @@ static std::shared_ptr<arrow::Table> build_uns_table(const Store& store, const s
 // ── Forward declarations ────────────────────────────────────────────────────
 struct OpenSpec;
 class Hdf5Source;
-// Preview row caps. AnnData components can be enormous (a Tahoe-100M plate has
-// ~4.7M-row obs and a 4.7M×62k X); reading one in full stalls for minutes on a
-// slow mount and burns GBs of RAM. Cap every component to a head preview (the
-// CSR X path already did); the real row count is still reported in the footer.
-static constexpr int64_t kDense2DColCap   = 200;    // dense 2-D matrix cols
 // A categorical column whose dictionary exceeds this is shown as integer codes
 // rather than decoded to strings: a per-cell-unique categorical (e.g. a barcode
 // column with millions of categories) would otherwise force reading the whole
@@ -755,25 +774,10 @@ inline int64_t category_dict_cap() {
     }();
     return cap;
 }
-// `row_cap` < 0 means "all rows"; otherwise only the first row_cap rows are
-// read (HDF5 hyperslab). The full pre-cap length is reported via full_rows.
-static arrow::Result<std::shared_ptr<arrow::Table>>
-read_anndata_dataframe(const Store& store, const std::string& group, int64_t row_cap = -1,
-                       int64_t* full_rows = nullptr);
-static arrow::Result<std::shared_ptr<arrow::Table>>
-read_1d_dataset_table(const Store& store, const std::string& path, int64_t row_cap = -1,
-                      int64_t* full_rows = nullptr);
+static arrow::Result<std::shared_ptr<arrow::Array>>
+read_1d_dataset(const Store& store, const std::string& path, int64_t cap = -1);
 static int64_t h5_len_1d(const Store& store, const std::string& path);
 static void read_shape2(const Store& store, const std::string& path, int64_t out[2]);
-struct OpenSpec;
-static std::string build_tenx_table(const Store& store, const OpenSpec& spec,
-                                    int64_t row_cap,
-                                    std::shared_ptr<arrow::Table>* out,
-                                    std::string* footer);
-static std::string build_loom_table(const Store& store, const OpenSpec& spec,
-                                    int64_t row_cap,
-                                    std::shared_ptr<arrow::Table>* out,
-                                    std::string* footer);
 // Which AnnData axes a dense 2-D tab is indexed by. X and layers/* are
 // (n_obs x n_var), but obsm/* is (n_obs x d) and varm/* is (n_var x d), where
 // d is an embedding dimension — not a gene. Labelling all three the same way
@@ -851,10 +855,11 @@ static std::unique_ptr<TabularSource> make_h5_matrix_stream(const StorePtr& file
 static std::unique_ptr<TabularSource> make_h5_long_matrix(const StorePtr& file,
                                                          const std::string& path,
                                                          const OpenSpec& spec);
-static bool                           has_viewport_reader(const OpenSpec& spec) {
+// A tab read from the store as its cells are asked for: every kind but the
+// short tables built whole (the hierarchy, a summary, uns).
+static bool read_on_demand(const OpenSpec& spec) {
     using K = OpenSpec::Kind;
-    return spec.kind == K::DataFrame || spec.kind == K::Dataset1D || spec.kind == K::Matrix2D ||
-           spec.kind == K::Dataset2D || spec.kind == K::Sparse;
+    return spec.kind != K::Hierarchy && spec.kind != K::Summary && spec.kind != K::Uns;
 }
 static arrow::Result<std::unique_ptr<TabularSource>> make_h5_viewport(const StorePtr&    file,
                                                                       const std::string& path,
@@ -870,57 +875,26 @@ class Hdf5Source : public WorkbookSource {
     // Sibling specs *other* than this one — emitted via
     // open_sibling_sheets().
     std::vector<OpenSpec> siblings_;
-    // Lazy materialization: a sibling tab's table is built only on first
-    // access (ensure_built). The eager constructor sets built_ = true so its
-    // overrides are no-ops; the lazy constructor leaves it false.
-    mutable bool built_ = true;
-    // Set when the lazy build fails: the tab then shows a one-cell error table,
-    // and read_status() reports the failure so a scripted export exits non-zero.
+    // A tab's reader, or its table, is made on first access (ensure_built), so
+    // opening a file of many parts reads only the tabs that are viewed.
+    mutable bool built_ = false;
+    // Set when that fails: the tab then shows a one-cell error table, and
+    // read_status() reports the failure so a scripted export exits non-zero.
     mutable arrow::Status build_status_;
-    // Appended to the footer a lazy build produces ("  |  +N more tab(s)" on
-    // a lazily built first tab).
+    // Appended to the footer ("  |  +N more tab(s)" on the first tab).
     std::string footer_suffix_;
-    // Row cap for DataFrame (obs/var) tabs: the preview cap for the TUI/table
-    // view, or -1 (all) / an explicit -n for a delimited dump — set from cfg in
-    // open_source and inherited by sibling tabs. Matrix / sparse X ignore it.
-    int64_t df_row_cap_ = kDataFrameRowCap;
-    // The shown / full shape when this tab is a capped preview (preview_limit).
-    mutable PreviewLimit limit_;
     mutable std::unique_ptr<TabularSource> viewport_;
 
-    Hdf5Source(std::shared_ptr<arrow::Table> tbl,
-                std::string path,
-                std::string footer,
-                StorePtr file,
-                OpenSpec spec,
-                std::shared_ptr<std::vector<OpenSpec>> all_specs,
-                std::vector<OpenSpec> siblings,
-                int64_t df_row_cap = kDataFrameRowCap)
-        : WorkbookSource(std::move(tbl), std::move(path), std::move(footer)),
-          file_(std::move(file)),
-          h5_path_(spec.h5_path),
-          spec_(std::move(spec)),
-          all_specs_(std::move(all_specs)),
-          siblings_(std::move(siblings)),
-          df_row_cap_(df_row_cap) {}
-
-    // Lazy constructor: no table yet. ensure_built() reads it from `spec` on
-    // first access, so opening a multi-component file (e.g. AnnData) doesn't
-    // materialise every component up-front — only the tab(s) actually viewed.
     Hdf5Source(std::string path,
                 StorePtr file,
                 OpenSpec spec,
-                std::shared_ptr<std::vector<OpenSpec>> all_specs,
-                int64_t df_row_cap = kDataFrameRowCap)
+                std::shared_ptr<std::vector<OpenSpec>> all_specs)
         : WorkbookSource(nullptr, std::move(path), std::string{}),
           file_(std::move(file)),
           h5_path_(spec.h5_path),
           spec_(std::move(spec)),
-          all_specs_(std::move(all_specs)),
-          built_(false),
-          df_row_cap_(df_row_cap) {}
+          all_specs_(std::move(all_specs)) {}
 
-    // Build this tab's table from its spec on first access (lazy ctor only).
     void ensure_built() const {
         if (built_) return;
         built_ = true;
@@ -928,27 +902,19 @@ class Hdf5Source : public WorkbookSource {
         std::shared_ptr<arrow::Table> tbl;
         std::string footer;
         std::string                   err;
-        if (has_viewport_reader(spec_)) {
+        if (read_on_demand(spec_)) {
             auto v = make_h5_viewport(file_, path(), spec_);
             if (v.ok()) {
                 viewport_ = std::move(*v);
                 return;
             }
             err = v.status().ToString();
-        } else if (spec_.kind == OpenSpec::Kind::TenxMatrix || spec_.kind == OpenSpec::Kind::LoomMatrix) {
-            // Every row and column, a block of rows and the requested
-            // columns at a time.
-            if (auto m = make_h5_matrix_stream(file_, path(), spec_)) {
-                viewport_ = std::move(m);
-                return;
-            }
-            err = "Cannot read matrix " + spec_.h5_path + " (not numeric)";
         } else {
-            err = build_table(*file_, spec_, &tbl, &footer, df_row_cap_, &self->limit_);
+            err = build_table(*file_, spec_, &tbl, &footer);
         }
         if (!err.empty() || !tbl) {
             // Surface the failure as a one-cell table instead of crashing a
-            // null-table access (matches the eager path's graceful skip).
+            // null-table access.
             std::string msg = err.empty()
                 ? ("'" + spec_.h5_path + "': decoded to empty table") : err;
             arrow::StringBuilder b; (void)b.Append(msg);
@@ -962,19 +928,14 @@ class Hdf5Source : public WorkbookSource {
     }
 
     // Resolve an OpenSpec to a populated arrow::Table. A dataset read that
-    // fails anywhere during the build — including a column a reader would
-    // otherwise skip, or the obs/var row labels — fails the whole tab with
-    // that read's message rather than returning a partial or zeroed table.
+    // fails anywhere during the build fails the whole tab with that read's
+    // message rather than returning a partial table.
     static std::string build_table(const Store& file_id,
                                     const OpenSpec& spec,
                                     std::shared_ptr<arrow::Table>* out,
-                                    std::string* footer,
-                                    int64_t df_row_cap = kDataFrameRowCap,
-                                    PreviewLimit* limit = nullptr) {
+                                    std::string* footer) {
         t_h5_read_error.clear();
-        t_h5_preview = PreviewLimit{};
-        std::string err = build_table_impl(file_id, spec, out, footer, df_row_cap);
-        if (limit) *limit = t_h5_preview;
+        std::string err = build_table_impl(file_id, spec, out, footer);
         std::string read_err;
         read_err.swap(t_h5_read_error);
         if (!read_err.empty()) {
@@ -987,8 +948,7 @@ class Hdf5Source : public WorkbookSource {
     static std::string build_table_impl(const Store& file_id,
                                          const OpenSpec& spec,
                                          std::shared_ptr<arrow::Table>* out,
-                                         std::string* footer,
-                                         int64_t df_row_cap) {
+                                         std::string* footer) {
         switch (spec.kind) {
             case OpenSpec::Kind::Hierarchy: {
                 *out = build_hierarchy_table(file_id);
@@ -1029,76 +989,30 @@ class Hdf5Source : public WorkbookSource {
                           " entries";
                 return "";
             }
-            // Frames, 1-D datasets, dense and sparse matrices are read by
-            // H5ViewportSource (has_viewport_reader); no table is built here.
-            case OpenSpec::Kind::DataFrame:
-            case OpenSpec::Kind::Dataset1D:
-            case OpenSpec::Kind::Matrix2D:
-            case OpenSpec::Kind::Dataset2D:
-            case OpenSpec::Kind::Sparse:
-                return "read by the viewport source";
-            case OpenSpec::Kind::TenxMatrix:
-            case OpenSpec::Kind::TenxFeatures:
-            case OpenSpec::Kind::TenxBarcodes:
-                return build_tenx_table(file_id, spec, df_row_cap, out, footer);
-            case OpenSpec::Kind::LoomMatrix:
-            case OpenSpec::Kind::LoomAttrs:
-                return build_loom_table(file_id, spec, df_row_cap, out, footer);
-            case OpenSpec::Kind::EdgeList:   // streamed by H5EdgeListSource
-                return "graph '" + spec.h5_path + "' is read as an edge list";
+            default: break;   // read_on_demand(): no table is built
         }
         return "Unknown OpenSpec kind";
     }
 
-    static std::string build_one(const std::string& path,
-                                  StorePtr file,
-                                  OpenSpec spec,
-                                  std::shared_ptr<std::vector<OpenSpec>> all,
-                                  std::vector<OpenSpec> siblings,
-                                  std::unique_ptr<Hdf5Source>* out,
-                                  int64_t df_row_cap = kDataFrameRowCap) {
-        // A summary tab is built when it is first read, like a sibling tab:
-        // its profile rows read the matrices (expand_summary_rows),
-        // which --list-tabs, --tab X or a export of obs never shows.
-        if (spec.kind == OpenSpec::Kind::Summary || has_viewport_reader(spec) ||
-            spec.kind == OpenSpec::Kind::TenxMatrix || spec.kind == OpenSpec::Kind::LoomMatrix) {
-            std::unique_ptr<Hdf5Source> src(new Hdf5Source(path, std::move(file), std::move(spec),
-                                                           std::move(all), df_row_cap));
-            if (!siblings.empty())
-                src->footer_suffix_ = "  |  +" + std::to_string(siblings.size()) + " more tab(s)";
-            src->siblings_ = std::move(siblings);
-            *out = std::move(src);
-            return "";
-        }
-        std::shared_ptr<arrow::Table> tbl;
-        std::string footer;
-        PreviewLimit limit;
-        std::string err = build_table(*file, spec, &tbl, &footer, df_row_cap, &limit);
-        if (!err.empty()) return err;
-        if (!tbl)
-            return "'" + spec.h5_path + "': decoded to empty table";
-        if (!siblings.empty()) {
-            footer += "  |  +" + std::to_string(siblings.size()) +
-                       " more tab(s)";
-        }
-        out->reset(new Hdf5Source(std::move(tbl), path, std::move(footer),
-                                    std::move(file), std::move(spec),
-                                    std::move(all), std::move(siblings),
-                                    df_row_cap));
-        (*out)->limit_ = limit;
-        return "";
+    // The first tab, which hands out the others.
+    static std::unique_ptr<Hdf5Source> first_tab(const std::string& path, StorePtr file,
+                                                 const std::vector<OpenSpec>& specs) {
+        std::unique_ptr<Hdf5Source> src(new Hdf5Source(path, std::move(file), specs.front(),
+                                                       std::make_shared<std::vector<OpenSpec>>(specs)));
+        src->siblings_.assign(specs.begin() + 1, specs.end());
+        if (!src->siblings_.empty())
+            src->footer_suffix_ = "  |  +" + std::to_string(src->siblings_.size()) + " more tab(s)";
+        return src;
     }
 
 public:
     // `matrix_long`: --matrix long — matrix tabs open as entry rows.
     static std::string open_first(const std::string& path,
                                     std::unique_ptr<Hdf5Source>* out,
-                                    int64_t df_row_cap = kDataFrameRowCap,
                                     bool matrix_long = false);
     // The tabs of an opened store (any backend).
     static std::string open_store(StorePtr store, const std::string& path,
-                                  std::unique_ptr<Hdf5Source>* out,
-                                  int64_t df_row_cap, bool matrix_long);
+                                  std::unique_ptr<Hdf5Source>* out, bool matrix_long);
 
     // tab_label() reads only the spec — no build, so the tab strip and the
     // --tab selector can list/match components without materialising them.
@@ -1132,8 +1046,7 @@ public:
         return viewport_ ? viewport_->read_status() : build_status_;
     }
 
-    // Data accessors force the lazy build first; for an eagerly-built source
-    // (built_ == true) ensure_built() is a no-op.
+    // Data accessors make the reader or the table first.
     std::shared_ptr<arrow::Schema> schema() const override {
         // A summary is always key / value / about text: answered without building it,
         // since open_source looks at every source's schema (VCF samples).
@@ -1186,17 +1099,6 @@ public:
         return spec_.kind == K::Matrix2D || spec_.kind == K::Dataset2D || spec_.kind == K::Sparse ||
                spec_.kind == K::TenxMatrix || spec_.kind == K::LoomMatrix;
     }
-    PreviewLimit preview_limit() const override {
-        ensure_built();
-        return viewport_ ? viewport_->preview_limit() : limit_;
-    }
-    // A capped dense matrix or CSR preview streams in full for an export.
-    std::unique_ptr<TabularSource> full_matrix() const override {
-        ensure_built();
-        if (!preview_limit().capped()) return nullptr;
-        return make_h5_matrix_stream(file_, path(), spec_);
-    }
-
     std::vector<std::unique_ptr<TabularSource>>
     open_sibling_sheets() const override {
         std::vector<std::unique_ptr<TabularSource>> result;
@@ -1214,7 +1116,7 @@ public:
                     continue;
                 }
             result.push_back(std::unique_ptr<TabularSource>(
-                new Hdf5Source(path(), file_, sp, all_specs_, df_row_cap_)));
+                new Hdf5Source(path(), file_, sp, all_specs_)));
         }
         return result;
     }
@@ -1302,10 +1204,10 @@ std::unique_ptr<TabularSource> lock_hdf5_source(std::unique_ptr<TabularSource> s
 }
 
 std::string open_hdf5_source(const std::string& path, std::unique_ptr<TabularSource>* out,
-                             int64_t df_row_cap, bool matrix_long) {
+                             bool matrix_long) {
     std::lock_guard<std::recursive_mutex> l(hdf5_mutex());
     std::unique_ptr<Hdf5Source> s;
-    std::string e = Hdf5Source::open_first(path, &s, df_row_cap, matrix_long);
+    std::string e = Hdf5Source::open_first(path, &s, matrix_long);
     if (e.empty()) *out = lock_hdf5_source(std::move(s));
     return e;
 }
@@ -1332,10 +1234,43 @@ static int64_t h5_len_1d(const Store& store, const std::string& path) {
     return ai && ai->shape.size() == 1 ? ai->shape[0] : 0;
 }
 
+// The fields of compound type `t`, those of a nested compound in its place.
+static void list_members(hid_t t, const std::string& prefix, std::vector<int> index,
+                         std::vector<Store::Member>* out) {
+    const int n = H5Tget_nmembers(t);
+    for (int i = 0; i < n && out->size() < 10000; ++i) {
+        char* raw = H5Tget_member_name(t, (unsigned)i);
+        if (!raw) continue;
+        const std::string name = prefix + raw;
+        H5free_memory(raw);
+        index.push_back(i);
+        hid_t m = H5Tget_member_type(t, (unsigned)i);
+        if (m >= 0 && H5Tget_class(m) == H5T_COMPOUND && index.size() < 16)
+            list_members(m, name + ".", index, out);
+        else
+            out->push_back({name, index});
+        if (m >= 0) H5Tclose(m);
+        index.pop_back();
+    }
+}
+
+std::vector<Store::Member> Hdf5Store::members(const std::string& path) const {
+    std::vector<Member> out;
+    hid_t d = dataset(path);
+    if (d < 0) return out;
+    hid_t t = H5Dget_type(d);
+    if (t >= 0 && H5Tget_class(t) == H5T_COMPOUND) list_members(t, "", {}, &out);
+    if (t >= 0) H5Tclose(t);
+    return out;
+}
+
 // Elements [off, off + len) of an HDF5 1-D dataset (a scalar: its value) as
 // an Arrow column: int64, float64, utf8 (variable or fixed-length strings),
-// enum member names (h5py's {FALSE, TRUE} as booleans), "?" otherwise.
-arrow::Result<std::shared_ptr<arrow::Array>> Hdf5Store::read_column(const std::string& path,
+// enum member names (h5py's {FALSE, TRUE} as booleans), lists for an array
+// type of numbers. `index` names one field of a compound type: only its bytes
+// are converted. NotImplemented for any other type.
+arrow::Result<std::shared_ptr<arrow::Array>> Hdf5Store::read_member(const std::string& path,
+                                                                    const std::vector<int>& index,
                                                                     int64_t off, int64_t len) const {
     hid_t dset = dataset(path);
     if (dset < 0) return arrow::Status::IOError("cannot open dataset ", path);
@@ -1347,6 +1282,30 @@ arrow::Result<std::shared_ptr<arrow::Array>> Hdf5Store::read_column(const std::s
     const hsize_t n = scalar ? 1 : (hsize_t)std::max<int64_t>(len, 0);
     if (n == 0 && h5_read_why(dset) != "read failed")
         return arrow::Status::IOError(h5_read_failure(dset));
+
+    // The type of the element, or of the field `index` leads to. In memory a
+    // field is a compound of its own holding nothing else, so the buffers
+    // below are plain arrays either way.
+    hid_t t = H5Dget_type(dset);
+    std::vector<std::string> fields;
+    for (int i : index) {
+        char* name = H5Tget_class(t) == H5T_COMPOUND ? H5Tget_member_name(t, (unsigned)i) : nullptr;
+        hid_t m = name ? H5Tget_member_type(t, (unsigned)i) : -1;
+        if (name) { fields.emplace_back(name); H5free_memory(name); }
+        H5Tclose(t);
+        if (m < 0) return arrow::Status::Invalid(path, ": no such field");
+        t = m;
+    }
+    auto in_fields = [&](hid_t memtype) {       // caller closes
+        hid_t cur = H5Tcopy(memtype);
+        for (size_t k = fields.size(); k-- > 0 && cur >= 0;) {
+            hid_t c = H5Tcreate(H5T_COMPOUND, H5Tget_size(cur));
+            if (c >= 0) H5Tinsert(c, fields[k].c_str(), 0, cur);
+            H5Tclose(cur);
+            cur = c;
+        }
+        return cur;
+    };
 
     // Read elements [off, off + n) of `dset` into `buf` via a hyperslab; `ms`
     // (the matching memory dataspace) is returned so vlen strings can be
@@ -1362,12 +1321,15 @@ arrow::Result<std::shared_ptr<arrow::Array>> Hdf5Store::read_column(const std::s
             H5Sselect_hyperslab(fs, H5S_SELECT_SET, &start, nullptr, &count, nullptr);
             ms = H5Screate_simple(1, &count, nullptr);
         }
-        if (n > 0 && H5Dread(dset, memtype, ms, fs, H5P_DEFAULT, buf) < 0) rd_st = -1;
+        if (n > 0) {
+            hid_t mt = fields.empty() ? memtype : in_fields(memtype);
+            if (mt < 0 || H5Dread(dset, mt, ms, fs, H5P_DEFAULT, buf) < 0) rd_st = -1;
+            if (mt >= 0 && mt != memtype) H5Tclose(mt);
+        }
         H5Sclose(fs);
         return ms;   // caller closes
     };
 
-    hid_t t = H5Dget_type(dset);
     H5T_class_t cls = H5Tget_class(t);
     size_t tsz = H5Tget_size(t);
     std::shared_ptr<arrow::Array> arr;
@@ -1449,37 +1411,55 @@ arrow::Result<std::shared_ptr<arrow::Array>> Hdf5Store::read_column(const std::s
             }
             (void)b.Finish(&arr);
         }
-    } else {
-        // Fallback: unsupported type (compound, opaque, …).
-        arrow::StringBuilder b;
-        for (hsize_t i = 0; i < n; ++i) (void)b.Append("?");
-        (void)b.Finish(&arr);
+    } else if (hid_t base = cls == H5T_ARRAY ? H5Tget_super(t) : -1; base >= 0) {
+        // k numbers per element (a pandas / PyTables values block).
+        const H5T_class_t bc = H5Tget_class(base);
+        const size_t      bsz = H5Tget_size(base);
+        const bool        u64 = bc == H5T_INTEGER && bsz == 8 && H5Tget_sign(base) == H5T_SGN_NONE;
+        H5Tclose(base);
+        const size_t k = bsz ? tsz / bsz : 0;
+        if ((bc == H5T_INTEGER || bc == H5T_FLOAT) && k > 0 && k <= (1u << 20)) {
+            // The same dimensions as stored, which a conversion insists on.
+            hsize_t dims[H5S_MAX_RANK] = {(hsize_t)k};
+            const int nd2 = H5Tget_array_dims2(t, dims);
+            hid_t mt = H5Tarray_create2(bc == H5T_FLOAT ? H5T_NATIVE_DOUBLE
+                                        : u64 ? H5T_NATIVE_UINT64 : H5T_NATIVE_INT64,
+                                        nd2 > 0 ? (unsigned)nd2 : 1, dims);
+            std::shared_ptr<arrow::Array> values;
+            if (bc == H5T_FLOAT) {
+                std::vector<double> buf((size_t)n * k);
+                hid_t ms = read_n(mt, buf.data()); H5Sclose(ms);
+                values = float_column((int64_t)buf.size(), bsz == 4, [&](int64_t i) { return buf[(size_t)i]; });
+            } else {
+                std::vector<int64_t> buf((size_t)n * k);
+                hid_t ms = read_n(mt, buf.data()); H5Sclose(ms);
+                if (auto a = int_column((int64_t)buf.size(), u64, [&](int64_t i) { return buf[(size_t)i]; }); a.ok())
+                    values = *a;
+            }
+            H5Tclose(mt);
+            if (auto a = arrow::FixedSizeListArray::FromArrays(values, (int32_t)k); a.ok()) arr = *a;
+        }
+    }
+    if (!arr) {
+        const std::string what = dtype_to_string(t);
+        H5Tclose(t);
+        return arrow::Status::NotImplemented("elements of type ", what, " are not read");
     }
     H5Tclose(t);
     if (rd_st < 0) return arrow::Status::IOError(h5_read_failure(dset));
     return arr;
 }
 
-// Read a 1-D dataset as a single-column Arrow table. Only the first `row_cap`
-// elements are read (a hyperslab) when row_cap >= 0; the full length is
-// reported via full_rows. Bounds the read for huge obs/var columns.
-static arrow::Result<std::shared_ptr<arrow::Table>>
-read_1d_dataset_table(const Store& store, const std::string& path, int64_t row_cap,
-                      int64_t* full_rows) {
+// The first `cap` elements of a 1-D dataset (all when negative). A failed read
+// is noted for the tab being built (t_h5_read_error).
+static arrow::Result<std::shared_ptr<arrow::Array>>
+read_1d_dataset(const Store& store, const std::string& path, int64_t cap) {
     auto ai = store.info(path);
     if (!ai) return arrow::Status::IOError("cannot open dataset ", path);
     if (ai->shape.size() != 1) return arrow::Status::Invalid("expected 1-D dataset");
-    const int64_t dim = ai->shape[0];
-    if (full_rows) *full_rows = dim;
-    int64_t n = dim;
-    if (row_cap >= 0 && row_cap < dim) n = row_cap;
-    auto col = store.read_column(path, 0, n);
-    if (!col.ok()) {
-        note_read_error(col.status());
-        return col.status();
-    }
-    auto arr = *col;
-    return arrow::Table::Make(arrow::schema({arrow::field("value", arr->type())}), {arr});
+    auto col = store.read_column(path, 0, cap >= 0 ? std::min(cap, ai->shape[0]) : ai->shape[0]);
+    if (!col.ok()) note_read_error(col.status());
+    return col;
 }
 
 // Is the mask true (= NA) at row i? The mask is an HDF5 bool, which vv decodes
@@ -1527,26 +1507,13 @@ static bool is_masked_column(const Store& store, const std::string& group) {
 
 // The first `cap` rows of such a column (all when negative).
 static arrow::Result<std::shared_ptr<arrow::Array>>
-read_masked_column(const Store& store, const std::string& sub, int64_t cap,
-                           int64_t* full_rows) {
-    const NodeKind vk = store.kind(sub + "/values");
-    if (vk == NodeKind::Missing)
-        return arrow::Status::Invalid("masked column: no 'values'");
-    if (vk != NodeKind::Array) return arrow::Status::Invalid("masked column: open 'values'");
-    auto vt = read_1d_dataset_table(store, sub + "/values", cap, full_rows);
-    if (!vt.ok() || (*vt)->num_columns() == 0)
-        return arrow::Status::Invalid("masked column: empty 'values'");
-    std::shared_ptr<arrow::Array> arr = (*vt)->column(0)->chunk(0);
-    if (store.kind(sub + "/mask") == NodeKind::Array) {
-        auto mt = read_1d_dataset_table(store, sub + "/mask", cap, nullptr);
-        if (mt.ok() && (*mt)->num_columns() > 0)
-            arr = anndata_apply_null_mask(arr, (*mt)->column(0)->chunk(0));
-    }
+read_masked_column(const Store& store, const std::string& sub, int64_t cap) {
+    ARROW_ASSIGN_OR_RAISE(auto arr, read_1d_dataset(store, sub + "/values", cap));
+    if (store.kind(sub + "/mask") == NodeKind::Array)
+        if (auto mask = read_1d_dataset(store, sub + "/mask", cap); mask.ok())
+            arr = anndata_apply_null_mask(arr, *mask);
     return arr;
 }
-
-// Read AnnData's obs / var DataFrame layout — one column per non-special
-// child link, categoricals expanded via the codes / categories sub-group.
 
 // Reserved children of an obs/var group that are metadata, not columns.
 // anndata < 0.8 parks every categorical's lookup table in a `__categories`
@@ -1557,16 +1524,14 @@ static bool anndata_reserved_child(const std::string& name) {
     return name == "__categories" || name == "__categories__";
 }
 
-// A child of an obs / var group that is in no encoding vv reads as a column:
-// left out of the table, and said so.
-static void note_skipped_column(const Store& store, const std::string& path) {
+// A part of a frame that vv does not read as a column: left out of the table,
+// and said so, once.
+static void note_skipped_column(const std::string& path, const std::string& why) {
     static std::mutex mu;
     static std::set<std::string> said;
     std::lock_guard<std::mutex> g(mu);
-    if (!said.insert(path).second) return;
-    const auto enc = store.attr_string(path, "encoding-type");
-    std::fprintf(stderr, "vv: column '%s' is left out: a group%s\n", path.c_str(),
-                 enc.empty() ? "" : (" with encoding-type '" + enc + "'").c_str());
+    if (said.insert(path).second)
+        std::fprintf(stderr, "vv: column '%s' is left out: %s\n", path.c_str(), why.c_str());
 }
 
 // Number of real columns in an obs/var group — i.e. children minus the
@@ -1604,176 +1569,6 @@ static std::shared_ptr<arrow::Array> anndata_decode_codes(
     return *dict;
 }
 
-static arrow::Result<std::shared_ptr<arrow::Table>>
-read_anndata_dataframe(const Store& store, const std::string& group, int64_t row_cap,
-                       int64_t* full_rows) {
-    auto names = store.children(group);
-    // Identify the index column from the _index attribute if present.
-    std::string idx_name = store.attr_string(group, "_index");
-    arrow::FieldVector fields;
-    std::vector<std::shared_ptr<arrow::Array>> cols;
-    int64_t maxfull = 0;   // longest pre-cap child length (the real row count)
-
-    // Helper to convert one child into a (name, array) pair.
-    auto add_child = [&](const std::string& name) -> arrow::Status {
-        // Skip private / reserved children.
-        if (anndata_reserved_child(name)) return arrow::Status::OK();
-        std::string display = name;
-        const std::string child = group + "/" + name;
-        const NodeKind kind = store.kind(child);
-        if (kind == NodeKind::Missing) return arrow::Status::OK();
-        if (kind == NodeKind::Group) {
-            // AnnData modern categorical: group with "categories" + "codes" datasets.
-            const std::string& sub = child;
-            std::string enc = store.attr_string(sub, "encoding-type");
-            if (enc == "categorical" &&
-                store.kind(sub + "/categories") != NodeKind::Missing &&
-                store.kind(sub + "/codes") != NodeKind::Missing) {
-                // `codes` is row-length (cap it); `categories` is the lookup
-                // table — read in full only if it's small enough.
-                int64_t cats_len = h5_len_1d(store, sub + "/categories");
-                int64_t cf = 0;
-                auto codes_t = read_1d_dataset_table(store, sub + "/codes", row_cap, &cf);
-                maxfull = std::max(maxfull, cf);
-
-                if (cats_len > category_dict_cap()) {
-                    // High-cardinality (e.g. per-cell barcodes): decoding would
-                    // require reading the whole multi-million-entry dictionary.
-                    // Show the integer codes instead for the preview.
-                    if (codes_t.ok() && (*codes_t)->num_columns() > 0) {
-                        cols.push_back((*codes_t)->column(0)->chunk(0));
-                        fields.push_back(arrow::field(
-                            display + " (codes)",
-                            (*codes_t)->schema()->field(0)->type()));
-                    }
-                    return arrow::Status::OK();
-                }
-
-                auto cats_t = read_1d_dataset_table(store, sub + "/categories");
-                const bool ordered = store.attr_bool(sub, "ordered");
-                if (cats_t.ok() && codes_t.ok()) {
-                    auto a = anndata_decode_codes((*codes_t)->column(0)->chunk(0),
-                                                  (*cats_t)->column(0)->chunk(0), ordered);
-                    if (a) {
-                        cols.push_back(a);
-                        fields.push_back(arrow::field(display, a->type()));
-                    }
-                }
-                return arrow::Status::OK();
-            }
-            if (is_masked_column(store, sub)) {
-                int64_t cf = 0;
-                auto a = read_masked_column(store, sub, row_cap, &cf);
-                maxfull = std::max(maxfull, cf);
-                if (a.ok()) {
-                    cols.push_back(*a);
-                    fields.push_back(arrow::field(display, (*a)->type()));
-                }
-                return arrow::Status::OK();
-            }
-            note_skipped_column(store, sub);
-            return arrow::Status::OK();
-        }
-        if (kind != NodeKind::Array) return arrow::Status::OK();
-
-        // anndata < 0.8 categorical: the column IS the integer code array, and
-        // its `categories` attribute is an HDF5 object reference to the lookup
-        // table, which that writer always parked at `__categories/<column>` in
-        // the same group. Without this the codes render as raw integers — and
-        // the digit-grouping formatter makes them look like measurements
-        // (`gene = 1_157`, `strand = 0`), which is worse than useless on a
-        // real dataset.
-        //
-        // Resolved by name rather than by dereferencing the attribute: H5R's
-        // API changed shape across the HDF5 versions vv builds against (1.14
-        // in the static image, 2.x on a current distro), and the by-name
-        // layout is what the writer that produced these files emitted. The
-        // attribute is still required, so a plain integer column is never
-        // mistaken for a categorical.
-        const std::string legacy_cats = group + "/__categories/" + name;
-        if (store.has_attr(child, "categories") &&
-            store.kind(group + "/__categories") == NodeKind::Group &&
-            store.kind(legacy_cats) == NodeKind::Array) {
-            int64_t cats_len = h5_len_1d(store, legacy_cats);
-            int64_t cf2 = 0;
-            auto codes_t = read_1d_dataset_table(store, child, row_cap, &cf2);
-            maxfull = std::max(maxfull, cf2);
-            // Same guard as the modern branch: a per-cell-barcode
-            // dictionary would mean reading millions of strings
-            // just to render a preview.
-            if (cats_len > category_dict_cap()) {
-                if (codes_t.ok() && (*codes_t)->num_columns() > 0) {
-                    cols.push_back((*codes_t)->column(0)->chunk(0));
-                    fields.push_back(arrow::field(
-                        display + " (codes)",
-                        (*codes_t)->schema()->field(0)->type()));
-                }
-                return arrow::Status::OK();
-            }
-            auto cats_t = read_1d_dataset_table(store, legacy_cats);
-            if (cats_t.ok() && codes_t.ok()) {
-                auto a = anndata_decode_codes(
-                    (*codes_t)->column(0)->chunk(0),
-                    (*cats_t)->column(0)->chunk(0));
-                if (a) {
-                    cols.push_back(a);
-                    fields.push_back(arrow::field(display, a->type()));
-                    return arrow::Status::OK();
-                }
-            }
-            // Decode failed — fall back to the raw codes.
-            if (codes_t.ok() && (*codes_t)->num_columns() > 0) {
-                cols.push_back((*codes_t)->column(0)->chunk(0));
-                fields.push_back(arrow::field(
-                    display,
-                    (*codes_t)->schema()->field(0)->type()));
-            }
-            return arrow::Status::OK();
-        }
-
-        int64_t cf = 0;
-        auto t = read_1d_dataset_table(store, child, row_cap, &cf);
-        maxfull = std::max(maxfull, cf);
-        if (t.ok() && (*t)->num_columns() > 0) {
-            cols.push_back((*t)->column(0)->chunk(0));
-            fields.push_back(arrow::field(display, (*t)->schema()->field(0)->type()));
-        }
-        return arrow::Status::OK();
-    };
-
-    // Emit the _index column first if it exists, then the rest in
-    // discovered order.
-    if (!idx_name.empty()) {
-        auto it = std::find(names.begin(), names.end(), idx_name);
-        if (it != names.end()) {
-            ARROW_RETURN_NOT_OK(add_child(*it));
-            names.erase(it);
-        }
-    }
-    for (const auto& n : names)
-        ARROW_RETURN_NOT_OK(add_child(n));
-
-    if (full_rows) *full_rows = maxfull;
-
-    // Every column of a DataFrame must share the same length. A malformed
-    // AnnData (children of differing sizes, or a categorical whose codes are a
-    // different length than its siblings) would otherwise produce an invalid
-    // Arrow table and out-of-bounds reads when the TUI pages a row that exists
-    // in one column but not another. Normalise to the longest column: pad
-    // short ones with trailing nulls, slice over-long ones.
-    int64_t target = 0;
-    for (const auto& a : cols) target = std::max(target, a->length());
-    for (auto& a : cols) {
-        if (a->length() == target) continue;
-        if (a->length() > target) { a = a->Slice(0, target); continue; }
-        auto nulls = arrow::MakeArrayOfNull(a->type(), target - a->length());
-        if (!nulls.ok()) continue;
-        auto cat = arrow::Concatenate({a, *nulls});
-        if (cat.ok()) a = *cat;
-    }
-    return arrow::Table::Make(arrow::schema(fields), cols, target);
-}
-
 // Read up to `cap` values of an AnnData component group's index dataset (the
 // dataset named by the group's `_index` attribute, e.g. obs/var cell & gene
 // identifiers) as display strings. `*index_name` receives that dataset's name
@@ -1793,12 +1588,10 @@ static void read_anndata_index_labels(const Store& store, const std::string& gro
     // _index is a string dataset (legacy) or a nullable-string-array group
     // (anndata >= 0.13).
     std::shared_ptr<arrow::Array> col;
-    if (ik == NodeKind::Group) {
-        auto a = read_masked_column(store, ip, cap, nullptr);
+    if (ik == NodeKind::Group || ik == NodeKind::Array) {
+        auto a = ik == NodeKind::Group ? read_masked_column(store, ip, cap)
+                                       : read_1d_dataset(store, ip, cap);
         if (a.ok()) col = *a;
-    } else if (ik == NodeKind::Array) {
-        auto t = read_1d_dataset_table(store, ip, cap);
-        if (t.ok() && (*t)->num_columns() > 0) col = (*t)->column(0)->chunk(0);
     }
     if (!col) return;
     if (index_name) *index_name = idx;
@@ -1811,6 +1604,8 @@ static void read_anndata_index_labels(const Store& store, const std::string& gro
 class H5ViewportSource final : public TabularSource {
     struct Column {
         std::string                      name, values, mask, categories;
+        std::vector<int>                 member;       // of a compound dataset's records
+        int64_t                          slab = -1;    // column of a 2-D dataset
         int64_t                          length = 0, category_count = 0;
         bool                             ordered = false;
         std::shared_ptr<arrow::DataType> type;
@@ -1865,6 +1660,23 @@ class H5ViewportSource final : public TabularSource {
     // The stream's chunks read last, with the columns they were read for.
     std::vector<std::tuple<int, std::vector<int>, std::shared_ptr<arrow::Table>>> stream_chunks_;
 
+    // The stored values of a column, before its mask or categories.
+    arrow::Result<std::shared_ptr<arrow::Array>> read_values(const Column& c, int64_t off,
+                                                             int64_t n) const {
+        if (!c.member.empty()) return file_->read_member(c.values, c.member, off, n);
+        if (c.slab < 0) return file_->read_column(c.values, off, n);
+        if (c.type->id() == arrow::Type::FLOAT || c.type->id() == arrow::Type::DOUBLE) {
+            std::vector<double> v((size_t)n);
+            ARROW_RETURN_NOT_OK(file_->read_block_f64(c.values, off, n, c.slab, 1, v.data()));
+            return float_column(n, c.type->id() == arrow::Type::FLOAT,
+                                [&](int64_t i) { return v[(size_t)i]; });
+        }
+        std::vector<int64_t> v((size_t)n);
+        ARROW_RETURN_NOT_OK(file_->read_block_i64(c.values, off, n, c.slab, 1, v.data()));
+        return int_column(n, c.type->id() == arrow::Type::UINT64,
+                          [&](int64_t i) { return v[(size_t)i]; });
+    }
+
     arrow::Result<Column> describe_column(const std::string& name, const std::string& path) const {
         Column c;
         c.name   = name;
@@ -1879,7 +1691,7 @@ class H5ViewportSource final : public TabularSource {
                 c.values = path + "/values";
                 if (file_->kind(path + "/mask") == NodeKind::Array) c.mask = path + "/mask";
             } else {
-                return arrow::Status::Invalid(path, ": unsupported column encoding ", enc);
+                return arrow::Status::Invalid("a group", enc.empty() ? "" : " with encoding-type '" + enc + "'");
             }
         } else {
             const auto        slash = path.find_last_of('/');
@@ -1889,7 +1701,8 @@ class H5ViewportSource final : public TabularSource {
                 c.categories = legacy;
         }
         auto ai = file_->info(c.values);
-        if (!ai || ai->shape.size() != 1 || ai->shape[0] < 0)
+        if (!ai) return arrow::Status::IOError(c.values, ": ", file_->read_why(c.values));
+        if (ai->shape.size() != 1 || ai->shape[0] < 0)
             return arrow::Status::Invalid(c.values, ": expected 1-D column");
         c.length = ai->shape[0];
         // A zero-length read obtains the converted type, including HDF5 enum
@@ -1915,7 +1728,7 @@ class H5ViewportSource final : public TabularSource {
     arrow::Result<std::shared_ptr<arrow::Array>> read_column(const Column& c, int64_t off,
                                                              int64_t n) {
         const int64_t take = std::min(n, std::max<int64_t>(0, c.length - off));
-        ARROW_ASSIGN_OR_RAISE(auto a, file_->read_column(c.values, std::min(off, c.length), take));
+        ARROW_ASSIGN_OR_RAISE(auto a, read_values(c, std::min(off, c.length), take));
         if (!c.mask.empty()) {
             auto mi = file_->info(c.mask);
             if (!mi || mi->shape.size() != 1)
@@ -1950,35 +1763,109 @@ class H5ViewportSource final : public TabularSource {
         return a;
     }
 
-    arrow::Status init() {
+    // The datasets and groups that make up a frame tab, with their names.
+    std::vector<std::pair<std::string, std::string>> frame_parts() const {
         using K = OpenSpec::Kind;
-        frame_  = spec_.kind == K::DataFrame || spec_.kind == K::Dataset1D;
-        arrow::FieldVector fields;
-        if (frame_) {
-            std::vector<std::string> names;
-            if (spec_.kind == K::Dataset1D)
-                names.push_back("value");
-            else {
-                names          = file_->children(spec_.h5_path);
-                const auto idx = file_->attr_string(spec_.h5_path, "_index");
-                auto       it  = std::find(names.begin(), names.end(), idx);
-                if (it != names.end()) std::rotate(names.begin(), it, it + 1);
-            }
-            for (const auto& name : names) {
-                if (anndata_reserved_child(name)) continue;
-                const auto p =
-                    spec_.kind == K::Dataset1D ? spec_.h5_path : spec_.h5_path + "/" + name;
-                if (file_->kind(p) == NodeKind::Group &&
-                    file_->attr_string(p, "encoding-type") != "categorical" &&
-                    !is_masked_column(*file_, p)) {
-                    note_skipped_column(*file_, p);
+        const std::string& g = spec_.h5_path;
+        if (spec_.kind == K::Dataset1D) return {{"value", g}};
+        if (spec_.kind == K::TenxBarcodes) return {{"barcode", g + "/barcodes"}};
+        if (spec_.kind == K::TenxFeatures && spec_.key == "v2")
+            return {{"id", g + "/genes"}, {"name", g + "/gene_names"}};
+        const std::string group = spec_.kind == K::TenxFeatures ? g + "/features" : g;
+        auto              names = file_->children(group);
+        // First the index of an AnnData frame and its columns in the order
+        // of the data frame, or 10x's documented columns; then the others.
+        std::vector<std::string> first = {"id", "name", "feature_type", "genome"};
+        if (spec_.kind != K::TenxFeatures) {
+            first = file_->attr_strings(group, "column-order");
+            first.insert(first.begin(), file_->attr_string(group, "_index"));
+        }
+        std::unordered_map<std::string, size_t> rank;
+        for (const auto& f : first) rank.emplace(f, rank.size());
+        auto place = [&](const std::string& n) {
+            auto it = rank.find(n);
+            return it == rank.end() ? rank.size() : it->second;
+        };
+        std::stable_sort(names.begin(), names.end(),
+                         [&](const auto& a, const auto& b) { return place(a) < place(b); });
+        std::vector<std::pair<std::string, std::string>> out;
+        for (const auto& n : names) {
+            // _all_tag_keys lists the names of 10x's optional columns.
+            if (anndata_reserved_child(n) || (spec_.kind == K::TenxFeatures && n == "_all_tag_keys"))
+                continue;
+            out.emplace_back(n, group + "/" + n);
+        }
+        return out;
+    }
+
+    // The columns of one part: one, or one per field of a compound dataset or
+    // per column of a 2-D one (a Loom attribute such as an embedding). Fields
+    // of a type vv does not read are left out, with a note.
+    arrow::Status describe_part(const std::string& name, const std::string& p,
+                                std::vector<Column>* out) const {
+        const bool whole = spec_.kind == OpenSpec::Kind::Dataset1D;
+        const auto ai    = file_->kind(p) == NodeKind::Array ? file_->info(p) : std::nullopt;
+        if (ai && ai->shape.size() == 1 && ai->shape[0] >= 0) {
+            arrow::Status skipped;
+            const auto    members = file_->members(p);
+            for (const auto& m : members) {
+                Column c;
+                c.name   = whole ? m.name : name + "." + m.name;
+                c.values = p;
+                c.member = m.index;
+                c.length = ai->shape[0];
+                auto e   = file_->read_member(p, m.index, 0, 0);
+                if (!e.ok()) {
+                    if (e.status().IsIOError()) return e.status();
+                    if (skipped.ok()) skipped = e.status();
+                    note_skipped_column(p + "." + m.name, e.status().message());
                     continue;
                 }
-                ARROW_ASSIGN_OR_RAISE(auto c, describe_column(name, p));
-                rows_ = std::max(rows_, c.length);
-                fields.push_back(arrow::field(c.name, c.type));
-                columns_.push_back(std::move(c));
+                c.type = (*e)->type();
+                out->push_back(std::move(c));
             }
+            if (!members.empty()) return out->empty() ? skipped : arrow::Status::OK();
+        }
+        if (ai && ai->shape.size() == 2 && ai->shape[0] >= 0 && ai->shape[1] > 0 &&
+            ai->shape[1] <= 1000 && (ai->cls == VClass::Int || ai->cls == VClass::Float)) {
+            for (int64_t k = 0; k < ai->shape[1]; ++k) {
+                Column c;
+                c.name   = name + "." + std::to_string(k + 1);
+                c.values = p;
+                c.slab   = k;
+                c.length = ai->shape[0];
+                c.type   = ai->cls == VClass::Int ? int_type(is_uint64(*ai)) : float_type(is_float32(*ai));
+                out->push_back(std::move(c));
+            }
+            return arrow::Status::OK();
+        }
+        ARROW_ASSIGN_OR_RAISE(auto c, describe_column(name, p));
+        out->push_back(std::move(c));
+        return arrow::Status::OK();
+    }
+
+    arrow::Status init() {
+        using K = OpenSpec::Kind;
+        frame_  = spec_.kind == K::DataFrame || spec_.kind == K::Dataset1D || spec_.kind == K::LoomAttrs ||
+                  spec_.kind == K::TenxFeatures || spec_.kind == K::TenxBarcodes;
+        arrow::FieldVector fields;
+        if (frame_) {
+            arrow::Status skipped;
+            for (const auto& [name, p] : frame_parts()) {
+                std::vector<Column> cols;
+                auto st = describe_part(name, p, &cols);
+                if (st.IsIOError()) return st;
+                if (!st.ok()) {
+                    if (skipped.ok()) skipped = st;
+                    if (spec_.kind != K::Dataset1D) note_skipped_column(p, st.message());
+                }
+                for (auto& c : cols) {
+                    rows_ = std::max(rows_, c.length);
+                    fields.push_back(arrow::field(c.name, c.type));
+                    columns_.push_back(std::move(c));
+                }
+            }
+            if (columns_.empty() && !skipped.ok()) return skipped;
             full_rows_ = rows_;
             full_cols_ = data_cols_ = fields.size();
         } else {
@@ -2331,23 +2218,16 @@ public:
     arrow::Status      read_status() const override { return status_; }
     const std::string& path() const override { return path_; }
     std::string        tab_label() const override { return spec_.display; }
-    PreviewLimit       preview_limit() const override {
-        return {rows_, full_rows_, data_cols_, full_cols_};
-    }
     std::string footer() const override {
-        const bool anndata = spec_.kind == OpenSpec::Kind::DataFrame ||
-                             spec_.kind == OpenSpec::Kind::Sparse ||
-                             spec_.kind == OpenSpec::Kind::Matrix2D;
-        std::string s = "Format: " + (anndata ? std::string("AnnData") : file_->format_name()) +
+        using K = OpenSpec::Kind;
+        const K     k = spec_.kind;
+        std::string s = "Format: " +
+                        (k == K::DataFrame || k == K::Sparse || k == K::Matrix2D ? std::string("AnnData")
+                         : k == K::LoomAttrs                                     ? std::string("Loom")
+                         : k == K::TenxFeatures || k == K::TenxBarcodes ? std::string("10x Genomics")
+                                                                        : file_->format_name()) +
                         " " + spec_.display + "  |  Rows: " + std::to_string(rows_) +
                         "  |  Cols: " + std::to_string(data_cols_);
-        auto lim = preview_limit();
-        if (lim.rows_capped())
-            s += "  |  preview: first " + std::to_string(rows_) + " of " +
-                 std::to_string(full_rows_) + " rows";
-        if (lim.cols_capped())
-            s += "  |  preview: first " + std::to_string(data_cols_) + " of " +
-                 std::to_string(full_cols_) + " cols";
         if (!spec_.footer_hint.empty()) s += "  |  " + spec_.footer_hint;
         return s;
     }
@@ -2367,6 +2247,13 @@ public:
 static arrow::Result<std::unique_ptr<TabularSource>> make_h5_viewport(const StorePtr&    file,
                                                                       const std::string& path,
                                                                       const OpenSpec&    spec) {
+    // 10x and Loom matrices: every row and column, a block of rows and the
+    // requested columns at a time.
+    if (spec.kind == OpenSpec::Kind::TenxMatrix || spec.kind == OpenSpec::Kind::LoomMatrix) {
+        auto m = make_h5_matrix_stream(file, path, spec);
+        if (!m) return arrow::Status::Invalid("Cannot read matrix ", spec.h5_path, " (not numeric)");
+        return m;
+    }
     return H5ViewportSource::make(file, path, spec);
 }
 
@@ -2972,7 +2859,6 @@ public:
         self->wide_.reset(static_cast<Stream*>(wide_src.release()));
         const auto& p = self->wide_->plan();
         std::string lbl = p.label;
-        if (auto at = lbl.find(" (preview)"); at != std::string::npos) lbl.erase(at);
         const std::string tag = " (long)";
         if (lbl.size() < tag.size() || lbl.compare(lbl.size() - tag.size(), tag.size(), tag) != 0)
             lbl += tag;
@@ -3095,9 +2981,6 @@ static std::vector<OpenSpec> scan_generic(const Store& store) {
             specs.push_back({OpenSpec::Kind::Dataset1D, r.path, r.path, shape_to_string(dims)});
             ++n_dsets;
         } else if (r.dims.size() == 2) {
-            // Any width: the 2-D reader previews the first 1000 rows and 200
-            // columns and says so in the footer. Wider datasets used to get no
-            // tab at all, which hid e.g. a Loom file's expression matrix.
             specs.push_back({OpenSpec::Kind::Dataset2D, r.path, r.path, shape_to_string(dims)});
             ++n_dsets;
         }
@@ -3869,25 +3752,21 @@ static std::vector<std::string> tenx_matrix_groups(const Store& store, bool* v3)
 
 // Up to `cap` (< 0: all) values of a 1-D array as text; empty on any error.
 static std::vector<std::string> h5_strings(const Store& store, const std::string& path,
-                                           int64_t cap, int64_t* full = nullptr) {
+                                           int64_t cap) {
     std::vector<std::string> out;
     if (store.kind(path) != NodeKind::Array) return out;
-    auto t = read_1d_dataset_table(store, path, cap, full);
-    if (!t.ok() || (*t)->num_columns() == 0) return out;
-    auto col = (*t)->column(0);
-    for (const auto& ch : col->chunks())
-        for (int64_t i = 0; i < ch->length(); ++i) out.push_back(cell_to_string(*ch, i));
+    auto a = read_1d_dataset(store, path, cap);
+    if (!a.ok()) return out;
+    for (int64_t i = 0; i < (*a)->length(); ++i) out.push_back(cell_to_string(**a, i));
     return out;
 }
 
 // [n_features, n_barcodes] from the matrix group's `shape` dataset.
 static bool tenx_shape(const Store& store, const std::string& g, int64_t* nf, int64_t* nb) {
     if (store.kind(g + "/shape") != NodeKind::Array) return false;
-    auto t = read_1d_dataset_table(store, g + "/shape", 2);
-    if (!t.ok() || (*t)->num_rows() < 2 ||
-        (*t)->column(0)->type()->id() != arrow::Type::INT64) return false;
-    auto a = std::static_pointer_cast<arrow::Int64Array>((*t)->column(0)->chunk(0));
-    *nf = a->Value(0); *nb = a->Value(1);
+    auto a = read_1d_dataset(store, g + "/shape", 2);
+    if (!a.ok() || (*a)->length() < 2 || !array_value_as_int64(**a, 0, nf) ||
+        !array_value_as_int64(**a, 1, nb)) return false;
     return *nf >= 0 && *nb >= 0;
 }
 
@@ -3928,83 +3807,6 @@ static std::vector<OpenSpec> scan_10x(const Store& store, const std::vector<std:
     }
     specs.insert(specs.begin(), OpenSpec{OpenSpec::Kind::Summary, "/", "summary", summary});
     return specs;
-}
-
-static std::string build_tenx_table(const Store& store, const OpenSpec& spec, int64_t row_cap,
-                                    std::shared_ptr<arrow::Table>* out,
-                                    std::string* footer) {
-    const bool v3 = spec.key == "v3";
-    const std::string& g = spec.h5_path;
-    if (store.kind(g) != NodeKind::Group) return "Cannot open group " + g;
-    const std::string ids_path   = g + (v3 ? "/features/id"   : "/genes");
-    const std::string names_path = g + (v3 ? "/features/name" : "/gene_names");
-    std::string err;
-
-    // A 10x matrix is read by its H5MatrixStreamSource (make_h5_matrix_stream).
-    if (spec.kind == OpenSpec::Kind::TenxMatrix) {
-        return "matrix '" + g + "' is read by the matrix source";    } else if (spec.kind == OpenSpec::Kind::TenxFeatures) {
-        int64_t full = 0;
-        std::shared_ptr<arrow::Table> t;
-        if (v3) {
-            auto r = read_anndata_dataframe(store, g + "/features", row_cap, &full);
-            if (!r.ok()) err = r.status().ToString(); else t = *r;
-            if (t) {
-                // _all_tag_keys lists the names of the optional feature columns;
-                // it is not per-feature, so it is not a column. Put the
-                // documented columns first.
-                std::vector<int> order;
-                for (const char* want : {"id", "name", "feature_type", "genome"}) {
-                    int i = t->schema()->GetFieldIndex(want);
-                    if (i >= 0) order.push_back(i);
-                }
-                for (int i = 0; i < t->num_columns(); ++i) {
-                    const std::string& n = t->field(i)->name();
-                    if (n == "_all_tag_keys") continue;
-                    if (std::find(order.begin(), order.end(), i) == order.end()) order.push_back(i);
-                }
-                auto sel = t->SelectColumns(order);
-                if (sel.ok()) t = *sel;
-            }
-        } else {
-            int64_t full2 = 0;
-            auto ids = h5_strings(store, ids_path, row_cap, &full);
-            auto names = h5_strings(store, names_path, row_cap, &full2);
-            arrow::StringBuilder bi, bn;
-            for (size_t i = 0; i < ids.size(); ++i) {
-                (void)bi.Append(ids[i]);
-                if (i < names.size()) (void)bn.Append(names[i]); else (void)bn.AppendNull();
-            }
-            std::shared_ptr<arrow::Array> ai, an;
-            (void)bi.Finish(&ai); (void)bn.Finish(&an);
-            t = arrow::Table::Make(arrow::schema({arrow::field("id", arrow::utf8()),
-                                                  arrow::field("name", arrow::utf8())}),
-                                   {ai, an});
-        }
-        if (t) {
-            *out = t;
-            int64_t shown = t->num_rows();
-            h5_note_preview(shown, full, t->num_columns(), t->num_columns());
-            *footer = "Format: 10x Genomics features";
-            *footer += shown < full ? "  |  preview: first " + std::to_string(shown) + " of " +
-                                      std::to_string(full) + " rows"
-                                    : "  |  Rows: " + std::to_string(shown);
-        }
-    } else {   // TenxBarcodes
-        int64_t full = 0;
-        auto r = read_1d_dataset_table(store, g + "/barcodes", row_cap, &full);
-        if (!r.ok()) err = r.status().ToString();
-        else {
-            auto rn = (*r)->RenameColumns({"barcode"});
-            *out = rn.ok() ? *rn : *r;
-            int64_t shown = (*out)->num_rows();
-            h5_note_preview(shown, full, 1, 1);
-            *footer = "Format: 10x Genomics barcodes";
-            *footer += shown < full ? "  |  preview: first " + std::to_string(shown) + " of " +
-                                      std::to_string(full) + " rows"
-                                    : "  |  Rows: " + std::to_string(shown);
-        }
-    }
-    return err;
 }
 
 // ── Loom (loompy / velocyto / SCope) ───────────────────────────────────────
@@ -4076,33 +3878,11 @@ static std::vector<OpenSpec> scan_loom(const Store& store) {
     }
     specs.push_back({OpenSpec::Kind::Summary, "/", "summary", summary});
     specs.push_back({OpenSpec::Kind::LoomMatrix, "/matrix", "matrix", ""});
-    specs.push_back({OpenSpec::Kind::LoomAttrs, "/col_attrs", "cells", ""});
-    specs.push_back({OpenSpec::Kind::LoomAttrs, "/row_attrs", "genes", ""});
+    specs.push_back({OpenSpec::Kind::LoomAttrs, "/col_attrs", "cells", "col_attrs"});
+    specs.push_back({OpenSpec::Kind::LoomAttrs, "/row_attrs", "genes", "row_attrs"});
     for (const auto& l : layers)
         specs.push_back({OpenSpec::Kind::LoomMatrix, "/layers/" + l, "layers[" + l + "]", ""});
     return specs;
-}
-
-static std::string build_loom_table(const Store& store, const OpenSpec& spec, int64_t row_cap,
-                                    std::shared_ptr<arrow::Table>* out,
-                                    std::string* footer) {
-    if (spec.kind == OpenSpec::Kind::LoomAttrs) {
-        if (store.kind(spec.h5_path) != NodeKind::Group) return "Cannot open group " + spec.h5_path;
-        int64_t full = 0;
-        auto r = read_anndata_dataframe(store, spec.h5_path, row_cap, &full);
-        if (!r.ok()) return r.status().ToString();
-        *out = *r;
-        int64_t shown = (*out)->num_rows();
-        h5_note_preview(shown, full, (*out)->num_columns(), (*out)->num_columns());
-        *footer = "Format: Loom " + spec.display + " (" + spec.h5_path.substr(1) + ")";
-        *footer += shown < full ? "  |  preview: first " + std::to_string(shown) + " of " +
-                                  std::to_string(full) + " rows"
-                                : "  |  Rows: " + std::to_string(shown);
-        return "";
-    }
-
-    // A Loom matrix is read by its H5MatrixStreamSource (make_h5_matrix_stream).
-    return "matrix '" + spec.h5_path + "' is read by the matrix source";
 }
 
 // The value type a dense dataset streams as, as its preview shows it: int64
@@ -4268,8 +4048,7 @@ static std::unique_ptr<TabularSource> make_h5_matrix_stream(const StorePtr& file
 // ── Opening: HDF5 detection, then the tabs of any store ─────────────────────
 
 std::string Hdf5Source::open_first(const std::string& path,
-                                      std::unique_ptr<Hdf5Source>* out,
-                                      int64_t df_row_cap, bool matrix_long) {
+                                      std::unique_ptr<Hdf5Source>* out, bool matrix_long) {
     // Silence HDF5's stderr error spew for missing attrs etc.
     H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
     register_hdf5_filters();
@@ -4295,12 +4074,11 @@ std::string Hdf5Source::open_first(const std::string& path,
                "anndata.read_h5ad('" + path + "')"
                ".write_h5ad('out.h5ad')\"`";
     }
-    return open_store(std::move(store), path, out, df_row_cap, matrix_long);
+    return open_store(std::move(store), path, out, matrix_long);
 }
 
 std::string Hdf5Source::open_store(StorePtr store, const std::string& path,
-                                   std::unique_ptr<Hdf5Source>* out,
-                                   int64_t df_row_cap, bool matrix_long) {
+                                   std::unique_ptr<Hdf5Source>* out, bool matrix_long) {
     const Store& st = *store;
     // AnnData detection: root attribute encoding-type == "anndata"
     // OR the modern heuristic /obs + /var + X presence.
@@ -4357,11 +4135,8 @@ std::string Hdf5Source::open_store(StorePtr store, const std::string& path,
         }
         specs.insert(specs.begin(), OpenSpec{OpenSpec::Kind::Summary, "/", "summary", summary});
         specs.front().storage = storage;
-        auto all = std::make_shared<std::vector<OpenSpec>>(specs);
-        OpenSpec first = specs.front();
-        std::vector<OpenSpec> siblings(specs.begin() + 1, specs.end());
-        return build_one(path, std::move(store), std::move(first),
-                         std::move(all), std::move(siblings), out, df_row_cap);
+        *out = first_tab(path, std::move(store), specs);
+        return "";
     }
 
     bool tenx_v3 = false;
@@ -4372,30 +4147,25 @@ std::string Hdf5Source::open_store(StorePtr store, const std::string& path,
                                 : is_loom(st) ? scan_loom(st)
                                 : scan_generic(st);
     if (specs.empty()) return "'" + path + "': no viewable " + st.format_name() + " datasets";
-    // --matrix long: matrix tabs become entry rows of the whole matrix, so
-    // their label says "(long)" rather than "(preview)".
+    // --matrix long: matrix tabs become entry rows of the whole matrix, and
+    // their label says "(long)".
     if (matrix_long)
         for (auto& sp : specs) {
             using K = OpenSpec::Kind;
             if (sp.kind != K::Matrix2D && sp.kind != K::Dataset2D && sp.kind != K::Sparse &&
                 sp.kind != K::TenxMatrix && sp.kind != K::LoomMatrix) continue;
             sp.long_form = true;
-            if (auto at = sp.display.find(" (preview)"); at != std::string::npos) sp.display.erase(at);
             sp.display += " (long)";
         }
 
-    auto all = std::make_shared<std::vector<OpenSpec>>(specs);
-    OpenSpec first = specs.front();
-    std::vector<OpenSpec> siblings(specs.begin() + 1, specs.end());
-    return build_one(path, std::move(store), std::move(first),
-                       std::move(all), std::move(siblings), out, df_row_cap);
+    *out = first_tab(path, std::move(store), specs);
+    return "";
 }
 
 std::string open_store_source(StorePtr store, const std::string& path,
-                              std::unique_ptr<TabularSource>* out,
-                              int64_t df_row_cap, bool matrix_long) {
+                              std::unique_ptr<TabularSource>* out, bool matrix_long) {
     std::unique_ptr<Hdf5Source> s;
-    std::string e = Hdf5Source::open_store(std::move(store), path, &s, df_row_cap, matrix_long);
+    std::string e = Hdf5Source::open_store(std::move(store), path, &s, matrix_long);
     if (e.empty()) *out = std::move(s);
     return e;
 }

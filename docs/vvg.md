@@ -287,10 +287,8 @@ Command* goes the other way.
   writers (every row, not only the visible ones), in the background with
   *Cancel*.
 
-An AnnData / HDF5 / Zarr tab pages through every row of a frame, a 1-D or
-2-D array, and a dense or CSR matrix; a matrix tab shows at most 200 data
-columns, and Loom / Cell Ranger previews
-keep their limits.
+An AnnData / HDF5 / Zarr / Loom / Cell Ranger tab pages through every row and
+column of a frame, a 1-D or 2-D array, or a matrix.
 
 ![vvg: the Column tab summarising an AnnData obs column](img/vvg/column-stats.png)
 

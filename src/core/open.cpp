@@ -1077,29 +1077,6 @@ std::string TenxDirSource::open(const TenxDirFiles& files, const Config& cfg,
     return "";
 }
 
-// The obs / var row cap for an AnnData store (HDF5 or Zarr). The 1000-row cap
-// exists so opening a 10 GB .h5ad in the TUI does not read 310k rows of obs up
-// front. It must apply to THAT and nothing else: every mode that produces a
-// complete answer — a count, an aggregate, an export, a delimited dump — has
-// to see all the rows. Only --tsv/--csv used to escape it, so `--count` on a
-// 310,385-row obs answered "1000", `--unique` reported "of 1000", and
-// `--parquet out.parquet` wrote 1000 of 8563 rows. That last one is data loss
-// during a format conversion. Sparse / dense X and generic datasets stay
-// capped regardless (see build_table) — those are genuinely previews of a
-// matrix. A filter or a sort ranges over every row: neither the preview cap
-// nor -n may limit what is read (-n then cuts the result).
-int64_t anndata_df_row_cap(const Config& cfg) {
-    const bool every_row =
-        cfg.count || cfg.describe || !cfg.unique_cols.empty() || cfg.distinct || cfg.sample_n > 0 ||
-        cfg.tail_rows_set || cfg.diff || cfg.check || cfg.info || cfg.schema_only || cfg.stats_only ||
-        cfg.heatmap || !cfg.filter_expr.empty() || !cfg.sort_col.empty() || !cfg.row_subset.empty();
-    if (every_row || (cfg.head_rows_set && cfg.head_rows <= 0)) return -1;
-    if (cfg.delimiter || cfg.json_array || cfg.json_lines || cfg.md || !cfg.parquet_out.empty() ||
-        !cfg.arrow_out.empty())
-        return cfg.head_rows_set ? (int64_t)cfg.head_rows : -1;
-    return std::max<int64_t>(h5v::kDataFrameRowCap, cfg.head_rows_set ? cfg.head_rows : 0);
-}
-
 // A remote file whose reader needs a local path: copied to a temporary file
 // named after it (removed at exit), opened from there, shown by its URL.
 static std::string open_remote_copy(const std::string& url, const Config& cfg,
@@ -1721,7 +1698,7 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
                        "(convert with `nccopy -k nc4 " + path + " out.nc`)";
         }
         std::unique_ptr<TabularSource> src;
-        std::string err = h5v::open_hdf5_source(path, &src, anndata_df_row_cap(cfg), cfg.matrix == "long");
+        std::string err = h5v::open_hdf5_source(path, &src, cfg.matrix == "long");
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";

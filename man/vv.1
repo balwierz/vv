@@ -102,19 +102,21 @@ of the tab \(em a scripted export of that tab exits 1 \(em instead of
 being shown as zeros.
 10x Genomics Cell Ranger files (\fBfiltered_feature_bc_matrix.h5\fR, v3's
 \fB/matrix\fR or v2's per-genome groups) open as \fBsummary\fR (shape, stored
-entries, counts per \fBfeature_type\fR, chemistry), a \fBmatrix\fR preview shown
+entries, counts per \fBfeature_type\fR, chemistry), a \fBmatrix\fR shown
 cells \(mu features and labelled by barcode and feature name, \fBfeatures\fR
 and \fBbarcodes\fR tabs. Loom files (\fB/matrix\fR + \fB/row_attrs\fR +
 \fB/col_attrs\fR) open as \fBsummary\fR (spec version, shape, layers,
-attributes, graphs), a \fBmatrix\fR and one \fBlayers[...]\fR preview each \(em
+attributes, graphs), a \fBmatrix\fR and one \fBlayers[...]\fR each \(em
 stored genes \(mu cells, shown cells \(mu genes, labelled by the cell and gene
 ID attributes (\fBCellID\fR / \fBGene\fR or the other writers' names) \(em plus
-\fBcells\fR and \fBgenes\fR attribute tables. Generic
+\fBcells\fR and \fBgenes\fR attribute tables (a two-dimensional attribute
+gives a column per dimension, \fBUMAP.1\fR, \fBUMAP.2\fR). Generic
 HDF5 files surface a \fBhierarchy\fR tab listing every group / dataset
 with path / kind / shape / dtype, plus one tab per 1-D or 2-D dataset
-(up to 32 datasets; all rows and columns on demand).
-Loom and Cell Ranger matrix tabs likewise hold every row and column, read
-in blocks; their attribute tables keep their row limits.
+(up to 32 datasets; all rows and columns on demand). A compound dataset
+(records) has a column per field, nested ones as \fBouter.inner\fR; opaque,
+reference and variable-length elements are not read.
+Loom and Cell Ranger tabs likewise hold every row and column, read in blocks.
 .IP \(bu 2
 \fB.ods\fR, \fB.fods\fR \(en OpenDocument Spreadsheet, zipped or flat
 XML. Each sheet becomes a TUI tab. Hand-rolled parser: minizip inflates

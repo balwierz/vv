@@ -58,12 +58,26 @@ public:
     virtual std::string attr_string(const std::string& path, const char* name) const = 0;
     // An integer list attribute (e.g. shape), at most 1024 values; empty when absent.
     virtual std::vector<int64_t> attr_ints(const std::string& path, const char* name) const = 0;
+    // A string list attribute (AnnData's column-order); empty when absent.
+    virtual std::vector<std::string> attr_strings(const std::string&, const char*) const { return {}; }
     virtual bool attr_bool(const std::string& path, const char* name) const = 0;
     virtual std::optional<ArrayInfo> info(const std::string& path) const = 0;
     // Elements [off, off + len) of a 1-D array (a scalar: its one value) as
     // an int64 / float64 / utf8 / boolean column (enums as member names).
     virtual arrow::Result<std::shared_ptr<arrow::Array>> read_column(const std::string& path,
                                                                      int64_t off, int64_t len) const = 0;
+    // The fields of a 1-D array of records (an HDF5 compound dataset), nested
+    // ones as "outer.inner"; empty for any other array.
+    struct Member {
+        std::string      name;
+        std::vector<int> index;     // its place, level by level
+    };
+    virtual std::vector<Member> members(const std::string&) const { return {}; }
+    virtual arrow::Result<std::shared_ptr<arrow::Array>> read_member(const std::string& path,
+                                                                     const std::vector<int>&,
+                                                                     int64_t, int64_t) const {
+        return arrow::Status::NotImplemented(path, ": not an array of records");
+    }
     // uint64 data comes as its bits (is_uint64 in hdf5.cpp).
     virtual arrow::Status read_i64(const std::string& path, int64_t off, int64_t len, int64_t* out) const = 0;
     virtual arrow::Status read_f64(const std::string& path, int64_t off, int64_t len, double* out) const = 0;
@@ -86,6 +100,6 @@ using StorePtr = std::shared_ptr<const Store>;
 // The tabs of an AnnData / MuData / 10x / Loom / generic store, as for HDF5.
 std::string open_store_source(StorePtr store, const std::string& path,
                               std::unique_ptr<TabularSource>* out,
-                              int64_t df_row_cap = kDataFrameRowCap, bool matrix_long = false);
+                              bool matrix_long = false);
 
 }  // namespace h5v

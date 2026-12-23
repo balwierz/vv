@@ -90,6 +90,7 @@ extern "C" {
   #define VV_H5Oget_info           H5Oget_info3
   #define VV_H5L_ITERATE_T         H5L_iterate2_t
   #define VV_H5Lvisit              H5Lvisit2
+  #define VV_H5Literate            H5Literate2
 #else
   #define VV_H5O_INFO_T            H5O_info_t
   #define VV_H5L_INFO_T            H5L_info_t
@@ -97,6 +98,7 @@ extern "C" {
   #define VV_H5Oget_info           H5Oget_info2
   #define VV_H5L_ITERATE_T         H5L_iterate_t
   #define VV_H5Lvisit              H5Lvisit
+  #define VV_H5Literate            H5Literate
 #endif
 
 #include <algorithm>
@@ -1463,10 +1465,8 @@ std::string open_xlsx_source(const std::string& path, std::unique_ptr<TabularSou
 std::string open_ods_source(const std::string& path, std::unique_ptr<TabularSource>* out, bool flat = false);
 namespace h5v {
 
-inline constexpr int64_t kDataFrameRowCap = 1000;
-
 std::string open_hdf5_source(const std::string& path, std::unique_ptr<TabularSource>* out,
-                             int64_t df_row_cap = kDataFrameRowCap, bool matrix_long = false);
+                             bool matrix_long = false);
 
 // Zarr stores (src/formats/zarr.cpp): a .zarr directory or a .zarr.zip.
 bool is_zarr_dir(const std::string& path);
@@ -1518,7 +1518,6 @@ std::string valid_utf8(std::string_view v);
 
 // The obs / var row cap of an AnnData store for this run (src/core/open.cpp):
 // the preview cap in the viewer, every row (or -n) for a complete answer.
-int64_t anndata_df_row_cap(const Config& cfg);
 
 // DuckDB databases (src/formats/duckdb.cpp; libduckdb optional, VV_HAVE_DUCKDB).
 bool is_duckdb_file(const std::string& path);

@@ -1231,6 +1231,15 @@ public:
             for (const auto& x : v->a) out.push_back(x.t == JVal::Num ? to_i64(x.num, 0) : 0);
         return out;
     }
+    std::vector<std::string> attr_strings(const std::string& path, const char* name) const override {
+        const JVal* a = attrs(path);
+        const JVal* v = a ? a->get(name) : nullptr;
+        std::vector<std::string> out;
+        if (v && v->t == JVal::Arr)
+            for (const auto& x : v->a)
+                if (x.t == JVal::Str) out.push_back(x.s);
+        return out;
+    }
     bool attr_bool(const std::string& path, const char* name) const override {
         const JVal* a = attrs(path);
         const JVal* v = a ? a->get(name) : nullptr;
@@ -1298,9 +1307,7 @@ public:
             const auto type = m->dtype_label == "uint64" ? arrow::uint64() : arrow::int64();
             arr = arrow::MakeArray(arrow::ArrayData::Make(type, n, {nullptr, arrow::Buffer::FromVector(std::move(v))}, 0));
         } else {
-            arrow::StringBuilder b;
-            for (int64_t i = 0; i < n; ++i) ARROW_RETURN_NOT_OK(b.Append("?"));
-            ARROW_RETURN_NOT_OK(b.Finish(&arr));
+            return arrow::Status::NotImplemented("elements of type ", m->dtype_label, " are not read");
         }
         return arr;
     }
@@ -1587,7 +1594,7 @@ std::string open_zarr_source(const std::string& path, const Config& cfg, std::un
     if (!v2 && !v3)
         return "'" + path + "': not a Zarr store (no .zgroup / .zarray / zarr.json at its root)";
     auto store = std::make_shared<ZarrStore>(std::move(io), v3 ? 3 : 2);
-    return open_store_source(std::move(store), path, out, anndata_df_row_cap(cfg), cfg.matrix == "long");
+    return open_store_source(std::move(store), path, out, cfg.matrix == "long");
 }
 
 #ifdef VV_FUZZ
@@ -1676,7 +1683,7 @@ void zarr_fuzz_one(const uint8_t* buf, size_t n) {
         }
     }
     std::unique_ptr<TabularSource> first;
-    if (!open_store_source(store, "fuzz.zarr", &first, kDataFrameRowCap, false).empty()) return;
+    if (!open_store_source(store, "fuzz.zarr", &first, false).empty()) return;
     std::vector<std::unique_ptr<TabularSource>> tabs = first->expand_tabs();
     tabs.insert(tabs.begin(), std::move(first));
     for (auto& t : tabs) {

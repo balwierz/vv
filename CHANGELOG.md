@@ -27,6 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   by position of GENCODE (2.2 M rows, 26 columns) take 0.08 s and 0.2 GB instead of 1.7 s
   and 4.8 GB. `--tail` and `--sample` read only the columns `--select` names,
   and `--tail` of a VCF with 2,504 samples takes 0.35 s instead of 6.4 s.
+- AnnData `obs` and `var` columns come in the data frame's own order
+  (`column-order`), as anndata shows them, not by name.
+- Loom `cells` / `genes` and Cell Ranger `features` / `barcodes` page through
+  every row; the viewers stopped at 1,000. A two-dimensional Loom attribute
+  (an embedding) is a column per dimension (`UMAP.1`, `UMAP.2`); it was left
+  out.
+- An HDF5 compound dataset (a PyTables / pandas table, a structured array,
+  complex numbers) is a table with a column per field. It was one column of `?`.
 - A run that prints and exits holds 4 batches of a file it reads front to
   back, not 64: `--tsv` of a 3.2 M-record BAM needs 210 MB instead of 990 MB.
 
@@ -34,6 +42,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `-r` accepts thousands separators (`chr1:1,000-2,000`), a space after the
   comma between windows, contig names with colons (`HLA-A*01:01:1-100`) and,
   in braces as in samtools, any name (`{odd,name}:1-100`).
+- HDF5 and Zarr: elements that vv does not read (opaque, references,
+  variable-length arrays) are an error; they printed as `?`, exit code 0.
+- HDF5 files with thousands of groups list them in one pass (8,000 at the
+  root: 0.66 s to 0.11 s).
 - `--regions-file` with many windows: unindexed text, GenBank and `--pileup`
   look up each row's windows by binary search (10,000 windows on a BED of
   500,000 lines: 4.2 s to 0.06 s).

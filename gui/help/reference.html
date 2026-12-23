@@ -100,7 +100,7 @@ observations (usually cells) × variables (genes) with tables and arrays
 aligned to either axis. The summary tab lists them by their names in the
 file, as code reaches them (<code>adata.obsp["distances"]</code>).</p>
 <table>
-<tr><td class="k"><a name="f-X"></a>X</td><td>The main matrix, cells × genes; dense, or sparse as CSR (rows stored) or CSC (columns stored). Often normalised; then raw counts are in <code>layers</code> or <code>raw</code>. Shown as a preview tab; <i>Matrix ▸ long</i> lists one row per stored value.</td></tr>
+<tr><td class="k"><a name="f-X"></a>X</td><td>The main matrix, cells × genes; dense, or sparse as CSR (rows stored) or CSC (columns stored). Often normalised; then raw counts are in <code>layers</code> or <code>raw</code>. <i>Matrix ▸ long</i> lists one row per stored value.</td></tr>
 <tr><td class="k"><a name="f-obs"></a>obs, var</td><td>Tables with one row per cell / per gene: QC metrics, cluster labels, gene names and IDs.</td></tr>
 <tr><td class="k"><a name="f-obsm"></a>obsm, varm</td><td>Arrays with one row per cell / gene and several columns: embeddings (<code>X_pca</code>, <code>X_umap</code>), PCA loadings (<code>PCs</code>).</td></tr>
 <tr><td class="k"><a name="f-obsp"></a>obsp, varp</td><td>Square cell × cell (gene × gene) matrices: the neighbour graph (<code>connectivities</code>, <code>distances</code>). Each opens as an edge list: i, j, the two names, weight.</td></tr>

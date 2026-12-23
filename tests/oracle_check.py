@@ -458,6 +458,85 @@ def anndata_masked_and_uint64(rng):
 
 
 @case(needs=("h5py", "numpy"))
+def hdf5_records_as_columns(rng):
+    """A compound dataset is a table, one column per field; what vv cannot
+    read is an error, or a note where other columns are left."""
+    import json
+    import h5py
+    import numpy as np
+    n = 9000                                      # past one block of rows
+    rec = np.zeros(n, dtype=[("id", "i4"), ("u", "u8"), ("x", "f4"), ("name", "S6"), ("vs", h5py.string_dtype()),
+                             ("ok", "?"), ("pos", "f8", (2,)), ("in", [("a", "i2"), ("b", "f8")])])
+    rec["id"] = [rng.randrange(-10**9, 10**9) for _ in range(n)]
+    rec["u"] = np.arange(n, dtype="u8") + np.uint64(2**63)
+    rec["x"] = [rng.randrange(100) / 4 for _ in range(n)]
+    rec["name"] = [b"n%d" % rng.randrange(1000) for _ in range(n)]
+    rec["vs"] = ["v\u00e9%d" % rng.randrange(10**6) for _ in range(n)]
+    rec["ok"] = [rng.random() < 0.5 for _ in range(n)]
+    rec["pos"] = np.arange(2 * n).reshape(n, 2) / 2
+    rec["in"]["a"], rec["in"]["b"] = np.arange(n) % 30000, np.arange(n) / 8
+    blob = np.array([b"\1\2"] * 3, dtype="V2")
+    with h5py.File(path("rec.h5"), "w") as f:
+        f["plain"] = rec
+        f.create_dataset("packed", data=rec, chunks=(1000,), compression="gzip")
+        f["z"] = np.array([1 + 2j, 3 - 1j])
+        f["blob"] = blob
+        f["mixed"] = np.array([(1, b"\1\2")], dtype=[("n", "i4"), ("raw", "V2")])
+    num = lambda v: repr(float(v))[:-2] if float(v).is_integer() else repr(float(v))
+    want = [[str(r["id"]), str(r["u"]), num(r["x"]), r["name"].decode(), r["vs"], str(bool(r["ok"])).lower(),
+             str(r["in"]["a"]), num(r["in"]["b"])] for r in rec]
+    for tab in ("/plain", "/packed"):
+        got = ok("--tab", tab, "--tsv", "--no-header", "--select", "id,u,x,name,vs,ok,in.a,in.b", path("rec.h5"))
+        same([r.split("\t") for r in got.splitlines()], want, tab)
+        got = ok("--tab", tab, "--json", "--select", "pos", path("rec.h5"))
+        same([r["pos"] for r in json.loads(got)], rec["pos"].tolist(), tab + " pos")
+    same(ok("--tab", "/z", "--tsv", path("rec.h5")), "r\ti\n1\t2\n3\t-1\n", "complex")
+    rc, out, err = run("--tab", "/blob", "--tsv", path("rec.h5"))
+    assert rc == 1 and "opaque" in err and "?" not in out, "opaque: exit %d %r %r" % (rc, out, err)
+    rc, out, err = run("--tab", "/mixed", "--tsv", path("rec.h5"))
+    assert rc == 0 and out == "n\n1\n" and "/mixed.raw" in err, "mixed: exit %d %r %r" % (rc, out, err)
+
+
+@case(needs=("h5py", "numpy"))
+def anndata_order_and_repeats(rng):
+    """obs columns come in the data frame's order, in HDF5 and Zarr, and the
+    entries a sparse matrix stores twice add up."""
+    import h5py
+    import numpy as np
+    order = ["zeta", "alpha", "mid", "beta"]
+    rng.shuffle(order)
+    ids = np.array([b"c0", b"c1", b"c2"])
+    with h5py.File(path("o.h5ad"), "w") as f:
+        f.attrs["encoding-type"] = "anndata"
+        f["var/_index"] = np.array([b"g%d" % i for i in range(4)])
+        obs = f.create_group("obs")
+        obs.attrs.update({"encoding-type": "dataframe", "_index": "_index"})
+        obs.attrs["column-order"] = np.array(order, dtype=object)
+        obs["_index"] = ids
+        for i, c in enumerate(order):
+            obs[c] = np.arange(3) + i
+        cells = [(rng.randrange(3), rng.randrange(4), rng.randrange(1, 9)) for _ in range(30)]
+        want = np.zeros((3, 4), int)
+        for r, c, v in cells:
+            want[r, c] += v
+        for name, major, n in (("X", 0, 3), ("layers/csc", 1, 4)):
+            by = sorted(cells, key=lambda e: e[major])
+            g = f.create_group(name)
+            g.attrs.update({"encoding-type": "csr_matrix" if major == 0 else "csc_matrix", "shape": [3, 4]})
+            g["indptr"] = np.searchsorted([e[major] for e in by], np.arange(n + 1))
+            g["indices"], g["data"] = [e[1 - major] for e in by], np.array([e[2] for e in by], "f4")
+    write_zarr2(path("o.zarr"), {"X": np.zeros((3, 1), "f4"), "var/_index": np.array([b"g0"]), "obs/_index": ids,
+                                 **{"obs/" + c: np.arange(3) for c in order}},
+                {"": {"encoding-type": "anndata"}, "var": {"_index": "_index"},
+                 "obs": {"encoding-type": "dataframe", "_index": "_index", "column-order": order}})
+    for f in ("o.h5ad", "o.zarr"):
+        same(ok("--tab", "obs", "--list-columns", path(f)).split(), ["_index"] + order, f)
+    for tab, env in (("X", {}), ("layers[csc]", {}), ("layers[csc]", {"VV_CSC_CACHE_BYTES": "1"})):
+        got = ok("--tab", tab, "--tsv", "--no-header", "--select", "g0,g1,g2,g3", path("o.h5ad"), env=env)
+        same([r.split("\t") for r in got.splitlines()], [[str(v) for v in r] for r in want], tab)
+
+
+@case(needs=("h5py", "numpy"))
 def loom_sees_every_cell(rng):
     """Comparisons and counts of a Loom cells tab use every row, not the
     1,000 a preview holds."""
@@ -471,6 +550,7 @@ def loom_sees_every_cell(rng):
             v[-1] += name == "b"
             f["col_attrs/CellID"] = np.array(["c%d" % i for i in range(n)], "S8")
             f["col_attrs/score"] = v
+            f["col_attrs/UMAP"] = np.arange(2 * n).reshape(n, 2)
             f["row_attrs/Gene"] = np.array([b"g0", b"g1"])
             for g in ("layers", "col_graphs", "row_graphs"):
                 f.create_group(g)
@@ -480,6 +560,8 @@ def loom_sees_every_cell(rng):
     same(len(got.splitlines()), 1400, "--distinct")
     same(len(ok("--tab", "cells", "--tsv", "--no-header", "-n", "0", path("a.loom")).splitlines()), n, "-n 0")
     same(ok("--tab", "cells", "--count", "-n", "5", path("a.loom")).strip(), str(n), "--count -n 5")
+    got = ok("--tab", "cells", "--tsv", "--no-header", "--select", "UMAP.1,UMAP.2", path("a.loom"))
+    same(got.split(), [str(v) for v in range(2 * n)], "a two-column attribute")
 
 
 @case(needs=("pyarrow",))

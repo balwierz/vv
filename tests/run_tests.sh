@@ -3680,11 +3680,11 @@ if [ -f "$DATA/tiny.lzf.h5ad" ]; then
     LZ="$DATA/tiny.lzf.h5ad"
     LZ_OBS=$("$VV" --tab obs --tsv --no-header "$LZ")
     assert_eq_file_inline "h5_lzf_obs_row" "$(printf '%s\n' "$LZ_OBS" | sed -n 2p)" \
-        "$(printf 'cell001\tT\t100')"
+        "$(printf 'cell001\t100\tT')"
     assert_eq_file_inline "h5_lzf_obs_n_counts_sum" \
-        "$(printf '%s\n' "$LZ_OBS" | awk -F'\t' '{s += $3} END {print s}')" "12600"
+        "$(printf '%s\n' "$LZ_OBS" | awk -F'\t' '{s += $2} END {print s}')" "12600"
     assert_eq_file_inline "h5_lzf_obs_categorical" \
-        "$(printf '%s\n' "$LZ_OBS" | awk -F'\t' '$2 == "T"' | wc -l | tr -d ' ')" "32"
+        "$(printf '%s\n' "$LZ_OBS" | awk -F'\t' '$3 == "T"' | wc -l | tr -d ' ')" "32"
     assert_eq_file_inline "h5_lzf_var_names" \
         "$("$VV" --tab var --tsv --no-header "$LZ" | tr '\n' ' ')" \
         "gene0 gene1 gene2 gene3 gene4 gene5 gene6 gene7 "
@@ -7408,10 +7408,10 @@ CT="$DATA/tiny.cattypes.h5ad"
 if [ -f "$CT" ]; then
     assert_eq_file_inline "h5ad_column_types" \
         "$("$VV" --tab obs --schema --color=never "$CT" | awk '/^---/{s=1;next} s&&!NF{exit} s{printf "%s=%s ", $1, substr($0, index($0,$2))}' | sed 's/  *yes//g')" \
-        "_index=string cell_type=category[string] doublet=bool doublet_cat=category[bool] grade=category[string, ordered] "
+        "_index=string doublet=bool doublet_cat=category[bool] cell_type=category[string] grade=category[string, ordered] "
     if command -v python3 >/dev/null 2>&1; then
         assert_eq_file_inline "h5ad_column_types_json" "$("$VV" --tab obs --schema --json "$CT" | python3 -c '
-import json, sys; print([c["type"] for c in json.load(sys.stdin)["columns"]][2:4])')" "['bool', 'category[bool]']"
+import json, sys; print([c["type"] for c in json.load(sys.stdin)["columns"]][1:3])')" "['bool', 'category[bool]']"
     fi
     assert_eq_file_inline "h5ad_bool_filter"         "$("$VV" --tab obs --count --filter 'doublet == true' "$CT")" "2"
     assert_eq_file_inline "h5ad_cat_bool_filter"     "$("$VV" --tab obs --count --filter 'doublet_cat == false' "$CT")" "2"
