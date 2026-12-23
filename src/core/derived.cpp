@@ -126,13 +126,10 @@ static bool vcf_float(const std::string& s, double* out) {
 // The expanded columns are APPENDED, so existing column indices are unchanged
 // and the raw blob is still there — a projection or a region-column
 // auto-detection that worked before keeps working.
-class ExpandedSource : public TabularSource {
-    std::unique_ptr<TabularSource>  inner_;
+class ExpandedSource : public ForwardingSource {
     int                             src_col_ = -1;   // the packed column
     std::vector<std::string>        keys_;           // appended, in order
     std::vector<arrow::Type::type>  types_;
-    std::shared_ptr<arrow::Schema>  schema_;
-    int                             n_inner_ = 0;
 
     // The arrays of the keys `ks` (indices into keys_, no repeats) from the
     // packed strings of a chunk. Each cell is parsed once, for all of them.
@@ -294,18 +291,8 @@ public:
 
     static constexpr int kMaxExpandKeys = 256;
 
-    std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
-
-    arrow::Status read_chunk(int i, const std::vector<int>& col_indices,
-                              std::shared_ptr<arrow::Table>* out) override {
-        return read(i, -1, col_indices, out);
-    }
-    arrow::Status read_first(int64_t rows, const std::vector<int>& cols,
-                             std::shared_ptr<arrow::Table>* out) override {
-        return read(0, rows, cols, out);
-    }
     arrow::Status read(int i, int64_t rows, const std::vector<int>& col_indices,
-                       std::shared_ptr<arrow::Table>* out) {
+                       std::shared_ptr<arrow::Table>* out) override {
         // Split the request. Any expanded column also needs the packed source
         // column read, even when the caller did not ask for it.
         std::vector<int> inner_req;
@@ -319,8 +306,7 @@ public:
             inner_req.push_back(src_col_);
 
         std::shared_ptr<arrow::Table> in_tbl;
-        ARROW_RETURN_NOT_OK(rows >= 0 ? inner_->read_first(rows, inner_req, &in_tbl)
-                                      : inner_->read_chunk(i, inner_req, &in_tbl));
+        ARROW_RETURN_NOT_OK(read_inner(i, rows, inner_req, &in_tbl));
         if (!in_tbl) { *out = nullptr; return arrow::Status::OK(); }
 
         std::unordered_map<int, int> pos;                // inner column → place in in_tbl
@@ -347,51 +333,6 @@ public:
         return arrow::Status::OK();
     }
 
-    // ── Everything else forwards. chunk boundaries are preserved, so the
-    //    streaming-eviction contract, chunk_meta() and the exact region
-    //    row-count contract all survive unchanged.
-    int64_t total_rows()      const override { return inner_->total_rows(); }
-    int     num_chunks()      const override { return inner_->num_chunks(); }
-    ChunkMeta chunk_meta(int i) const override { return inner_->chunk_meta(i); }
-    // The inner source's columns keep their indices; the added ones have no bounds.
-    bool chunk_bounds(int i, int col, ChunkBounds* out) override {
-        return col < n_inner_ && inner_->chunk_bounds(i, col, out);
-    }
-    void    ensure(int i)           override { inner_->ensure(i); }
-    void    set_retain_all(bool b)  override { inner_->set_retain_all(b); }
-    bool    random_access() const   override { return inner_->random_access(); }
-    bool    evicted_any()     const override { return inner_->evicted_any(); }
-    int64_t chunk_bytes(int i) const override { return inner_->chunk_bytes(i); }
-    arrow::Status read_status() const override { return inner_->read_status(); }
-    bool    region_applied()  const override { return inner_->region_applied(); }
-    bool    has_slices()      const override { return inner_->has_slices(); }
-    bool    is_matrix_tab()   const override { return inner_->is_matrix_tab(); }
-    bool    change_slice(int d, bool abs, int64_t t) override {
-        return inner_->change_slice(d, abs, t);
-    }
-    const std::string& path() const override { return inner_->path(); }
-    std::string tab_label()   const override { return inner_->tab_label(); }
-    std::string created_by()  const override { return inner_->created_by(); }
-    std::string top_banner()  const override { return inner_->top_banner(); }
-    std::vector<std::string> preamble_above() const override {
-        return inner_->preamble_above();
-    }
-    std::vector<std::string> preamble_below() const override {
-        return inner_->preamble_below();
-    }
-    std::vector<std::string> source_header() const override { return inner_->source_header(); }
-    std::vector<std::string> hidden_for_display() const override {
-        return inner_->hidden_for_display();
-    }
-    bool show_cells_in_full() const override { return inner_->show_cells_in_full(); }
-    std::string format_cell(int col_idx, std::string val) const override {
-        return (col_idx < n_inner_) ? inner_->format_cell(col_idx, std::move(val))
-                                     : val;
-    }
-    int min_col_width(int col_idx) const override {
-        return (col_idx < n_inner_) ? inner_->min_col_width(col_idx) : 4;
-    }
-    void add_details(FileDetails& d) const override { inner_->add_details(d); }
     std::string footer() const override {
         return inner_->footer() + "  |  expanded " +
                schema_->field(src_col_)->name() + " → " +
@@ -407,10 +348,8 @@ public:
 // keep their shape; other columns pass through. A struct that is null makes
 // its leaves null (StructArray::GetFlattenedField merges the validity), so
 // --filter / --sort / --describe / the TUI work on the leaves like any column.
-class FlattenSource : public TabularSource {
+class FlattenSource : public ForwardingSource {
     struct Flat { int inner; std::vector<int> path; };
-    std::unique_ptr<TabularSource> inner_;
-    std::shared_ptr<arrow::Schema> schema_;
     std::vector<Flat>              flat_;
 
     void add(const std::shared_ptr<arrow::Field>& f, const std::string& prefix, int inner,
@@ -428,7 +367,6 @@ class FlattenSource : public TabularSource {
     }
 
 public:
-    const TabularSource& inner() const { return *inner_; }
     // Wrap `inner`; a schema without a struct column is returned unwrapped.
     static void open(std::unique_ptr<TabularSource> inner, std::unique_ptr<TabularSource>* out) {
         auto sch = inner->schema();
@@ -443,24 +381,14 @@ public:
         *out = std::move(self);
     }
 
-    std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
-    arrow::Status read_chunk(int i, const std::vector<int>& col_indices,
-                             std::shared_ptr<arrow::Table>* out) override {
-        return read(i, -1, col_indices, out);
-    }
-    arrow::Status read_first(int64_t rows, const std::vector<int>& cols,
-                             std::shared_ptr<arrow::Table>* out) override {
-        return read(0, rows, cols, out);
-    }
     arrow::Status read(int i, int64_t rows, const std::vector<int>& col_indices,
-                       std::shared_ptr<arrow::Table>* out) {
+                       std::shared_ptr<arrow::Table>* out) override {
         std::vector<int> need;                       // inner columns, first use order
         for (int c : col_indices)
             if (std::find(need.begin(), need.end(), flat_[(size_t)c].inner) == need.end())
                 need.push_back(flat_[(size_t)c].inner);
         std::shared_ptr<arrow::Table> in;
-        ARROW_RETURN_NOT_OK(rows >= 0 ? inner_->read_first(rows, need, &in)
-                                      : inner_->read_chunk(i, need, &in));
+        ARROW_RETURN_NOT_OK(read_inner(i, rows, need, &in));
         if (!in) { *out = nullptr; return arrow::Status::OK(); }
         arrow::FieldVector fields;
         std::vector<std::shared_ptr<arrow::ChunkedArray>> cols;
@@ -482,43 +410,10 @@ public:
         *out = arrow::Table::Make(arrow::schema(fields), cols, in->num_rows());
         return arrow::Status::OK();
     }
-    int64_t total_rows()      const override { return inner_->total_rows(); }
-    int     num_chunks()      const override { return inner_->num_chunks(); }
-    ChunkMeta chunk_meta(int i) const override { return inner_->chunk_meta(i); }
-    // A column passed through has its inner bounds; a struct's leaf has none.
-    bool chunk_bounds(int i, int col, ChunkBounds* out) override {
-        if (col < 0 || col >= (int)flat_.size() || !flat_[(size_t)col].path.empty()) return false;
-        return inner_->chunk_bounds(i, flat_[(size_t)col].inner, out);
+    // A column passed through is its inner one; a struct's leaf is derived.
+    int inner_column(int c) const override {
+        return c >= 0 && c < (int)flat_.size() && flat_[(size_t)c].path.empty() ? flat_[(size_t)c].inner : -1;
     }
-    void    ensure(int i)           override { inner_->ensure(i); }
-    void    set_retain_all(bool b)  override { inner_->set_retain_all(b); }
-    bool    random_access() const   override { return inner_->random_access(); }
-    bool    evicted_any()     const override { return inner_->evicted_any(); }
-    int64_t chunk_bytes(int i) const override { return inner_->chunk_bytes(i); }
-    arrow::Status read_status() const override { return inner_->read_status(); }
-    bool    region_applied()  const override { return inner_->region_applied(); }
-    bool    has_slices()      const override { return inner_->has_slices(); }
-    bool    is_matrix_tab()   const override { return inner_->is_matrix_tab(); }
-    const std::string& path() const override { return inner_->path(); }
-    std::string tab_label()   const override { return inner_->tab_label(); }
-    std::string created_by()  const override { return inner_->created_by(); }
-    std::string top_banner()  const override { return inner_->top_banner(); }
-    std::vector<std::string> preamble_above() const override { return inner_->preamble_above(); }
-    std::vector<std::string> preamble_below() const override { return inner_->preamble_below(); }
-    std::vector<std::string> source_header() const override { return inner_->source_header(); }
-    std::vector<std::string> hidden_for_display() const override {
-        return inner_->hidden_for_display();
-    }
-    bool show_cells_in_full() const override { return inner_->show_cells_in_full(); }
-    std::string format_cell(int col_idx, std::string val) const override {
-        const Flat& fl = flat_[(size_t)col_idx];
-        return fl.path.empty() ? inner_->format_cell(fl.inner, std::move(val)) : val;
-    }
-    int min_col_width(int col_idx) const override {
-        const Flat& fl = flat_[(size_t)col_idx];
-        return fl.path.empty() ? inner_->min_col_width(fl.inner) : 4;
-    }
-    void add_details(FileDetails& d) const override { inner_->add_details(d); }
     std::string footer() const override {
         return inner_->footer() + "  |  structs flattened \xe2\x86\x92 " +
                std::to_string(schema_->num_fields()) + " columns";
@@ -602,10 +497,7 @@ static std::string nth_subfield(const std::string& s, int idx) {
 
 }  // namespace gtstat
 
-class GenotypeStatsSource : public TabularSource {
-    std::unique_ptr<TabularSource> inner_;
-    std::shared_ptr<arrow::Schema> schema_;
-    int                            n_inner_ = 0;
+class GenotypeStatsSource : public ForwardingSource {
     // Source columns holding genotype text. BCF collapses FORMAT + all samples
     // into one tab-joined "FORMAT_SAMPLES" column; VCF text keeps FORMAT and the
     // sample columns separate.
@@ -720,7 +612,6 @@ class GenotypeStatsSource : public TabularSource {
     }
 
 public:
-    const TabularSource& inner() const { return *inner_; }
     // `samples`: the sample column names (vcf_sample_names() of the source as
     // read). Columns appended after them (--expand) are not samples; without
     // the list every column after FORMAT is taken as one.
@@ -768,18 +659,8 @@ public:
         return "";
     }
 
-    std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
-
-    arrow::Status read_chunk(int i, const std::vector<int>& col_indices,
-                              std::shared_ptr<arrow::Table>* out) override {
-        return read(i, -1, col_indices, out);
-    }
-    arrow::Status read_first(int64_t rows, const std::vector<int>& cols,
-                             std::shared_ptr<arrow::Table>* out) override {
-        return read(0, rows, cols, out);
-    }
     arrow::Status read(int i, int64_t rows, const std::vector<int>& col_indices,
-                       std::shared_ptr<arrow::Table>* out) {
+                       std::shared_ptr<arrow::Table>* out) override {
         // Any stat column needs every genotype source column read.
         std::vector<int> inner_req;
         bool want_stat = false;
@@ -793,8 +674,7 @@ public:
                     inner_req.push_back(sc);
 
         std::shared_ptr<arrow::Table> in_tbl;
-        ARROW_RETURN_NOT_OK(rows >= 0 ? inner_->read_first(rows, inner_req, &in_tbl)
-                                      : inner_->read_chunk(i, inner_req, &in_tbl));
+        ARROW_RETURN_NOT_OK(read_inner(i, rows, inner_req, &in_tbl));
         if (!in_tbl) { *out = nullptr; return arrow::Status::OK(); }
 
         auto pos_of = [&](int inner_idx) {
@@ -826,40 +706,6 @@ public:
         return arrow::Status::OK();
     }
 
-    // Everything else forwards, preserving chunk boundaries (streaming contract).
-    int64_t total_rows()      const override { return inner_->total_rows(); }
-    int     num_chunks()      const override { return inner_->num_chunks(); }
-    ChunkMeta chunk_meta(int i) const override { return inner_->chunk_meta(i); }
-    // The inner source's columns keep their indices; the added ones have no bounds.
-    bool chunk_bounds(int i, int col, ChunkBounds* out) override {
-        return col < n_inner_ && inner_->chunk_bounds(i, col, out);
-    }
-    void    ensure(int i)           override { inner_->ensure(i); }
-    void    set_retain_all(bool b)  override { inner_->set_retain_all(b); }
-    bool    random_access() const   override { return inner_->random_access(); }
-    bool    evicted_any()     const override { return inner_->evicted_any(); }
-    int64_t chunk_bytes(int i) const override { return inner_->chunk_bytes(i); }
-    arrow::Status read_status() const override { return inner_->read_status(); }
-    bool    region_applied()  const override { return inner_->region_applied(); }
-    bool    has_slices()      const override { return inner_->has_slices(); }
-    bool    is_matrix_tab()   const override { return inner_->is_matrix_tab(); }
-    const std::string& path() const override { return inner_->path(); }
-    std::vector<std::string> preamble_above() const override {
-        return inner_->preamble_above();
-    }
-    std::vector<std::string> preamble_below() const override {
-        return inner_->preamble_below();
-    }
-    std::vector<std::string> source_header() const override { return inner_->source_header(); }
-    std::vector<std::string> hidden_for_display() const override {
-        return inner_->hidden_for_display();
-    }
-    bool show_cells_in_full() const override { return inner_->show_cells_in_full(); }
-    std::string format_cell(int col_idx, std::string val) const override {
-        return (col_idx < n_inner_) ? inner_->format_cell(col_idx, std::move(val))
-                                     : val;
-    }
-    void add_details(FileDetails& d) const override { inner_->add_details(d); }
     std::string footer() const override {
         return inner_->footer() + "  |  +genotype stats";
     }
@@ -945,10 +791,9 @@ static std::vector<std::string> vcf_sample_names(const arrow::Schema& sch) {
     return out;
 }
 
-class VcfSamplesSource : public TabularSource {
+class VcfSamplesSource : public ForwardingSource {
     // Output column → what it is built from.
     struct OutCol { enum Kind { Pass, Sample, SampleName, Field } kind; int inner; int idx; };
-    std::unique_ptr<TabularSource>        inner_;
     bool                                  long_ = false;
     int                                   fmt_col_ = -1;
     std::vector<int>                      samp_cols_;     // inner sample columns
@@ -956,7 +801,6 @@ class VcfSamplesSource : public TabularSource {
     std::vector<FmtDef>                   defs_;
     std::unordered_map<std::string, int>  def_index_;
     std::vector<OutCol>                   out_;
-    std::shared_ptr<arrow::Schema>        schema_;
     std::shared_ptr<arrow::DataType>      struct_type_;
     // Long form: an inner chunk of n records is n × nsamp() rows, so it is
     // split into chunks of at most rps_ records (about kLongChunkRows rows):
@@ -1092,7 +936,6 @@ class VcfSamplesSource : public TabularSource {
     }
 
 public:
-    const TabularSource& inner() const { return *inner_; }
     static std::unique_ptr<TabularSource> wrap(std::unique_ptr<TabularSource> inner,
                                                const std::vector<std::string>& samples,
                                                bool long_form) {
@@ -1182,20 +1025,8 @@ public:
         return self;
     }
 
-    std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
-
-    arrow::Status read_chunk(int i, const std::vector<int>& col_indices,
-                             std::shared_ptr<arrow::Table>* out) override {
-        return read(i, -1, col_indices, out);
-    }
-    // A head read derives only the records it shows: in long form a record
-    // is nsamp() rows, so ceil(rows / nsamp()) of them.
-    arrow::Status read_first(int64_t rows, const std::vector<int>& cols,
-                             std::shared_ptr<arrow::Table>* out) override {
-        return read(0, rows, cols, out);
-    }
     arrow::Status read(int i, int64_t rows, const std::vector<int>& col_indices,
-                       std::shared_ptr<arrow::Table>* out) {
+                       std::shared_ptr<arrow::Table>* out) override {
         // Tests: chunk N fails to read (VV_TEST_FAIL_CHUNK=N), as an overflow did.
         static const int fail_chunk = [] {
             const char* e = std::getenv("VV_TEST_FAIL_CHUNK");
@@ -1226,6 +1057,7 @@ public:
         // TotalBufferSize counts the buffers it shares with the rest.
         int64_t in_bytes_per_record = -1;
         if (rows >= 0) {
+            // Only the records shown: in long form each is nsamp() rows.
             const int64_t per = long_ ? std::max<int64_t>(nsamp(), 1) : 1;
             ARROW_RETURN_NOT_OK(inner_->read_first((rows + per - 1) / per, need, &in));
         } else {
@@ -1424,9 +1256,6 @@ public:
             map_known();
         }
     }
-    void    set_retain_all(bool b)  override { inner_->set_retain_all(b); }
-    bool    random_access() const   override { return inner_->random_access(); }
-    bool    evicted_any()     const override { return inner_->evicted_any(); }
     // The inner chunk's bytes, shared among its chunks by records.
     int64_t chunk_bytes(int i) const override {
         int k = 0;
@@ -1436,30 +1265,12 @@ public:
         if (b < 0 || records <= 0 || nr >= records) return b;
         return (int64_t)((double)b * (double)nr / (double)records);
     }
-    arrow::Status read_status() const override { return inner_->read_status(); }
-    bool    region_applied()  const override { return inner_->region_applied(); }
-    bool    has_slices()      const override { return inner_->has_slices(); }
-    bool    is_matrix_tab()   const override { return inner_->is_matrix_tab(); }
-    const std::string& path() const override { return inner_->path(); }
-    std::string tab_label()   const override { return inner_->tab_label(); }
-    std::string created_by()  const override { return inner_->created_by(); }
-    std::string top_banner()  const override { return inner_->top_banner(); }
-    std::vector<std::string> preamble_above() const override { return inner_->preamble_above(); }
-    std::vector<std::string> preamble_below() const override { return inner_->preamble_below(); }
-    std::vector<std::string> source_header() const override { return inner_->source_header(); }
-    std::vector<std::string> hidden_for_display() const override {
-        return inner_->hidden_for_display();
+    int inner_column(int c) const override {
+        const OutCol& oc = out_[(size_t)c];
+        return oc.kind == OutCol::Pass ? oc.inner : -1;
     }
-    bool show_cells_in_full() const override { return inner_->show_cells_in_full(); }
-    std::string format_cell(int col_idx, std::string val) const override {
-        const OutCol& oc = out_[(size_t)col_idx];
-        return oc.kind == OutCol::Pass ? inner_->format_cell(oc.inner, std::move(val)) : val;
-    }
-    int min_col_width(int col_idx) const override {
-        const OutCol& oc = out_[(size_t)col_idx];
-        return oc.kind == OutCol::Pass ? inner_->min_col_width(oc.inner) : 4;
-    }
-    void add_details(FileDetails& d) const override { inner_->add_details(d); }
+    // Its chunks are not the inner ones (long form); it offers no bounds.
+    bool chunk_bounds(int, int, ChunkBounds*) override { return false; }
     std::string footer() const override {
         return inner_->footer() + (long_ ? "  |  one row per record \xc3\x97 sample"
                                          : "  |  sample columns typed from ##FORMAT");
@@ -1488,10 +1299,8 @@ static std::string apply_compute(const Config& cfg, std::unique_ptr<TabularSourc
 bool is_expanded_source(const TabularSource& src) {
     for (const TabularSource* s = &src; s;) {
         if (dynamic_cast<const ExpandedSource*>(s)) return true;
-        if (auto* f = dynamic_cast<const FlattenSource*>(s))            s = &f->inner();
-        else if (auto* g = dynamic_cast<const GenotypeStatsSource*>(s)) s = &g->inner();
-        else if (auto* v = dynamic_cast<const VcfSamplesSource*>(s))    s = &v->inner();
-        else s = compute_source_inner(*s);
+        const auto* w = dynamic_cast<const ForwardingSource*>(s);
+        s = w ? &w->inner() : nullptr;
     }
     return false;
 }

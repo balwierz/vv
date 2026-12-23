@@ -1447,6 +1447,82 @@ public:
     bool random_access() const override { return true; }
 };
 
+// A source that derives columns from another one's (--expand, --flatten,
+// --gt-stats, --samples, --compute): it supplies read() and footer(), and says
+// which of its columns are the inner source's, unchanged. Everything else
+// about the file is the inner source's answer. Chunk boundaries are the inner
+// ones, so the streaming contract (retention, chunk_meta, row counts) holds.
+class ForwardingSource : public TabularSource {
+protected:
+    std::unique_ptr<TabularSource> inner_;
+    std::shared_ptr<arrow::Schema> schema_;
+    int                            n_inner_ = 0;   // the inner source's columns
+
+    // The inner column that column `c` is; -1 for a derived one. As written:
+    // the derived columns come after all of the inner ones.
+    virtual int inner_column(int c) const { return c < n_inner_ ? c : -1; }
+    // Chunk i, or with rows >= 0 the first `rows` rows (i is then 0).
+    virtual arrow::Status read(int i, int64_t rows, const std::vector<int>& cols,
+                               std::shared_ptr<arrow::Table>* out) = 0;
+    arrow::Status read_inner(int i, int64_t rows, const std::vector<int>& cols,
+                             std::shared_ptr<arrow::Table>* out) {
+        return rows >= 0 ? inner_->read_first(rows, cols, out) : inner_->read_chunk(i, cols, out);
+    }
+
+public:
+    const TabularSource& inner() const { return *inner_; }
+
+    std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
+    arrow::Status read_chunk(int i, const std::vector<int>& cols,
+                             std::shared_ptr<arrow::Table>* out) override {
+        return read(i, -1, cols, out);
+    }
+    arrow::Status read_first(int64_t rows, const std::vector<int>& cols,
+                             std::shared_ptr<arrow::Table>* out) override {
+        return read(0, rows, cols, out);
+    }
+    // Per column: a derived one has no bounds, format or width of its own.
+    bool chunk_bounds(int i, int col, ChunkBounds* out) override {
+        const int c = inner_column(col);
+        return c >= 0 && inner_->chunk_bounds(i, c, out);
+    }
+    std::string format_cell(int col, std::string val) const override {
+        const int c = inner_column(col);
+        return c >= 0 ? inner_->format_cell(c, std::move(val)) : val;
+    }
+    int min_col_width(int col) const override {
+        const int c = inner_column(col);
+        return c >= 0 ? inner_->min_col_width(c) : TabularSource::min_col_width(col);
+    }
+
+    int64_t   total_rows() const override { return inner_->total_rows(); }
+    int       num_chunks() const override { return inner_->num_chunks(); }
+    ChunkMeta chunk_meta(int i) const override { return inner_->chunk_meta(i); }
+    void      ensure(int i) override { inner_->ensure(i); }
+    void      set_retain_all(bool b) override { inner_->set_retain_all(b); }
+    bool      random_access() const override { return inner_->random_access(); }
+    bool      evicted_any() const override { return inner_->evicted_any(); }
+    int64_t   chunk_bytes(int i) const override { return inner_->chunk_bytes(i); }
+    arrow::Status read_status() const override { return inner_->read_status(); }
+    bool region_applied() const override { return inner_->region_applied(); }
+    bool has_slices() const override { return inner_->has_slices(); }
+    bool change_slice(int d, bool abs, int64_t t) override { return inner_->change_slice(d, abs, t); }
+    bool is_matrix_tab() const override { return inner_->is_matrix_tab(); }
+    // full_matrix() is not the inner one's: that lacks the derived columns.
+    PreviewLimit preview_limit() const override { return inner_->preview_limit(); }
+    const std::string& path() const override { return inner_->path(); }
+    std::string tab_label() const override { return inner_->tab_label(); }
+    std::string created_by() const override { return inner_->created_by(); }
+    std::string top_banner() const override { return inner_->top_banner(); }
+    std::string sequence_alphabet() const override { return inner_->sequence_alphabet(); }
+    bool show_cells_in_full() const override { return inner_->show_cells_in_full(); }
+    std::vector<std::string> preamble_above() const override { return inner_->preamble_above(); }
+    std::vector<std::string> preamble_below() const override { return inner_->preamble_below(); }
+    std::vector<std::string> source_header() const override { return inner_->source_header(); }
+    std::vector<std::string> hidden_for_display() const override { return inner_->hidden_for_display(); }
+    void add_details(FileDetails& d) const override { inner_->add_details(d); }
+};
+
 class WorkbookSource : public MemoryTableSource {
 public:
     using MemoryTableSource::MemoryTableSource;
@@ -1624,7 +1700,6 @@ bool is_expanded_source(const TabularSource& src);
 std::string open_compute_source(std::unique_ptr<TabularSource> inner, const std::vector<std::string>& specs,
                                 std::unique_ptr<TabularSource>* out);
 // The source a ComputeSource wraps; nullptr for any other source.
-const TabularSource* compute_source_inner(const TabularSource& src);
 // The column names the specs read that they do not define themselves (in
 // order, repeats kept), and the names they define; false on a syntax error.
 bool compute_columns_read(const std::vector<std::string>& specs, std::vector<std::string>* names,

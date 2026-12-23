@@ -389,18 +389,14 @@ bool cell_length(const arrow::Array& a, int64_t r, int64_t* out) {
 // ── ComputeSource ────────────────────────────────────────────────────────────
 //
 // A decorator that appends one column per --compute spec. A spec may use the
-// columns before it, computed ones included. Chunks, row counts and every
-// other accessor forward to the inner source.
-class ComputeSource : public TabularSource {
+// columns before it, computed ones included.
+class ComputeSource : public ForwardingSource {
     struct Spec {
         std::string name;
         std::unique_ptr<Node> root;
         std::vector<int> refs;   // the schema columns it reads
     };
-    std::unique_ptr<TabularSource> inner_;
     std::vector<Spec>              specs_;
-    std::shared_ptr<arrow::Schema> schema_;
-    int                            n_inner_ = 0;
 
     static void refs_of(const Node& n, std::vector<int>* out) {
         if (n.col >= 0 && std::find(out->begin(), out->end(), n.col) == out->end()) out->push_back(n.col);
@@ -553,20 +549,8 @@ public:
         return "";
     }
 
-    const TabularSource& inner() const { return *inner_; }
-
-    std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
-
-    arrow::Status read_chunk(int i, const std::vector<int>& col_indices,
-                             std::shared_ptr<arrow::Table>* out) override {
-        return read(i, -1, col_indices, out);
-    }
-    arrow::Status read_first(int64_t rows, const std::vector<int>& cols,
-                             std::shared_ptr<arrow::Table>* out) override {
-        return read(0, rows, cols, out);
-    }
     arrow::Status read(int i, int64_t rows, const std::vector<int>& col_indices,
-                       std::shared_ptr<arrow::Table>* out) {
+                       std::shared_ptr<arrow::Table>* out) override {
         // The specs the request needs, with the computed columns they read.
         std::vector<bool> need(specs_.size(), false);
         for (int c : col_indices)
@@ -585,8 +569,7 @@ public:
             if (need[s]) for (int c : specs_[s].refs) add(c);
 
         std::shared_ptr<arrow::Table> in_tbl;
-        ARROW_RETURN_NOT_OK(rows >= 0 ? inner_->read_first(rows, inner_req, &in_tbl)
-                                      : inner_->read_chunk(i, inner_req, &in_tbl));
+        ARROW_RETURN_NOT_OK(read_inner(i, rows, inner_req, &in_tbl));
         if (!in_tbl) { *out = nullptr; return arrow::Status::OK(); }
         const int64_t n = in_tbl->num_rows();
 
@@ -610,41 +593,6 @@ public:
         return arrow::Status::OK();
     }
 
-    int64_t total_rows()      const override { return inner_->total_rows(); }
-    int     num_chunks()      const override { return inner_->num_chunks(); }
-    ChunkMeta chunk_meta(int i) const override { return inner_->chunk_meta(i); }
-    // The inner source's columns keep their indices; the added ones have no bounds.
-    bool chunk_bounds(int i, int col, ChunkBounds* out) override {
-        return col < n_inner_ && inner_->chunk_bounds(i, col, out);
-    }
-    void    ensure(int i)           override { inner_->ensure(i); }
-    void    set_retain_all(bool b)  override { inner_->set_retain_all(b); }
-    bool    random_access() const   override { return inner_->random_access(); }
-    bool    evicted_any()     const override { return inner_->evicted_any(); }
-    int64_t chunk_bytes(int i) const override { return inner_->chunk_bytes(i); }
-    arrow::Status read_status() const override { return inner_->read_status(); }
-    bool    region_applied()  const override { return inner_->region_applied(); }
-    bool    has_slices()      const override { return inner_->has_slices(); }
-    bool    is_matrix_tab()   const override { return inner_->is_matrix_tab(); }
-    bool    change_slice(int d, bool abs, int64_t t) override { return inner_->change_slice(d, abs, t); }
-    const std::string& path() const override { return inner_->path(); }
-    std::string tab_label()   const override { return inner_->tab_label(); }
-    std::string created_by()  const override { return inner_->created_by(); }
-    std::string top_banner()  const override { return inner_->top_banner(); }
-    std::vector<std::string> preamble_above() const override { return inner_->preamble_above(); }
-    std::vector<std::string> preamble_below() const override { return inner_->preamble_below(); }
-    std::vector<std::string> source_header() const override { return inner_->source_header(); }
-    std::vector<std::string> hidden_for_display() const override { return inner_->hidden_for_display(); }
-    bool show_cells_in_full() const override { return inner_->show_cells_in_full(); }
-    std::string sequence_alphabet() const override { return inner_->sequence_alphabet(); }
-    PreviewLimit preview_limit() const override { return inner_->preview_limit(); }
-    std::string format_cell(int col_idx, std::string val) const override {
-        return col_idx < n_inner_ ? inner_->format_cell(col_idx, std::move(val)) : val;
-    }
-    int min_col_width(int col_idx) const override {
-        return col_idx < n_inner_ ? inner_->min_col_width(col_idx) : 4;
-    }
-    void add_details(FileDetails& d) const override { inner_->add_details(d); }
     std::string footer() const override {
         std::string s = inner_->footer() + "  |  computed: ";
         for (size_t k = 0; k < specs_.size(); ++k) s += (k ? ", " : "") + specs_[k].name;
@@ -655,11 +603,6 @@ public:
 std::string open_compute_source(std::unique_ptr<TabularSource> inner, const std::vector<std::string>& specs,
                                 std::unique_ptr<TabularSource>* out) {
     return ComputeSource::open(std::move(inner), specs, out);
-}
-
-const TabularSource* compute_source_inner(const TabularSource& src) {
-    auto* c = dynamic_cast<const ComputeSource*>(&src);
-    return c ? &c->inner() : nullptr;
 }
 
 bool compute_columns_read(const std::vector<std::string>& specs, std::vector<std::string>* names,

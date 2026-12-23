@@ -90,7 +90,10 @@ src/internal.hpp     shared includes, types, constants, inline helpers and the
 src/core/            common (colours, themes, formatting), source (TabularSource
                      helpers), filter (--filter / --select), region, io,
                      derived (--expand / --flatten / --gt-stats / VCF samples,
-                     open_source()), open (format dispatch, stdin, datasets),
+                     open_source(); each is a ForwardingSource, which hands
+                     everything but the derived columns to the inner source),
+                     rows (RowStream: --select and --filter applied, the one
+                     row loop of every output and report), open (format dispatch, stdin, datasets),
                      modes (markdown / text / JSON document modes),
                      summary (summarize_columns: --describe / --value-counts /
                      vvg statistics), formats (format_table: the format
