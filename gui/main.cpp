@@ -685,6 +685,7 @@ private:
         bool        jsonTree = false;     // a JSON tree tab: nothing to re-open
         FileFeatures feat;                // which format options it offers
         CramReference cramRef;            // a CRAM: its recorded reference, found or not
+        QString     regionNote;           // what its region had to say (take_region_note)
     };
 
     void onCurrentTab(int i) {
@@ -1074,9 +1075,15 @@ private:
     static QStringList ggArguments(const OpenFile& f, const QString& locus) {
         QStringList a;
         if (!locus.isEmpty()) a << QStringLiteral("--coords") << QStringLiteral("bed") << QStringLiteral("-l") << locus;
-        else if (!f.opts.region.empty())
-            a << QStringLiteral("--coords") << (f.opts.ncbi ? QStringLiteral("one") : QStringLiteral("bed"))
-              << QStringLiteral("-l") << QString::fromStdString(f.opts.region).section(QLatin1Char(','), 0, 0);
+        else if (Config c = f.opts.config(); !c.region.empty() && apply_region_modifiers(c).empty() &&
+                                              !c.windows.empty()) {
+            const Region& w = c.windows.front();
+            QString at = QString::fromStdString(w.chrom);
+            if (w.start != INT64_MIN || w.end != INT64_MAX)
+                at += QStringLiteral(":%1-%2").arg(w.start == INT64_MIN ? 0 : w.start)
+                          .arg(w.end == INT64_MAX ? QString() : QString::number(w.end));
+            a << QStringLiteral("--coords") << QStringLiteral("bed") << QStringLiteral("-l") << at;
+        }
         if (ggRole(f.feat.format) == GgRole::Genome) a << QStringLiteral("-g");
         a << f.path;
         return a;
@@ -2561,7 +2568,9 @@ private:
                     const QHash<QString, TabViewState>& states = {}) {
         OpenFile* f = fileById(id);
         if (!f || f->jsonTree) return false;
+        (void)take_region_note(f->path.toStdString());
         LoadResult r = loadFile(f->path, opts);
+        const QString note = QString::fromStdString(take_region_note(f->path.toStdString()));
         if (r.sources.empty()) {
             const QString why = r.errors.isEmpty() ? tr("no data for this query")
                                                    : r.errors.join(QStringLiteral("; "));
@@ -2572,6 +2581,7 @@ private:
             return false;
         }
         f->opts = opts;
+        f->regionNote = note;
         QWidget* cur = tabs_->currentWidget();
         const bool curInFile = tabFile_.value(cur, 0) == id;
         const QString curLabel = curInFile ? tabs_->label(tabs_->currentIndex()) : QString();
@@ -2829,7 +2839,9 @@ private:
         if (loadMoreAct_) loadMoreAct_->setEnabled(am && am->budgetReached());
         if (!f || f->jsonTree) { contextBar_->clearState(); return; }
         auto* m = activeModel();
-        contextBar_->setState(f->feat, m ? m->tabTraits() : TabTraits{}, f->opts);
+        FileFeatures feat = f->feat;
+        if (!f->regionNote.isEmpty()) feat.region_hint = f->regionNote.toStdString();
+        contextBar_->setState(feat, m ? m->tabTraits() : TabTraits{}, f->opts);
         {
             // A CRAM's reference, and a pileup's (its ref column).
             const bool cram = f->cramRef.cram, pileupRef = f->feat.pileup && f->opts.pileup;
@@ -4481,6 +4493,7 @@ public:
             .arg(m->hasPendingReads() ? 0 : 1).arg(m->readBatches() - std::max<int64_t>(0, half))
             .arg((last < 0 ? m->rowCount() - 1 : last) - std::max(0, first) + 1).arg(unread);
     }
+    QString regionNoteForTest() { return contextBar_ ? contextBar_->hintForTest() : QString(); }
     QString contextForTest() { waitIdleForTest(); syncFileControls(); return contextBar_->describeForTest(); }
     // Window self-test: Find `pattern` forward from the cursor; where the
     // cursor lands (row, column, its name, the cell).
@@ -6572,6 +6585,8 @@ int main(int argc, char** argv) {
                         rg ? rg : "", pileup ? 1 : 0, tg ? tg : "", gtStats ? 1 : 0,
                         contigs ? 1 : 0,
                         win.tabCount(), win.firstTabRows(), win.firstTabCols());
+            if (const QString note = win.regionNoteForTest(); !note.isEmpty())
+                std::printf("region-note %s\n", note.toUtf8().constData());
             if (const char* ta = std::getenv("VVG_TABDIMS_AFTER"); ta && *ta && *ta != '0')
                 win.dumpTabDims();
         }

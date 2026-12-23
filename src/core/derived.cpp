@@ -1496,6 +1496,12 @@ static std::string open_source_windows(const std::string& path, const Config& cf
 
 std::string open_source(const std::string& path, const Config& cfg,
                          std::unique_ptr<TabularSource>* out) {
+    // A caller that set the text of a region only.
+    if (cfg.windows.empty() && !cfg.region.empty() && !cfg.no_windows) {
+        Config c = cfg;
+        if (auto e = apply_region_modifiers(c); !e.empty()) return e;
+        return open_source(path, c, out);
+    }
     std::string err = open_source_windows(path, cfg, out);
     if (!err.empty() || !*out || !cfg.no_windows || cfg.contigs || cfg.seq_stats) return err;
     // Windows were asked for and none has any length: the columns, no rows.

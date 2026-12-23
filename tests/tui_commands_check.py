@@ -93,6 +93,10 @@ def main():
     if hung or yanked(raw) != "105":
         fail(":region's first row is not chr1:100-105 (copied %r)" % yanked(raw))
 
+    txt, _raw, hung = run(vv, [bed], budget=20.0, keys=keys(":region chrZ:5-90\r") + [b"j"])
+    if hung or "no contig 'chrZ' in the file" not in txt:
+        fail(":region with an absent contig does not say so")
+
     # 5. Counts and half pages.
     _txt, raw, hung = run(vv, [path], budget=20.0, keys=keys("12j") + [b"y"])
     if hung or yanked(raw) != "r12":

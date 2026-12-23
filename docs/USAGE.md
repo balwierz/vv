@@ -790,7 +790,16 @@ regardless of override.
 | `chr1:78-`        | from 78 to end                                       |
 | `chr1:-99`        | start to 99                                          |
 | `chr1:100`        | one base (= `chr1:100-101`; with `--coords NCBI`, `chr1:100-100`), not samtools' "100 to end" |
-| `chr1:100-200,chr2:0-1000` | multiple windows                            |
+| `chr1:100-200,chr2:0-1000` | multiple windows (a space after the comma is fine) |
+| `chr1:1,000-2,000` | thousands separators                                |
+| `HLA-A*01:01:100-200` | a contig name with colons: the last one starts the range |
+| `{odd,name}:100-200` | braces around any contig name, as in samtools; needed for one with a comma |
+
+A row that overlaps several windows is returned once, and rows come in the
+order of the file, whatever the order of the windows. A contig the file does
+not have is named on stderr and gives no rows; the exit code stays 0. Two
+outputs have something for each window instead, in the order asked: a FASTA
+(one row per window; an absent sequence is an error) and `--bins`.
 
 ## Many windows (`--regions-file`)
 

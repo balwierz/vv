@@ -686,7 +686,7 @@ class LocissV4Source : public TabularSource {
     int start_si_ = -1, end_si_ = -1;     // stored indices of Start / End
 
     bool region_mode_ = false;
-    struct Slice { int block; Region win; };
+    struct Slice { int block; FileWindow win; };
     std::vector<Slice>   slices_;
     std::vector<int64_t> slice_first_row_, slice_count_;
     int64_t region_total_ = 0;
@@ -818,7 +818,7 @@ public:
         int64_t kept = n;
         if (region_mode_) {
             ARROW_ASSIGN_OR_RAISE(end_arr, decode_col(b, end_si_, startp));
-            const Region& w = slices_[(size_t)i].win;
+            const FileWindow& w = slices_[(size_t)i].win;
             bool e64 = (end_arr->type_id() == arrow::Type::INT64);
             auto e32 = e64 ? nullptr : std::static_pointer_cast<arrow::Int32Array>(end_arr);
             auto ei64 = e64 ? std::static_pointer_cast<arrow::Int64Array>(end_arr) : nullptr;
@@ -827,7 +827,7 @@ public:
                 int64_t st = start[(size_t)r];
                 int64_t en = e64 ? ei64->Value(r) : e32->Value(r);
                 bool ok = (w.end == INT64_MAX || st < w.end) &&
-                          (w.start == INT64_MIN || en > w.start);
+                          (w.start == INT64_MIN || en > w.start) && st >= w.seen_end;
                 keep[(size_t)r] = ok; if (ok) ++kept;
             }
         }
@@ -1006,7 +1006,7 @@ std::string LocissV4Source::open(const std::string& path, const Config& cfg,
         fields.push_back(arrow::field(self->stored_[(size_t)c], self->col_types_[(size_t)c]));
     self->schema_ = arrow::schema(fields);
 
-    if (!cfg.region.empty()) {
+    if (!cfg.windows.empty()) {
         std::string err = self->build_region(cfg);
         if (!err.empty()) return err;
     }
@@ -1022,9 +1022,10 @@ std::string LocissV4Source::build_region(const Config& cfg) {
     if (start_si_ < 0 || end_si_ < 0)
         return "LociSSD v4: region query needs Start and End columns";
     region_mode_ = true;
-    auto windows = parse_region_list(cfg.region, cfg.coords_one_based);
-    resolve_region_chroms(windows,
-        [&](const std::string& n){ return name_to_rank_.count(n) > 0; }, path_);
+    const auto windows = file_windows(cfg.windows, [&](const std::string& n) -> int64_t {
+        const auto it = name_to_rank_.find(n);
+        return it == name_to_rank_.end() ? -1 : (int64_t)it->second;
+    }, path_);
     for (const auto& w : windows) {
         auto it = name_to_rank_.find(w.chrom);
         if (it == name_to_rank_.end()) continue;          // chrom not present

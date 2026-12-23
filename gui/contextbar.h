@@ -45,6 +45,7 @@ public:
     void setIndexBuild(IndexBuild state);
     // The visible controls, e.g. "region pileup tags contigs", or "none".
     QString describeForTest() const;
+    QString hintForTest() const;            // the hint shown, or ""
     QString fileForTest() const;            // the file name shown, or ""
     bool    changedShownForTest() const;
     bool    partialShownForTest() const;

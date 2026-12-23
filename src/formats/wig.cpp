@@ -134,7 +134,7 @@ std::string open_wig_source(const std::string& path, const Config& cfg,
     std::shared_ptr<arrow::io::InputStream> in;
     if (auto e = open_decoded_file(path, &in); !e.empty()) return e;
     auto wig = std::make_shared<WigStream>(std::move(in));
-    if (auto e = open_delimited_stream(wig, path, DelimKind::BED, /*is_gz=*/true, cfg.region, out,
+    if (auto e = open_delimited_stream(wig, path, DelimKind::BED, /*is_gz=*/true, cfg.windows, out,
                                        '\t', HeaderMode::Off);
         !e.empty())
         return e.rfind("IOError: ", 0) == 0 ? e.substr(9) : e;

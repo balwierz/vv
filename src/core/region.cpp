@@ -242,123 +242,277 @@ std::vector<std::string> strip_tsv_csv_preamble(
 }
 
 
-// Parse "chrom[:start[-end]]" into a Region. Output is always normalized
-// to the UCSC convention (0-based half-open). When one_based is true,
-// the input is interpreted per the NCBI / GenBank / VCF / GFF / tabix /
-// samtools convention (1-based inclusive at both ends) and converted
-// internally before storage.
-bool parse_region_one(const std::string& s, Region* out,
-                       bool one_based) {
-    auto colon = s.rfind(':');           // names may hold one (HLA-A*01:01)
-    if (colon == std::string::npos) {
-        out->chrom = s;
-        out->start = INT64_MIN;
-        out->end   = INT64_MAX;
-        return !out->chrom.empty();
-    }
-    out->chrom = s.substr(0, colon);
-    if (out->chrom.empty()) return false;
-    std::string rest = s.substr(colon + 1);
-    if (rest.empty()) {
-        out->start = INT64_MIN;
-        out->end   = INT64_MAX;
-        return true;
-    }
-    auto dash = rest.find('-');
-    std::string a, b;
-    if (dash == std::string::npos) { a = rest; }
-    else { a = rest.substr(0, dash); b = rest.substr(dash + 1); }
-    auto parse_int = [](const std::string& t, int64_t* v) {
-        if (t.empty()) return true;  // open end
-        try {
-            size_t pos = 0;
-            *v = std::stoll(t, &pos);
-            return pos == t.size();   // reject trailing garbage ("5x", "5-10")
-        } catch (...) { return false; }
-    };
-    int64_t pa = INT64_MIN, pb = INT64_MAX;
-    bool have_a = !a.empty();
-    bool have_b = (dash != std::string::npos) && !b.empty();
-    if (have_a && !parse_int(a, &pa)) return false;
-    if (have_b && !parse_int(b, &pb)) return false;
+// ── -r lists ─────────────────────────────────────────────────────────────────
+//
+//   list    = window *("," [space] window)
+//   window  = name [":" [start] ["-" [end]]]
+//   name    = a contig name, or "{" name "}" for any name whatever it holds
+//
+// Positions may be grouped by thousands (1,000-2,000): a piece of exactly
+// three digits after a number of one to three digits continues that number.
+// A name may hold colons: the positions are what follows the last one. A last
+// part that is no position belongs to the name when the name has a `*` or
+// another colon (HLA-A*24:09N), and is an error otherwise (chr1:5x).
 
-    if (one_based) {
-        // NCBI-style 1-based inclusive → UCSC 0-based half-open
-        //   "a-b"   NCBI [a, b] inclusive  →  UCSC [a - 1, b)
-        //   "a"     NCBI single position a →  UCSC [a - 1, a)
-        //   "a-"    open upper             →  UCSC [a - 1, INT64_MAX)
-        //   "-b"    open lower             →  UCSC [0, b)
-        if (have_a) out->start = std::max<int64_t>(0, pa - 1);
-        else        out->start = INT64_MIN;
-        if (dash == std::string::npos) {
-            out->end = have_a ? pa : INT64_MAX;   // single position
-        } else {
-            out->end = have_b ? pb : INT64_MAX;
-        }
-    } else {
-        // BED-style coordinates: already 0-based half-open
-        out->start = have_a ? pa : INT64_MIN;
-        if (dash == std::string::npos) {
-            // "chrom:N" → single 0-based position [N, N+1)
-            out->end = have_a ? out->start + 1 : INT64_MAX;
-        } else {
-            out->end = have_b ? pb : INT64_MAX;
-        }
+namespace {
+
+// "", "5", "5-", "-5", "5-9": what may follow the colon.
+bool is_position_text(std::string_view s) {
+    size_t dashes = 0;
+    for (char c : s) {
+        if (c == '-') ++dashes;
+        else if (c < '0' || c > '9') return false;
     }
-    return true;
+    return dashes <= 1;
 }
 
-std::vector<Region> parse_region_list(const std::string& spec,
-                                       bool one_based) {
-    std::vector<Region> out;
-    size_t start = 0;
-    while (start <= spec.size()) {
-        size_t comma = spec.find(',', start);
-        std::string tok = spec.substr(start,
-            comma == std::string::npos ? std::string::npos : comma - start);
-        if (!tok.empty()) {
-            Region r{};
-            if (parse_region_one(tok, &r, one_based)) out.push_back(std::move(r));
+// Does `piece`, the text up to the next comma, continue the number `tok` ends
+// in? `grouped`: that number already has a group of three.
+bool continues_number(const std::string& tok, std::string_view piece, bool grouped) {
+    const size_t colon = tok.rfind(':');
+    if (colon == std::string::npos || !is_position_text(std::string_view(tok).substr(colon + 1))) return false;
+    const size_t run = tok.size() - 1 - tok.find_last_of(":-");
+    if (run == 0 || (!grouped && run > 3)) return false;
+    const size_t digits = std::min(piece.find_first_not_of("0123456789"), piece.size());
+    if (digits != 3) return false;
+    return piece.size() == 3 || (piece[3] == '-' && is_position_text(piece) &&
+                                 tok.find('-', colon) == std::string::npos);
+}
+
+std::string parse_window(const std::string& text, bool braces, const std::string& name_in_braces,
+                         std::string_view after, bool one_based, Region* out) {
+    const std::string bad = "Invalid region '" + text + "' (expected chrom[:start[-end]])";
+    std::string_view pos;
+    *out = Region{};
+    if (braces) {
+        out->chrom = name_in_braces;
+        if (!after.empty() && after[0] != ':') return bad;
+        if (!after.empty()) pos = after.substr(1);
+        if (!is_position_text(pos)) return bad;
+    } else {
+        const size_t colon = text.rfind(':');
+        out->chrom = text;
+        if (colon != std::string::npos) {
+            const std::string_view rest = std::string_view(text).substr(colon + 1);
+            if (is_position_text(rest)) {
+                pos = rest;
+                out->chrom = text.substr(0, colon);
+                if (!rest.empty()) out->whole = text;
+            } else if (text.find_first_of(":*") == colon) {
+                return bad;                       // chr1:5x, chr1:-5-10, chr1:x-y
+            }
         }
-        if (comma == std::string::npos) break;
-        start = comma + 1;
+    }
+    if (out->chrom.empty()) return bad;
+    if (pos.empty()) return "";
+    const size_t dash = pos.find('-');
+    const std::string_view a = pos.substr(0, dash);
+    const std::string_view b = dash == std::string_view::npos ? std::string_view() : pos.substr(dash + 1);
+    auto number = [](std::string_view t, int64_t* v) {
+        const auto [end, ec] = std::from_chars(t.data(), t.data() + t.size(), *v);
+        return ec == std::errc() && end == t.data() + t.size();
+    };
+    int64_t first = 0, last = 0;
+    if ((!a.empty() && !number(a, &first)) || (!b.empty() && !number(b, &last))) return bad;
+    //            0-based half-open     1-based inclusive
+    //   "a-b"    [a, b)                [a - 1, b)
+    //   "a"      [a, a + 1)            [a - 1, a)
+    //   "a-"     [a, …)                [a - 1, …)
+    //   "-b"     […, b)                […, b)
+    if (!a.empty()) out->start = one_based ? std::max<int64_t>(0, first - 1) : first;
+    if (!b.empty()) out->end = last;
+    else if (dash == std::string_view::npos) out->end = one_based ? first : first == INT64_MAX ? first : first + 1;
+    if (out->end != INT64_MAX && out->end < out->start)
+        return "Invalid region '" + text + "': the end is before the start";
+    return "";
+}
+
+}  // namespace
+
+std::string parse_region_list(const std::string& spec, bool one_based, std::vector<Region>* out) {
+    auto trimmed = [](std::string t) {
+        while (!t.empty() && std::isspace((unsigned char)t.back())) t.pop_back();
+        size_t a = 0;
+        while (a < t.size() && std::isspace((unsigned char)t[a])) ++a;
+        return t.substr(a);
+    };
+    size_t p = 0;
+    while (p < spec.size()) {
+        if (spec[p] == ',' || std::isspace((unsigned char)spec[p])) { ++p; continue; }
+        Region r;
+        if (spec[p] == '{') {
+            const size_t close = spec.find('}', p);
+            if (close == std::string::npos) return "Invalid region '" + spec.substr(p) + "': no closing }";
+            const std::string name = spec.substr(p + 1, close - p - 1);
+            size_t e = std::min(spec.find(',', close), spec.size());
+            std::string after = trimmed(spec.substr(close + 1, e - close - 1));
+            // Thousands groups follow the braces as they do a plain name.
+            for (bool grouped = false; e < spec.size();) {
+                const size_t n = std::min(spec.find(',', e + 1), spec.size());
+                const std::string piece = trimmed(spec.substr(e + 1, n - e - 1));
+                if (spec[e + 1 < spec.size() ? e + 1 : e] == ' ' || !continues_number(after, piece, grouped)) break;
+                after += piece;
+                grouped = piece.size() == 3;
+                e = n;
+            }
+            if (auto err = parse_window(spec.substr(p, e - p), true, name, after, one_based, &r); !err.empty())
+                return err;
+            p = e;
+        } else {
+            size_t e = std::min(spec.find(',', p), spec.size());
+            std::string tok = trimmed(spec.substr(p, e - p));
+            for (bool grouped = false; e < spec.size();) {
+                const size_t n = std::min(spec.find(',', e + 1), spec.size());
+                const std::string piece = spec.substr(e + 1, n - e - 1);
+                if (!continues_number(tok, piece, grouped)) break;
+                tok += piece;
+                grouped = piece.size() == 3;
+                e = n;
+            }
+            if (auto err = parse_window(tok, false, "", "", one_based, &r); !err.empty()) return err;
+            p = e;
+        }
+        out->push_back(std::move(r));
+    }
+    return "";
+}
+
+std::string region_list_text(const std::vector<Region>& windows) {
+    std::string s;
+    for (const Region& r : windows) {
+        if (!s.empty()) s += ",";
+        const bool braces = r.chrom.find_first_of(":,{ ") != std::string::npos;
+        s += (braces ? "{" : "") + r.chrom + (braces ? "}" : "") + ":";
+        if (r.start != INT64_MIN) s += std::to_string(r.start);
+        s += "-";
+        if (r.end != INT64_MAX) s += std::to_string(r.end);
+    }
+    return s;
+}
+
+// vv's windows are 0-based half-open; htslib reads region text as 1-based
+// inclusive at both ends: [s, e) is "chrom:(s+1)-e".
+std::string region_to_htslib(const FileWindow& w) {
+    std::string s = w.chrom.find_first_of(":,") == std::string::npos ? w.chrom : "{" + w.chrom + "}";
+    if (w.start == INT64_MIN && w.end == INT64_MAX) return s;
+    s += ":" + std::to_string(std::max<int64_t>(w.start == INT64_MIN ? 0 : w.start, 0) + 1);
+    if (w.end != INT64_MAX) s += "-" + std::to_string(w.end);
+    return s;
+}
+
+namespace {
+struct RegionNotes {
+    std::mutex mu;
+    bool       to_stderr = true;
+    std::map<std::string, std::string>           said;     // path → its notes
+    std::map<std::string, std::set<std::string>> absent;   // path → contigs already named
+};
+RegionNotes& region_notes() { static RegionNotes n; return n; }
+
+void add_region_note(RegionNotes& n, const std::string& path, const std::string& text) {
+    if (n.to_stderr) std::fprintf(stderr, "vv: %s: %s\n", path.c_str(), text.c_str());
+    std::string& s = n.said[path];
+    s += (s.empty() ? "" : "; ") + text;
+}
+}  // namespace
+
+void region_note(const std::string& path, const std::string& text) {
+    RegionNotes& n = region_notes();
+    std::lock_guard<std::mutex> lock(n.mu);
+    add_region_note(n, path, text);
+}
+
+std::string take_region_note(const std::string& path) {
+    RegionNotes& n = region_notes();
+    std::lock_guard<std::mutex> lock(n.mu);
+    n.absent.erase(path);
+    auto node = n.said.extract(path);
+    return node.empty() ? std::string() : std::move(node.mapped());
+}
+
+void region_notes_on_stderr(bool on) {
+    RegionNotes& n = region_notes();
+    std::lock_guard<std::mutex> lock(n.mu);
+    n.to_stderr = on;
+}
+
+void note_absent_contigs(const std::vector<std::string>& names, const std::string& path) {
+    RegionNotes& notes = region_notes();
+    std::lock_guard<std::mutex> lock(notes.mu);
+    std::set<std::string>& noted = notes.absent[path];
+    std::string list;
+    size_t fresh = 0;
+    for (const std::string& n : names) {
+        if (!noted.insert(n).second) continue;
+        if (++fresh <= 5) list += (fresh > 1 ? ", '" : "'") + n + "'";
+    }
+    if (fresh == 0) return;
+    if (fresh > 5) list += " and " + std::to_string(fresh - 5) + " more";
+    add_region_note(notes, path, "no contig " + list + " in the file");
+}
+
+std::vector<Region> resolve_windows(const std::vector<Region>& asked, const ContigRank& rank,
+                                    const std::string& path) {
+    std::vector<Region> out = asked;
+    std::unordered_map<std::string, std::pair<std::string, bool>> known;    // asked name → the file's, found
+    bool noted = false;
+    for (Region& w : out) {
+        auto [it, fresh] = known.try_emplace(w.chrom);
+        if (fresh) {
+            it->second.first  = resolve_chrom(w.chrom, [&](const std::string& n) { return rank(n) >= 0; }, path, noted);
+            it->second.second = rank(it->second.first) >= 0;
+        }
+        if (!it->second.second && !w.whole.empty() && rank(w.whole) >= 0) {
+            w.chrom = w.whole;
+            w.start = INT64_MIN;
+            w.end   = INT64_MAX;
+        } else {
+            w.chrom = it->second.first;
+        }
+        w.whole.clear();
     }
     return out;
 }
 
-// ── htslib region-string conventions ─────────────────────────────────────────
-//
-// vv canonicalises every region to UCSC 0-based half-open (see Region /
-// parse_region_one / apply_region_modifiers). htslib's region parsers
-// (tbx_itr_querys, sam_itr_regarray, hts_parse_region, bcf_itr_querys) instead
-// interpret a "chrom:beg-end" STRING as 1-based inclusive at both ends. Feeding
-// them a 0-based string therefore shifts every query one base to the left and
-// turns the half-open end into an inclusive one — and makes htslib-backed
-// formats (tabix BED/VCF/GFF, BAM pileup, BCF) silently disagree with the
-// Parquet interval path for the same -r query. Convert at the boundary:
-//   UCSC [s, e)  ==  htslib  chrom:(s+1)-e
-std::string region_to_htslib(const Region& r) {
-    // Whole-chromosome (both bounds open) → bare chrom name.
-    if (r.start == INT64_MIN && r.end == INT64_MAX) return r.chrom;
-    int64_t beg1 = (r.start == INT64_MIN) ? 1 : r.start + 1;
-    if (beg1 < 1) beg1 = 1;
-    std::string s = r.chrom + ":" + std::to_string(beg1);
-    // Open upper bound → "chrom:beg" (htslib reads it as beg..end-of-chrom).
-    if (r.end != INT64_MAX) s += "-" + std::to_string(r.end);
-    return s;
-}
-
-// Convert a canonical (0-based half-open) comma-separated region list into the
-// comma-separated 1-based-inclusive form htslib's parsers expect.
-std::string regions_to_htslib(const std::string& canonical) {
-    std::string acc;
-    for (const auto& r : parse_region_list(canonical)) {
-        if (!acc.empty()) acc += ",";
-        acc += region_to_htslib(r);
+void Spans::seal() {
+    std::sort(v_.begin(), v_.end());
+    size_t n = 0;
+    for (const auto& w : v_) {
+        if (n > 0 && w.first < v_[n - 1].second) v_[n - 1].second = std::max(v_[n - 1].second, w.second);
+        else                                     v_[n++] = w;
     }
-    return acc;
+    v_.resize(n);
 }
 
+std::vector<FileWindow> file_windows(const std::vector<Region>& asked, const ContigRank& rank,
+                                     const std::string& path) {
+    struct Contig { std::string name; int64_t rank; Spans spans; };
+    std::vector<Contig> contigs;
+    std::unordered_map<std::string, size_t> at;         // name → its place in contigs; npos: absent
+    std::vector<std::string> absent;
+    for (const Region& w : resolve_windows(asked, rank, path)) {
+        auto [it, fresh] = at.try_emplace(w.chrom, std::string::npos);
+        if (fresh) {
+            const int64_t r = rank(w.chrom);
+            if (r < 0) { absent.push_back(w.chrom); continue; }
+            it->second = contigs.size();
+            contigs.push_back({w.chrom, r, {}});
+        }
+        if (it->second != std::string::npos) contigs[it->second].spans.add(w.start, w.end);
+    }
+    note_absent_contigs(absent, path);
+    std::stable_sort(contigs.begin(), contigs.end(), [](const Contig& a, const Contig& b) { return a.rank < b.rank; });
+    std::vector<FileWindow> out;
+    for (Contig& c : contigs) {
+        c.spans.seal();
+        int64_t seen = INT64_MIN;
+        for (const auto& [s, e] : c.spans.list()) {
+            out.push_back({c.name, s, e, seen});
+            seen = e;
+        }
+    }
+    return out;
+}
 
 // True when htslib finds a tabix / CSI index for `path`. Loading it with
 // htslib's logging off keeps its "[E::idx_find_and_load] Could not retrieve

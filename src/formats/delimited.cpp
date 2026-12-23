@@ -24,7 +24,7 @@ class TabixInputStream : public arrow::io::InputStream {
     kstring_t              ks_      = {0, 0, nullptr};
 public:
     static std::string open(const std::string& path,
-                            const std::string& region,
+                            const std::vector<Region>& windows,
                             std::shared_ptr<TabixInputStream>* out)
     {
         auto self = std::shared_ptr<TabixInputStream>(new TabixInputStream());
@@ -36,39 +36,20 @@ public:
             return "No tabix index (.tbi) found for '" + path + "'. "
                    "Index it with: tabix -p <type> '" + path + "'";
         }
-        // Comma-separated list of regions
-        std::vector<std::string> regs;
-        size_t start = 0;
-        while (start <= region.size()) {
-            size_t comma = region.find(',', start);
-            std::string r = region.substr(start,
-                comma == std::string::npos ? std::string::npos : comma - start);
-            if (!r.empty()) regs.push_back(r);
-            if (comma == std::string::npos) break;
-            start = comma + 1;
-        }
-        if (regs.empty()) regs.push_back(region);
-        // UCSC<->Ensembl human/mouse chrom aliasing: if a region's chromosome
-        // isn't among the tabix index's sequence names but its alias is, swap it.
-        {
-            int nseq = 0;
-            const char** seqs = tbx_seqnames(self->tbx_, &nseq);
-            std::set<std::string> have;
-            for (int i = 0; seqs && i < nseq; ++i) have.insert(seqs[i]);
-            free(seqs);
-            bool noted = false;
-            auto havef = [&](const std::string& n){ return have.count(n) > 0; };
-            for (auto& r : regs) {
-                size_t colon = r.find(':');
-                std::string chrom = (colon == std::string::npos) ? r : r.substr(0, colon);
-                std::string res = resolve_chrom(chrom, havef, path, noted);
-                if (res != chrom)
-                    r = res + (colon == std::string::npos ? std::string() : r.substr(colon));
-            }
-        }
-        for (const auto& r : regs) {
-            hts_itr_t* it = tbx_itr_querys(self->tbx_, r.c_str());
-            if (!it) return "Cannot query region '" + r + "' in '" + path + "'";
+        int nseq = 0;
+        const char** seqs = tbx_seqnames(self->tbx_, &nseq);
+        std::unordered_map<std::string, int64_t> rank;
+        for (int i = 0; seqs && i < nseq; ++i) rank.emplace(seqs[i], i);
+        free(seqs);
+        self->windows_ = file_windows(windows, [&](const std::string& n) {
+            const auto it = rank.find(n);
+            return it == rank.end() ? int64_t{-1} : it->second;
+        }, path);
+        for (const FileWindow& w : self->windows_) {
+            hts_itr_t* it = tbx_itr_queryi(self->tbx_, tbx_name2id(self->tbx_, w.chrom.c_str()),
+                                           w.start == INT64_MIN ? 0 : w.start,
+                                           w.end == INT64_MAX ? HTS_POS_MAX : (hts_pos_t)w.end);
+            if (!it) return "Cannot query region '" + region_to_htslib(w) + "' in '" + path + "'";
             self->iters_.push_back(it);
         }
         *out = std::move(self);
@@ -112,11 +93,13 @@ public:
         return std::shared_ptr<arrow::Buffer>(std::move(buf));
     }
 private:
+    std::vector<FileWindow> windows_;     // one per iterator
     bool failed_ = false;
     bool fetch_next_line() {
         while (cur_iter_ < iters_.size()) {
             int r = tbx_itr_next(fp_, tbx_, iters_[cur_iter_], &ks_);
             if (r >= 0) {
+                if (iters_[cur_iter_]->curr_beg < windows_[cur_iter_].seen_end) continue;
                 buf_.assign(ks_.s, ks_.l);
                 buf_ += '\n';
                 pos_ = 0;
@@ -140,8 +123,16 @@ private:
     LineReader          lr_;
     Kind                kind_;
     char                delim_;
-    std::vector<Region> windows_;
-    std::vector<std::string> aliases_;   // chrom_alias of each window's chrom
+    // The windows by contig name: the name asked for, its UCSC / Ensembl
+    // alias, and the whole text where that could be a name. Which contigs the
+    // file has is known only at its end.
+    struct Contig { Spans spans; std::vector<size_t> asked; };
+    std::map<std::string, Contig, std::less<>> contigs_;
+    std::vector<std::string> asked_;     // the names asked for, …
+    std::vector<char>        found_;     // … and whether a line had one
+    std::string              path_;
+    mutable std::string      last_name_;                // the contig of the line before
+    mutable const Contig*    last_ = nullptr;
     std::string         out_buf_;
     size_t              out_pos_    = 0;
     bool                inner_done_ = false;
@@ -223,7 +214,7 @@ private:
         }
         return false;
     }
-    bool keep(std::string_view line) const {
+    bool keep(std::string_view line) {
         if (line.empty()) return true;
         std::string_view chrom;
         int64_t beg, end;
@@ -232,21 +223,31 @@ private:
             return !(kind_ == Kind::SAM && line.find(delim_) != std::string_view::npos &&
                      chrom == "*");
         }
-        for (size_t w = 0; w < windows_.size(); ++w) {
-            const Region& r = windows_[w];
-            if (chrom != r.chrom && (aliases_[w].empty() || chrom != aliases_[w])) continue;
-            if (beg < r.end && end > r.start) return true;
+        if (chrom != last_name_) {
+            last_name_ = std::string(chrom);
+            const auto it = contigs_.find(chrom);
+            last_ = it == contigs_.end() ? nullptr : &it->second;
+            if (last_)
+                for (size_t k : last_->asked) found_[k] = 1;
         }
-        return false;
+        return last_ && last_->spans.overlaps(beg, end);
+    }
+    void note_absent() {
+        std::vector<std::string> names;
+        for (size_t k = 0; k < asked_.size(); ++k)
+            if (!found_[k]) names.push_back(asked_[k]);
+        note_absent_contigs(names, path_);
     }
     bool refill() {
         out_buf_.clear(); out_pos_ = 0;
         std::string line;
         while (out_buf_.empty()) {
             bool ok = lr_.read_line(&line);
-            if (!ok && line.empty()) { inner_done_ = true; return false; }
-            if (!ok) inner_done_ = true;
-            if (keep(line)) { out_buf_ = line; out_buf_ += '\n'; }
+            const bool any = ok || !line.empty();
+            const bool kept = any && keep(line);
+            if (!ok) { inner_done_ = true; note_absent(); }
+            if (!any) return false;
+            if (kept) { out_buf_ = line; out_buf_ += '\n'; }
             else if (inner_done_) return false;
         }
         return true;
@@ -254,9 +255,24 @@ private:
 
 public:
     RegionScanStream(std::shared_ptr<arrow::io::InputStream> inner, Kind kind, char delim,
-                     std::vector<Region> windows)
-        : inner_(inner), lr_(inner), kind_(kind), delim_(delim), windows_(std::move(windows)) {
-        for (const auto& w : windows_) aliases_.push_back(chrom_alias(w.chrom));
+                     const std::vector<Region>& windows, std::string path)
+        : inner_(inner), lr_(inner), kind_(kind), delim_(delim), path_(std::move(path)) {
+        std::unordered_map<std::string, size_t> at;
+        for (const Region& w : windows) {
+            const auto [it, fresh] = at.try_emplace(w.chrom, asked_.size());
+            if (fresh) asked_.push_back(w.chrom);
+            auto add = [&](const std::string& name, int64_t start, int64_t end) {
+                if (name.empty()) return;
+                Contig& c = contigs_[name];
+                c.spans.add(start, end);
+                if (c.asked.empty() || c.asked.back() != it->second) c.asked.push_back(it->second);
+            };
+            add(w.chrom, w.start, w.end);
+            add(chrom_alias(w.chrom), w.start, w.end);
+            add(w.whole, INT64_MIN, INT64_MAX);
+        }
+        found_.assign(asked_.size(), 0);
+        for (auto& [name, c] : contigs_) c.spans.seal();
     }
 
     arrow::Status Close() override { return inner_->Close(); }
@@ -1685,7 +1701,7 @@ class DelimitedSource : public TabularSource {
 public:
     static std::string open(const std::string& path, DelimKind kind,
                              std::unique_ptr<DelimitedSource>* out) {
-        return open(path, kind, /*region=*/"", out);
+        return open(path, kind, /*region=*/{}, out);
     }
     // The first line of `path` that does not start with "##" (decompressed
     // for .gz / .zst); "" when there is none or the file cannot be read.
@@ -1760,7 +1776,7 @@ public:
     static std::string open_from_stream(
         std::shared_ptr<arrow::io::InputStream> input,
         const std::string& path_label, DelimKind kind, bool is_gz,
-        const std::string& region,
+        const std::vector<Region>& region,
         std::unique_ptr<DelimitedSource>* out, char delim_override = 0,
         HeaderMode header_mode = HeaderMode::Auto, DelimitedHints hints = {}) {
         auto self = std::make_unique<DelimitedSource>();
@@ -1780,7 +1796,7 @@ public:
     // Open, retrying with 4x larger read blocks (up to 1 GiB) while the first
     // block cannot hold a whole record — a line longer than the block.
     static std::string open(const std::string& path, DelimKind kind,
-                             const std::string& region,
+                             const std::vector<Region>& region,
                              std::unique_ptr<DelimitedSource>* out,
                              char delim_override = 0,
                              HeaderMode header_mode = HeaderMode::Auto,
@@ -1801,7 +1817,7 @@ public:
         return err;
     }
     static std::string open_once(const std::string& path, DelimKind kind,
-                             const std::string& region,
+                             const std::vector<Region>& region,
                              std::unique_ptr<DelimitedSource>* out,
                              char delim_override, HeaderMode header_mode,
                              TsvDialect dialect,
@@ -2159,7 +2175,7 @@ private:
         std::unique_ptr<DelimitedSource> self,
         std::shared_ptr<arrow::io::InputStream> input,
         std::shared_ptr<arrow::io::RandomAccessFile> /*raw*/,
-        bool is_gz, DelimKind kind, const std::string& region,
+        bool is_gz, DelimKind kind, const std::vector<Region>& region,
         std::unique_ptr<DelimitedSource>* out) {
         const std::string& path = self->path_;
         // Format-specific preamble stripping and column-name determination.
@@ -2311,14 +2327,12 @@ private:
             std::fprintf(stderr, "vv: %s: no tabix index; -r reads the whole file\n",
                          path.c_str());
             input = std::make_shared<RegionScanStream>(
-                input, *scan, self->delimiter_, parse_region_list(region));
+                input, *scan, self->delimiter_, region, path);
             self->region_applied_ = true;
         } else if (!region.empty()) {
-            // `region` is canonical 0-based half-open; tbx_itr_querys reads its
-            // string argument as 1-based inclusive, so convert at the boundary.
             std::shared_ptr<TabixInputStream> tabix;
             std::string err =
-                TabixInputStream::open(path, regions_to_htslib(region), &tabix);
+                TabixInputStream::open(path, region, &tabix);
             if (!err.empty()) return err;
             std::shared_ptr<arrow::io::InputStream> ti = tabix;
             if (kind == DelimKind::GFF) ti = std::make_shared<TruncateFieldsStream>(ti, 9, '#');
@@ -2442,7 +2456,7 @@ private:
             if (!region.empty() &&
                 r.status().ToString().find("Empty CSV") != std::string::npos) {
                 std::unique_ptr<DelimitedSource> probe;
-                if (open(path, kind, /*region=*/"", &probe).empty()) {
+                if (open(path, kind, /*region=*/{}, &probe).empty()) {
                     self->schema_          = probe->schema_;
                     self->bed_level_       = probe->bed_level_;
                     self->bed_variant_     = probe->bed_variant_;
@@ -2899,7 +2913,7 @@ private:
     }
 };
 
-std::string open_delimited_source(const std::string& path, DelimKind kind, const std::string& region,
+std::string open_delimited_source(const std::string& path, DelimKind kind, const std::vector<Region>& region,
                                   std::unique_ptr<TabularSource>* out, char delim_override,
                                   HeaderMode header_mode,
                                   TsvDialect dialect,
@@ -2913,7 +2927,7 @@ std::string open_delimited_source(const std::string& path, DelimKind kind, const
 }
 std::string open_delimited_stream(std::shared_ptr<arrow::io::InputStream> input,
                                   const std::string& path_label, DelimKind kind, bool is_gz,
-                                  const std::string& region, std::unique_ptr<TabularSource>* out,
+                                  const std::vector<Region>& region, std::unique_ptr<TabularSource>* out,
                                   char delim_override, HeaderMode header_mode,
                                   DelimitedHints hints) {
     std::unique_ptr<DelimitedSource> s;

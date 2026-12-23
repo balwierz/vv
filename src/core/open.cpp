@@ -582,6 +582,7 @@ public:
         // as a whole, above this source, not per file.
         self->child_cfg_               = cfg;
         self->child_cfg_.region.clear();
+        self->child_cfg_.windows.clear();
         self->child_cfg_.regions_file.clear();
         self->child_cfg_.head_rows     = 0;
         self->child_cfg_.head_rows_set = false;
@@ -1038,6 +1039,7 @@ std::string TenxDirSource::open(const TenxDirFiles& files, const Config& cfg,
     sub.header = HeaderMode::Auto;
     sub.in_delimiter = 0;
     sub.region.clear();
+    sub.windows.clear();
     auto self = std::unique_ptr<TenxDirSource>(new TenxDirSource());
     self->files_ = files;
     std::string e = load_table(files.features, sub, &self->features_);
@@ -1289,7 +1291,7 @@ std::string open_source_dispatch(const std::string& path, const Config& cfg,
     if (!err.empty() && is_remote_url(path) &&
         (err.find("range requests") != std::string::npos ||
          err.find("Illegal seek") != std::string::npos)) {
-        if (!cfg.region.empty())
+        if (!cfg.windows.empty())
             return "the server does not accept range requests, which -r on a "
                    "remote file needs; download the file and its index first";
         out->reset();
@@ -1372,7 +1374,7 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
             // not a dataset of files — its v3 zarr.json files would otherwise
             // be read as JSON records.
             if (h5v::is_zarr_dir(path)) return h5v::open_zarr_source(path, cfg, out);
-            if (!cfg.region.empty())
+            if (!cfg.windows.empty())
                 return "'" + path + "': -r/--region is not supported on a "
                        "directory dataset";
             // A 10x Genomics / STARsolo matrix directory is one matrix with
@@ -1418,7 +1420,7 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         dh.on_bad_row    = cfg.on_bad_row;
         dh.bad_rows_path = cfg.bad_rows_path;
         dh.col_types     = cfg.col_types;
-        std::string err = open_delimited_source(path, dk2, cfg.region, &src,
+        std::string err = open_delimited_source(path, dk2, cfg.windows, &src,
                                                 cfg.in_delimiter, cfg.header,
                                                 TsvDialect::None, {}, dh);
         if (!err.empty()) return err;
@@ -1509,7 +1511,7 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
                                       : fmt == "gff" ? DelimKind::GFF : DelimKind::SAM;
                     std::unique_ptr<TabularSource> src;
                     std::string e = open_delimited_stream(
-                        std::move(input), path, k, is_gz, cfg.region, &src);
+                        std::move(input), path, k, is_gz, cfg.windows, &src);
                     if (!e.empty()) return e;
                     *out = std::move(src);
                     return "";
@@ -1582,7 +1584,7 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         DelimitedHints sh;
         sh.col_types = cfg.col_types;
         std::string e = open_delimited_stream(
-            std::move(input), path, kind, /*is_gz=*/is_gz, cfg.region, &src,
+            std::move(input), path, kind, /*is_gz=*/is_gz, cfg.windows, &src,
             cfg.in_delimiter, cfg.header, sh);
         if (!e.empty()) return e;
         *out = std::move(src);
@@ -1747,9 +1749,9 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
     } else if (fastx_ext(path, det, {".fa", ".fasta", ".fna", ".faa", ".ffn", ".frn"})) {
         // Records of one length with gaps: an alignment (a row per sequence
         // with its gaps and identity), not sequences to read one by one.
-        if (cfg.region.empty() && fasta_is_aligned(path)) return open_msa_source(path, cfg, out, "afa");
+        if (cfg.windows.empty() && fasta_is_aligned(path)) return open_msa_source(path, cfg, out, "afa");
         std::unique_ptr<TabularSource> src;
-        std::string err = cfg.region.empty()
+        std::string err = cfg.windows.empty()
             ? open_fastx_source(path, /*is_fastq=*/false, cfg, &src)
             : open_faidx_source(path, cfg, &src);
         if (!err.empty()) return err;
@@ -1796,7 +1798,7 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
     } else if (fends_ci(det, ".sam")) {
         dk = DelimKind::SAM;
     } else if (fends_ci(det, ".mtx") || fends_ci(det, ".mtx.gz")) {
-        if (!cfg.region.empty())
+        if (!cfg.windows.empty())
             return "-r/--region does not apply to a MatrixMarket file";
         dk = DelimKind::Mtx;
     } else if (fends_ci(det, ".paf") || fends_ci(det, ".paf.gz")) {
@@ -1974,7 +1976,7 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         hints.columns = csv_column_need(cfg);
     else
         hints.col_types.clear();     // named by position after the open: refused below
-    std::string err = open_delimited_source(path, dk, cfg.region, &src, delim_override,
+    std::string err = open_delimited_source(path, dk, cfg.windows, &src, delim_override,
                                             headerless ? HeaderMode::Off : cfg.header, dialect,
                                             paf_tags, hints);
     if (!err.empty()) return err;

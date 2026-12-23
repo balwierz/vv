@@ -6,6 +6,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- `-r`, `--regions-file` and vvg's Region: a row that overlaps several
+  windows comes once in every format. Tabix text, BCF, Parquet, LociSSD,
+  bigWig and bigBed gave it once per window. Rows come in the order of the
+  file, whatever the order of the windows. A FASTA and `--bins` still answer
+  each window by itself.
+- A contig the file does not have is named on stderr (in vvg, in the options
+  bar) and gives no rows, exit code 0, in every format. It was an error in tabix text, BCF, BAM and CRAM,
+  which ended a query with other windows as well, and silent elsewhere. An
+  absent FASTA sequence stays an error.
+
+### Fixed
+- `-r` accepts thousands separators (`chr1:1,000-2,000`), a space after the
+  comma between windows, contig names with colons (`HLA-A*01:01:1-100`) and,
+  in braces as in samtools, any name (`{odd,name}:1-100`).
+- `--regions-file` with many windows: unindexed text, GenBank and `--pileup`
+  look up each row's windows by binary search (10,000 windows on a BED of
+  500,000 lines: 4.2 s to 0.06 s).
+
 ## [1.39.1] - 2026-12-23
 
 Fixes for results that were wrong without a message, and for crashes. Some

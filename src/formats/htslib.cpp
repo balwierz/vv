@@ -105,6 +105,23 @@ std::vector<std::string> parse_bam_tag_list(const std::string& spec,
 
 // ── BAM source ────────────────────────────────────────────────────────────────
 
+// The windows of cfg over the file's reference sequences, and an iterator over
+// the records that overlap any of them, each once (null when the file has
+// none of the contigs).
+static std::string window_iterator(sam_hdr_t* hdr, hts_idx_t* idx, const Config& cfg, const std::string& path,
+                                   hts_itr_multi_t** iter, std::vector<FileWindow>* windows) {
+    *windows = file_windows(cfg.windows, [&](const std::string& n) -> int64_t {
+        return bam_name2id(hdr, n.c_str());
+    }, path);
+    if (windows->empty()) return "";
+    std::vector<std::string> regs;
+    for (const FileWindow& w : *windows) regs.push_back(region_to_htslib(w));
+    std::vector<char*> regp;
+    for (std::string& r : regs) regp.push_back(r.data());
+    *iter = sam_itr_regarray(idx, hdr, regp.data(), (unsigned)regp.size());
+    return *iter ? "" : "'" + path + "': cannot build iterator for region '" + cfg.region + "'";
+}
+
 class BamSource : public TabularSource {
     std::string                           path_;
     std::shared_ptr<arrow::Schema>        schema_;
@@ -122,6 +139,7 @@ class BamSource : public TabularSource {
     // only the records overlapping the requested windows.
     mutable hts_idx_t* idx_  = nullptr;
     mutable hts_itr_t* iter_ = nullptr;
+    bool               region_mode_ = false;
 
     mutable std::vector<std::shared_ptr<arrow::RecordBatch>> batches_;
     mutable std::vector<int64_t>          batch_first_row_;
@@ -469,7 +487,7 @@ public:
         // coordinate-sorted file with an index (.bai / .csi / .crai). Without
         // this the flag was silently ignored and vv answered with the whole
         // file — including for a contig the file doesn't even have.
-        if (!cfg.region.empty()) {
+        if (!cfg.windows.empty()) {
             if (self->fmt_name_ == "SAM")
                 return "'" + path + "': -r needs an indexed BAM/CRAM; plain "
                        "SAM has no index (convert with `samtools view -b`)";
@@ -477,25 +495,11 @@ public:
             if (!self->idx_)
                 return "'" + path + "': -r needs an index (.bai/.csi/.crai); "
                        "build one with `samtools index`";
-            // cfg.region is canonical 0-based half-open; sam_itr_regarray reads
-            // region strings as 1-based inclusive, so convert at the boundary.
-            std::vector<Region> windows = parse_region_list(cfg.region);
-            resolve_region_chroms(windows,
-                [&](const std::string& nm) {
-                    return bam_name2id(self->hdr_, nm.c_str()) >= 0;
-                }, path);
-            std::vector<std::string> regs;
-            regs.reserve(windows.size());
-            for (const auto& w : windows) regs.push_back(region_to_htslib(w));
-            std::vector<const char*> regp;
-            regp.reserve(regs.size());
-            for (auto& r : regs) regp.push_back(r.c_str());
-            self->iter_ = sam_itr_regarray(self->idx_, self->hdr_,
-                                            const_cast<char**>(regp.data()),
-                                            (unsigned)regp.size());
-            if (!self->iter_)
-                return "'" + path + "': cannot build iterator for region '" +
-                       cfg.region + "'";
+            std::vector<FileWindow> windows;
+            if (auto e = window_iterator(self->hdr_, self->idx_, cfg, path, &self->iter_, &windows); !e.empty())
+                return e;
+            self->region_mode_ = true;
+            self->all_read_    = !self->iter_;   // no window on a contig the file has
         }
 
         auto st = self->advance();
@@ -514,7 +518,7 @@ public:
     void set_retain_all(bool b) override { retain_all_ = b; }
     bool evicted_any() const override { return evicted_any_; }
     int64_t chunk_bytes(int i) const override { return stream_chunk_bytes(batches_, i); }
-    bool region_applied() const override { return iter_ != nullptr; }
+    bool region_applied() const override { return region_mode_; }
     arrow::Status read_status() const override { return read_status_; }
     void ensure(int i) override {
         // advance()'s error used to be discarded here, so a truncated or
@@ -641,8 +645,8 @@ class BamPileupSource : public TabularSource {
     // `-r chr1:105-105` would otherwise spill the full span of any read
     // touching pos 105. Match `samtools mpileup`'s behaviour by filtering
     // emitted positions to the requested ranges.
-    struct RegionRange { int tid; hts_pos_t beg; hts_pos_t end; };
-    std::vector<RegionRange>                 regions_;
+    std::unordered_map<int, Spans>           regions_;      // by tid
+    bool                                     region_mode_ = false;
 
     // Streaming-source plumbing (same shape as BamSource / BcfSource).
     mutable std::vector<std::shared_ptr<arrow::RecordBatch>> batches_;
@@ -837,14 +841,9 @@ class BamPileupSource : public TabularSource {
             // returns every position covered by the iterator-fetched
             // reads, but only those whose pos falls inside a requested
             // range should be emitted.
-            if (!regions_.empty()) {
-                bool in_any = false;
-                for (const auto& r : regions_) {
-                    if (r.tid == tid && pos >= r.beg && pos < r.end) {
-                        in_any = true; break;
-                    }
-                }
-                if (!in_any) continue;
+            if (region_mode_) {
+                const auto it = regions_.find(tid);
+                if (it == regions_.end() || !it->second.overlaps(pos, (int64_t)pos + 1)) continue;
             }
             const char* ref = ref_for(tid);   // nullptr without -f
             const int depth = format_pileup_row(plp_arr, n_plp, bases_str, quals_str,
@@ -938,44 +937,17 @@ public:
         // Optional region query. Needs a coordinate-sorted file with an
         // index (.bai / .csi / .crai). We accept comma-separated regions
         // via the same `chrom:start-end[,…]` syntax tabix uses.
-        if (!cfg.region.empty()) {
+        if (!cfg.windows.empty()) {
             self->idx_ = vv_sam_index_load(self->fp_, path.c_str(), cfg.index_path);
             if (!self->idx_)
                 return "'" + path + "': --pileup -r needs an index (.bai/.csi/.crai)";
-            // cfg.region is canonical 0-based half-open; both sam_itr_regarray
-            // and the hts_parse_region filter below read region strings as
-            // 1-based inclusive, so convert each window at the boundary.
-            std::vector<Region> windows = parse_region_list(cfg.region);
-            resolve_region_chroms(windows,
-                [&](const std::string& n){ return bam_name2id(self->hdr_, n.c_str()) >= 0; },
-                path);
-            std::vector<std::string> regs;
-            for (const auto& w : windows) regs.push_back(region_to_htslib(w));
-            std::vector<const char*> regp;
-            regp.reserve(regs.size());
-            for (auto& r : regs) regp.push_back(r.c_str());
-            self->iter_ = sam_itr_regarray(self->idx_, self->hdr_,
-                                            const_cast<char**>(regp.data()),
-                                            (unsigned)regp.size());
-            if (!self->iter_)
-                return "'" + path + "': cannot build iterator for region '" +
-                       cfg.region + "'";
-
-            // Also resolve each region into a tid + half-open [beg, end)
-            // span for the per-position filter applied during pileup
-            // emission. hts_parse_region accepts `chrom`, `chrom:N`, and
-            // `chrom:beg-end` (beg/end 1-based inclusive, returned as
-            // 0-based half-open).
-            for (auto& r : regs) {
-                hts_pos_t beg = 0, end = 0;
-                int tid = -1;
-                const char* rest = hts_parse_region(
-                    r.c_str(), &tid, &beg, &end,
-                    (hts_name2id_f)bam_name2id, self->hdr_,
-                    HTS_PARSE_THOUSANDS_SEP);
-                if (rest && tid >= 0)
-                    self->regions_.push_back({tid, beg, end});
-            }
+            std::vector<FileWindow> windows;
+            if (auto e = window_iterator(self->hdr_, self->idx_, cfg, path, &self->iter_, &windows); !e.empty())
+                return e;
+            for (const FileWindow& w : windows) self->regions_[bam_name2id(self->hdr_, w.chrom.c_str())].add(w.start, w.end);
+            for (auto& [tid, spans] : self->regions_) spans.seal();
+            self->region_mode_ = true;
+            self->all_read_    = !self->iter_;   // no window on a contig the file has
         }
 
         self->plp_data_.fp   = self->fp_;
@@ -1028,7 +1000,7 @@ public:
     void set_retain_all(bool b) override { retain_all_ = b; }
     bool evicted_any() const override { return evicted_any_; }
     int64_t chunk_bytes(int i) const override { return stream_chunk_bytes(batches_, i); }
-    bool region_applied() const override { return iter_ != nullptr; }
+    bool region_applied() const override { return region_mode_; }
     void ensure(int i) override {
         while (!all_read_ && (int)batches_.size() <= i)
             (void)advance();
@@ -1083,6 +1055,7 @@ class BcfSource : public TabularSource {
     mutable hts_idx_t*               idx_       = nullptr;
     mutable std::vector<hts_itr_t*>  iters_;
     mutable size_t                   cur_iter_  = 0;
+    std::vector<FileWindow>          windows_;             // one per iterator
     bool                              region_mode_ = false;
 
     mutable std::vector<std::shared_ptr<arrow::RecordBatch>> batches_;
@@ -1114,7 +1087,10 @@ class BcfSource : public TabularSource {
             if (!region_mode_) return bcf_read(fp_, hdr_, rec_);
             while (cur_iter_ < iters_.size()) {
                 int r = bcf_itr_next(fp_, iters_[cur_iter_], rec_);
-                if (r >= 0) return 0;
+                if (r >= 0) {
+                    if (iters_[cur_iter_]->curr_beg < windows_[cur_iter_].seen_end) continue;
+                    return 0;
+                }
                 if (r < -1) return r;   // genuine read error — propagate (a
                                         // truncated/corrupt file, not iter EOF)
                 ++cur_iter_;            // r == -1: this iterator done; next one
@@ -1294,23 +1270,19 @@ public:
         }
 
         // ── Range mode: load .csi/.tbi index and build per-window iterators ─
-        if (!cfg.region.empty()) {
+        if (!cfg.windows.empty()) {
             self->idx_ = vv_bcf_index_load(path.c_str(), cfg.index_path);
             if (!self->idx_)
                 return "No BCF index for '" + path + "' (try: "
                        "`bcftools index '" + path + "'`)";
-            // cfg.region is canonical 0-based half-open; bcf_itr_querys reads
-            // its string argument as 1-based inclusive, so convert per window.
-            std::vector<Region> windows = parse_region_list(cfg.region);
-            resolve_region_chroms(windows,
-                [&](const std::string& n){ return bcf_hdr_name2id(self->hdr_, n.c_str()) >= 0; },
-                path);
-            for (const auto& r : windows) {
-                std::string rstr = region_to_htslib(r);
-                hts_itr_t* it =
-                    bcf_itr_querys(self->idx_, self->hdr_, rstr.c_str());
-                if (!it)
-                    return "Cannot query region '" + rstr + "' in '" + path + "'";
+            self->windows_ = file_windows(cfg.windows, [&](const std::string& n) -> int64_t {
+                return bcf_hdr_name2id(self->hdr_, n.c_str());
+            }, path);
+            for (const FileWindow& w : self->windows_) {
+                hts_itr_t* it = bcf_itr_queryi(self->idx_, bcf_hdr_name2id(self->hdr_, w.chrom.c_str()),
+                                               w.start == INT64_MIN ? 0 : w.start,
+                                               w.end == INT64_MAX ? HTS_POS_MAX : (hts_pos_t)w.end);
+                if (!it) return "Cannot query region '" + region_to_htslib(w) + "' in '" + path + "'";
                 self->iters_.push_back(it);
             }
             self->region_mode_ = true;
@@ -1665,9 +1637,9 @@ std::string open_faidx_source(const std::string& path, const Config& cfg,
         return "-r on a FASTA needs its .fai index (run `samtools faidx " + path + "`)";
     std::unique_ptr<faidx_t, void (*)(faidx_t*)> guard(fai, fai_destroy);
 
-    std::vector<Region> windows = parse_region_list(cfg.region, cfg.coords_one_based);
-    resolve_region_chroms(windows, [&](const std::string& n) {
-        return faidx_has_seq(fai, n.c_str()) != 0;
+    // One row per window, as asked.
+    const std::vector<Region> windows = resolve_windows(cfg.windows, [&](const std::string& n) -> int64_t {
+        return faidx_has_seq(fai, n.c_str()) ? 0 : -1;
     }, path);
 
     arrow::StringBuilder name_b, seq_b;
@@ -2549,7 +2521,7 @@ bool read_index_stats(const std::string& path, IndexStats* out, const std::strin
 // or when --contigs is combined with a flag that operates on the file's data.
 std::string build_contigs(const Config& cfg,
                           std::unique_ptr<TabularSource>* out) {
-    if (!cfg.region.empty())
+    if (!cfg.windows.empty())
         return "--contigs lists a file's reference sequences; it does not take a "
                "region (-r)";
     if (cfg.pileup || cfg.decode_pileup || !cfg.bam_tags.empty() ||
@@ -2638,7 +2610,7 @@ std::string build_seq_stats(const Config& cfg, std::unique_ptr<TabularSource>* o
     if (!fastq && !fasta)
         return "--seq-stats summarises a FASTA / FASTQ file (.fa .fasta .fna .faa .ffn .frn "
                ".fq .fastq, plus .gz / .zst / .bz2 / .xz)";
-    if (!cfg.region.empty() || !cfg.filter_expr.empty())
+    if (!cfg.windows.empty() || !cfg.filter_expr.empty())
         return "--seq-stats summarises every record; it does not take -r or --filter";
 
     FastxIn in;

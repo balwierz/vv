@@ -572,7 +572,8 @@ run_case lociss_table_hides     --no-interactive --no-index --color=never "$DATA
 run_case lociss_region_basic    --tsv --no-header -r chr1:600-1100 "$DATA/tiny.lociss"
 run_case lociss_region_multi    --tsv --no-header -r 'chr1:600-1100,chr2:0-1000' "$DATA/tiny.lociss"
 run_case lociss_region_open     --tsv --no-header --window chr2: "$DATA/tiny.lociss"
-EMPTY=$("$VV" --tsv --no-header -r chr3:0-100 "$DATA/tiny.lociss" 2>&1)
+EMPTY=$("$VV" --tsv --no-header -r chr3:0-100 "$DATA/tiny.lociss" 2>/dev/null)
+assert_contains "region_absent_contig_noted" "$("$VV" --count -r chr3:0-100 "$DATA/tiny.lociss" 2>&1)" "no contig 'chr3' in the file"
 if [ -z "$EMPTY" ]; then
     PASS=$((PASS + 1)); echo "  ok    lociss_region_empty"
 else
@@ -737,11 +738,10 @@ PQ_REG_OV=$("$VV" --tsv --no-header -r chr1:1000-2500 --region-cols Chr,Start,En
 assert_eq_file_inline "parquet_region_cols_override_two_rows" "$PQ_REG_OV" "2"
 # Two windows overlapping the same row group: the second reuses the first's
 # decoded row group (the region row-group cache) rather than re-decoding it.
-# Each window is applied independently, so the row at chr1:1100-1200 (matched by
-# both windows) appears twice — 4 rows in all — and the cache must not change that.
+# The row at chr1:1100-1200, matched by both windows, comes once: 3 rows in all.
 PQ_REG_2W=$("$VV" --tsv --no-header -r 'chr1:1000-2500,chr1:100-1500' \
     --region-cols Chr,Start,End "$DATA/tiny.parquet" | wc -l | tr -d ' ')
-assert_eq_file_inline "parquet_region_two_windows_same_rowgroup" "$PQ_REG_2W" "4"
+assert_eq_file_inline "parquet_region_two_windows_same_rowgroup" "$PQ_REG_2W" "3"
 PQ_REG_BAD=$("$VV" -r chr1:0-100 --region-cols NoSuch,Start,End "$DATA/tiny.parquet" 2>&1 || true)
 assert_contains "parquet_region_cols_unknown_errors" "$PQ_REG_BAD" "not found"
 # Region predicate must handle compact integer coordinate types, not just

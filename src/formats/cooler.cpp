@@ -290,9 +290,15 @@ struct Cooler {
     }
 
     // Bin-id ranges [lo, hi) overlapping the region windows, in window order.
-    std::vector<std::pair<int64_t, int64_t>> region_bins(const std::vector<Region>& ws) const {
+    // The bins the windows overlap, as ascending ranges without overlaps.
+    std::vector<std::pair<int64_t, int64_t>> region_bins(const std::vector<Region>& asked,
+                                                         const std::string& path) const {
+        const auto ws = file_windows(asked, [&](const std::string& n) -> int64_t {
+            const auto it = std::find(chroms.begin(), chroms.end(), n);
+            return it == chroms.end() ? -1 : it - chroms.begin();
+        }, path);
         std::vector<std::pair<int64_t, int64_t>> out;
-        for (const Region& w : ws) {
+        for (const FileWindow& w : ws) {
             const auto it = std::find(chroms.begin(), chroms.end(), w.chrom);
             if (it == chroms.end()) continue;
             const size_t c = (size_t)(it - chroms.begin());
@@ -305,6 +311,8 @@ struct Cooler {
                                              [&](int64_t e) { return e <= ws_; }) - bin_end.begin();
             int64_t b = std::partition_point(bin_start.begin() + a, bin_start.begin() + hi,
                                              [&](int64_t s) { return s < we_; }) - bin_start.begin();
+            // Two windows can meet in one bin.
+            if (!out.empty()) a = std::max(a, out.back().second);
             if (a < b) out.emplace_back(a, b);
         }
         return out;
@@ -383,9 +391,9 @@ protected:
         return bp_label(c_->binsize) + " bins";
     }
 public:
-    CoolerTab(std::string path, std::string label, std::shared_ptr<Cooler> c, const std::string& region)
+    CoolerTab(std::string path, std::string label, std::shared_ptr<Cooler> c, const std::vector<Region>& region)
         : path_(std::move(path)), label_(std::move(label)), c_(std::move(c)) {
-        if (!region.empty()) { windows_ = parse_region_list(region); region_ = true; }
+        if (!region.empty()) { windows_ = region; region_ = true; }
     }
     const std::string& path() const override { return path_; }
     std::string tab_label() const override { return label_; }
@@ -412,18 +420,14 @@ class BinsSource : public CoolerTab {
                 self->status_ = arrow::Status::IOError(e);
                 return;
             }
-            auto ws = windows_;
-            resolve_region_chroms(ws, [&](const std::string& n) {
-                return std::find(c_->chroms.begin(), c_->chroms.end(), n) != c_->chroms.end();
-            }, path_);
-            self->ranges_ = c_->region_bins(ws);
+            self->ranges_ = c_->region_bins(windows_, path_);
         } else if (c_->nbins() > 0) {
             self->ranges_ = {{0, c_->nbins()}};
         }
         for (const auto& r : ranges_) { self->range_first_.push_back(rows_); self->rows_ += r.second - r.first; }
     }
 public:
-    BinsSource(std::string path, std::string label, std::shared_ptr<Cooler> c, const std::string& region)
+    BinsSource(std::string path, std::string label, std::shared_ptr<Cooler> c, const std::vector<Region>& region)
         : CoolerTab(std::move(path), std::move(label), std::move(c), region) {
         arrow::FieldVector f{arrow::field("chrom", arrow::dictionary(arrow::int32(), arrow::utf8())),
                              arrow::field("start", arrow::int64()), arrow::field("end", arrow::int64())};
@@ -534,8 +538,9 @@ class PixelsSource : public CoolerTab {
     bool count_float_ = false, balanced_ = false;
 
     bool in_region(int64_t b) const {
-        for (const auto& r : bin_ranges_) if (b >= r.first && b < r.second) return true;
-        return false;
+        const auto it = std::partition_point(bin_ranges_.begin(), bin_ranges_.end(),
+                                             [&](const auto& r) { return r.second <= b; });
+        return it != bin_ranges_.end() && it->first <= b;
     }
     void init() const {
         if (init_) return;
@@ -553,11 +558,7 @@ class PixelsSource : public CoolerTab {
             return;
         }
         if (const std::string& e = c_->load_bins(); !e.empty()) { self->status_ = arrow::Status::IOError(e); return; }
-        auto ws = windows_;
-        resolve_region_chroms(ws, [&](const std::string& n) {
-            return std::find(c_->chroms.begin(), c_->chroms.end(), n) != c_->chroms.end();
-        }, path_);
-        self->bin_ranges_ = c_->region_bins(ws);
+        self->bin_ranges_ = c_->region_bins(windows_, path_);
         const int64_t nb = c_->nbins();
         std::vector<int64_t> off;   // nbins + 1, sized like the bins already read
         if (len_1d(*c_->file, pix("indexes/bin1_offset")) == nb + 1) {
@@ -599,7 +600,7 @@ class PixelsSource : public CoolerTab {
         }
     }
 public:
-    PixelsSource(std::string path, std::string label, std::shared_ptr<Cooler> c, const std::string& region,
+    PixelsSource(std::string path, std::string label, std::shared_ptr<Cooler> c, const std::vector<Region>& region,
                  std::string pix_root = "")
         : CoolerTab(std::move(path), std::move(label), std::move(c), region),
           pix_root_(pix_root.empty() ? c_->root : std::move(pix_root)) {
@@ -725,7 +726,7 @@ class ScoolPixelsSource : public TabularSource {
     std::string path_;
     std::shared_ptr<Cooler> c_;
     std::vector<std::string> cells_;
-    std::string region_;
+    std::vector<Region> region_;
     std::shared_ptr<arrow::Schema> schema_;
     std::shared_ptr<arrow::Array> cell_dict_;
     mutable std::vector<std::unique_ptr<PixelsSource>> children_;
@@ -765,7 +766,7 @@ class ScoolPixelsSource : public TabularSource {
     }
 public:
     ScoolPixelsSource(std::string path, std::shared_ptr<Cooler> c, std::vector<std::string> cells,
-                      std::string region)
+                      std::vector<Region> region)
         : path_(std::move(path)), c_(std::move(c)), cells_(std::move(cells)), region_(std::move(region)),
           children_(cells_.size()) {
         arrow::StringBuilder b;
@@ -987,7 +988,7 @@ static std::string open_cooler_unlocked(const std::string& path, const Config& c
                                                            arrow::field("pixels", arrow::int64()),
                                                            arrow::field("sum", arrow::int64())}),
                                             {na, int64_array(nnz), int64_array(sum, &has_sum)});
-        const std::string region = cfg.region;
+        const std::vector<Region> region = cfg.windows;
         auto siblings = [path, c, names, region, chroms = sm.chroms, cells_tbl]() {
             std::vector<std::unique_ptr<TabularSource>> v;
             v.push_back(std::make_unique<CoolerSummarySource>(chroms, path, "Format: Cooler chromosomes", "chroms",
@@ -1031,7 +1032,7 @@ static std::string open_cooler_unlocked(const std::string& path, const Config& c
         if (auto e = c->load(); !e.empty()) return "'" + path + "': " + e;
     Summary sm;
     build_summary(path, cs, mcool, &sm);
-    const std::string region = cfg.region;
+    const std::vector<Region> region = cfg.windows;
     auto siblings = [path, cs, mcool, region, chroms = sm.chroms]() {
         std::vector<std::unique_ptr<TabularSource>> v;
         v.push_back(std::make_unique<CoolerSummarySource>(chroms, path, "Format: Cooler chromosomes", "chroms",

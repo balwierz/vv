@@ -34,10 +34,25 @@ enum class ColorMode { Auto, Always, Never };
 // row 0 against the types inferred from the rows below it (see DelimitedSource).
 enum class HeaderMode { Auto, On, Off };
 
+// One genomic window: 0-based half-open, INT64_MIN / INT64_MAX for an open
+// bound. `whole` is the text it was written as when that could itself be a
+// contig's name ("HLA-A*01:01" is also "contig HLA-A*01, position 1"); a file
+// with a contig of that name and none called `chrom` is asked for all of it.
+struct Region {
+    std::string chrom;
+    int64_t     start = INT64_MIN;
+    int64_t     end   = INT64_MAX;
+    std::string whole = {};
+};
+
 struct Config {
     std::string path;                    // first positional (back-compat)
     std::vector<std::string> paths;      // every positional (multi-file TUI)
-    std::string region;                  // -r: tabix region(s), e.g. "chr1:1000-2000"
+    std::string region;                  // -r as text, e.g. "chr1:1000-2000": for
+                                         // provenance and the command line
+    std::vector<Region> windows;         // the windows of -r, --regions-file and
+                                         // --slop (apply_region_modifiers): what the
+                                         // readers use
     std::string index_path;              // --index: the input's index when it is not
                                          // beside it (.bai / .crai / .csi / .tbi)
     std::vector<std::string> references; // "reference =" lines of the config file:
@@ -618,12 +633,18 @@ std::string open_json_records(std::shared_ptr<arrow::io::InputStream> in,
                               const std::string& label,
                               std::unique_ptr<TabularSource>* out);
 
-// Canonicalise region inputs in `cfg` *before* open_source(): folds --coords
-// (NCBI↔UCSC), --regions-file, and --slop into cfg.region as a UCSC 0-based
-// half-open comma list and clears cfg.coords_one_based, so downstream readers
-// are coordinate-agnostic. A frontend offering region queries calls this once
-// before open_source(). Returns "" on success or a human-readable error.
+// Read the region inputs of `cfg` *before* open_source(): -r with --coords
+// (NCBI / UCSC), --regions-file and --slop become cfg.windows, 0-based
+// half-open; cfg.region is rewritten to match and cfg.coords_one_based
+// cleared. A frontend offering region queries calls this once before
+// open_source(). Returns "" on success or a human-readable error.
 std::string apply_region_modifiers(Config& cfg);
+// What a -r query on `path` had to say since the last call: contigs the file
+// does not have, or that it was asked under the other naming (chr1 / 1). "" if
+// nothing. The same goes to stderr, unless region_notes_on_stderr(false)
+// (the terminal viewer, whose screen it would break).
+std::string take_region_note(const std::string& path);
+void region_notes_on_stderr(bool on);
 
 // `--types` spec "COL:TYPE[,COL:TYPE…]" appended to `out` as (column, type),
 // TYPE normalised to string / int / float (also str, text, integer, int64,

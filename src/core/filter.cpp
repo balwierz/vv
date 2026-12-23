@@ -1456,11 +1456,6 @@ std::shared_ptr<arrow::Table> project_to_requested(
     return arrow::Table::Make(arrow::schema(fields), cols, tbl->num_rows());
 }
 
-// Apply --regions-file (read BED chrom/start/end, append to cfg.region) and
-// --slop N (pad every window by N bp on each side). Mutates `cfg` to reflect
-// the effective region list in cfg.region. Returns "" on success.
-// Declared in vvcore.hpp (external linkage) so GUI frontends can offer region
-// queries; parse_region_list / Region stay internal to this TU.
 // The windows of a --regions-file: BED lines, their first three fields
 // separated by tabs or, in a line without one, spaces. Always 0-based
 // half-open. `#`, track, browser and blank lines are skipped.
@@ -1498,50 +1493,23 @@ static std::string read_regions_file(const std::string& path, std::vector<Region
             return where + "expected a chromosome, a start and an end";
         if (r.end < r.start) return where + "the end is before the start";
         r.chrom = std::string(f[0]);
-        // The windows are handed on as one comma-separated text.
-        if (r.chrom.find(',') != std::string::npos)
-            return where + "a chromosome name with a comma is not supported";
         out->push_back(std::move(r));
     }
     return "";
 }
 
+// Fill cfg.windows from -r, --regions-file and --slop, and bring cfg.region,
+// their text, into line: 0-based half-open, whatever --coords said (a
+// --regions-file is BED, so never affected by it).
 std::string apply_region_modifiers(Config& cfg) {
-    // Reject a malformed -r / --region up front. parse_region_list silently
-    // drops a token it can't parse, which would turn an invalid region (e.g.
-    // "chr1:-5-10" or "chr1:5x") into a whole-file query — surface it instead.
-    if (!cfg.region.empty()) {
-        size_t pos = 0;
-        while (pos <= cfg.region.size()) {
-            size_t comma = cfg.region.find(',', pos);
-            std::string tok = cfg.region.substr(
-                pos, comma == std::string::npos ? std::string::npos : comma - pos);
-            if (!tok.empty()) {
-                Region r{};
-                if (!parse_region_one(tok, &r, cfg.coords_one_based))
-                    return "Invalid region '" + tok +
-                           "' (expected chrom[:start[-end]])";
-                if (r.end != INT64_MAX && r.end < r.start)
-                    return "Invalid region '" + tok + "': the end is before the start";
-            }
-            if (comma == std::string::npos) break;
-            pos = comma + 1;
-        }
-    }
-
-    // Canonicalise to UCSC (0-based half-open). --coords NCBI applies only to
-    // -r / --region inputs; --regions-file entries are always BED (UCSC) per
-    // the spec. After this, cfg.region is guaranteed UCSC convention and
-    // downstream call sites can ignore cfg.coords_one_based.
-    if (cfg.coords_one_based) cfg.coords_ncbi_given = true;
-    cfg.no_windows = false;
-    if (cfg.region.empty() && cfg.regions_file.empty()) {
-        cfg.coords_one_based = false;
-        return "";
-    }
-    std::vector<Region> regs = parse_region_list(cfg.region, cfg.coords_one_based);
-    const bool rewrite = cfg.coords_one_based || cfg.slop != 0 || !cfg.regions_file.empty();
+    const bool one_based = cfg.coords_one_based;
+    if (one_based) cfg.coords_ncbi_given = true;
     cfg.coords_one_based = false;
+    cfg.no_windows = false;
+    cfg.windows.clear();
+    if (cfg.region.empty() && cfg.regions_file.empty()) return "";
+    std::vector<Region> regs;
+    if (auto e = parse_region_list(cfg.region, one_based, &regs); !e.empty()) return e;
     if (!cfg.regions_file.empty())
         if (auto e = read_regions_file(cfg.regions_file, &regs); !e.empty()) return e;
 
@@ -1553,23 +1521,15 @@ std::string apply_region_modifiers(Config& cfg) {
                 r.end = r.end > INT64_MAX - 1 - std::max<int64_t>(0, cfg.slop) ? INT64_MAX - 1 : r.end + cfg.slop;
         }
 
-    // A window of no bases holds nothing. htslib would read "chr1:1-0" as
-    // everything from the first base on.
+    // A window of no bases holds nothing.
     const size_t before = regs.size();
     regs.erase(std::remove_if(regs.begin(), regs.end(), [](const Region& r) {
         return r.end != INT64_MAX && r.end <= std::max<int64_t>(0, r.start);
     }), regs.end());
     cfg.no_windows = regs.empty();
-    if (!rewrite && regs.size() == before) return "";
-    std::string acc;
-    for (const auto& r : regs) {
-        if (!acc.empty()) acc += ",";
-        acc += r.chrom + ":";
-        if (r.start != INT64_MIN) acc += std::to_string(r.start);
-        acc += "-";
-        if (r.end != INT64_MAX) acc += std::to_string(r.end);
-    }
-    cfg.region = acc;
+    if (one_based || cfg.slop != 0 || !cfg.regions_file.empty() || regs.size() != before)
+        cfg.region = region_list_text(regs);
+    cfg.windows = std::move(regs);
     return "";
 }
 

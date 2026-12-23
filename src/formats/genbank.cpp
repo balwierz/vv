@@ -309,8 +309,11 @@ std::optional<std::string> opt(const std::string& s) {
 
 struct Tables { std::shared_ptr<arrow::Table> features, records, sequences; int64_t n_features = 0; };
 
-Tables build(const std::vector<Record>& recs, const std::vector<Region>& windows) {
+Tables build(const std::vector<Record>& recs, bool region, const std::vector<FileWindow>& windows) {
     Tables t;
+    std::map<std::string, Spans> spans;          // by the name asked for: id, accession or locus
+    for (const FileWindow& w : windows) spans[w.chrom].add(w.start, w.end);
+    for (auto& [name, s] : spans) s.seal();
     // features: fixed columns, then one per qualifier key in order of first use.
     static const std::set<std::string> fixed{"record", "type", "start", "end", "strand", "location"};
     std::vector<std::string> keys;
@@ -323,17 +326,17 @@ Tables build(const std::vector<Record>& recs, const std::vector<Region>& windows
     std::vector<int64_t> start, end;
     std::vector<std::vector<std::optional<std::string>>> q(keys.size());
     for (const Record& r : recs) {
+        std::vector<const Spans*> mine;
+        for (const std::string& n : {std::string(r.id()), std::string(r.accession), std::string(r.locus)})
+            if (const auto it = spans.find(n); it != spans.end()) mine.push_back(&it->second);
+        if (region && mine.empty()) continue;
         for (const Feature& f : r.features) {
             int64_t s, e;
             char st;
             location_span(f.location, &s, &e, &st);
-            if (!windows.empty()) {
-                bool keep = false;
-                for (const Region& w : windows)
-                    keep = keep || ((w.chrom == r.id() || w.chrom == r.accession || w.chrom == r.locus) &&
-                                    s >= 0 && s < w.end && e > w.start);
-                if (!keep) continue;
-            }
+            if (region && (s < 0 || std::none_of(mine.begin(), mine.end(),
+                                                 [&](const Spans* w) { return w->overlaps(s, e); })))
+                continue;
             rec.push_back(r.id());
             type.push_back(f.type);
             start.push_back(s);
@@ -427,16 +430,12 @@ std::string open_genbank_source(const std::string& path, const Config& cfg, std:
     const bool embl = fends_ci(base, ".embl");
     std::vector<Record> recs;
     if (auto e = parse(path, embl, &recs); !e.empty()) return e;
-    std::vector<Region> windows;
-    if (!cfg.region.empty()) {
-        windows = parse_region_list(cfg.region);
-        resolve_region_chroms(windows, [&](const std::string& n) {
-            for (const Record& r : recs)
-                if (n == r.id() || n == r.accession || n == r.locus) return true;
-            return false;
-        }, path);
-    }
-    Tables t = build(recs, windows);
+    const std::vector<FileWindow> windows = file_windows(cfg.windows, [&](const std::string& n) -> int64_t {
+        for (size_t k = 0; k < recs.size(); ++k)
+            if (n == recs[k].id() || n == recs[k].accession || n == recs[k].locus) return (int64_t)k;
+        return -1;
+    }, path);
+    Tables t = build(recs, !cfg.windows.empty(), windows);
     const std::string fmt = embl ? "EMBL" : "GenBank";
     const std::string counts = std::to_string(recs.size()) + (recs.size() == 1 ? " record" : " records");
     auto tabs = std::make_shared<std::vector<Tab>>();
@@ -445,6 +444,6 @@ std::string open_genbank_source(const std::string& path, const Config& cfg, std:
                      "location as in the file"});
     tabs->push_back({t.records, "records", "Format: " + fmt + " records  |  " + counts});
     if (t.sequences) tabs->push_back({t.sequences, "sequences", "Format: " + fmt + " sequences"});
-    *out = std::make_unique<FlatFileSource>(tabs, 0, path, !cfg.region.empty());
+    *out = std::make_unique<FlatFileSource>(tabs, 0, path, !cfg.windows.empty());
     return "";
 }

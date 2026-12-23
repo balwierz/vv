@@ -3297,6 +3297,7 @@ private:
             copy_status_ = (r.empty() ? std::string("whole file")
                             : "region " + r + (base_cfg_.coords_ncbi_given ? " (NCBI)" : "")) +
                            (n >= 0 ? ": " + digits_with_sep(std::to_string(n)) + " rows" : std::string());
+            if (const std::string note = take_region_note(e.path); !note.empty()) copy_status_ += "; " + note;
             return false;
         }
 
@@ -5899,6 +5900,7 @@ bool run_table_viewer(std::vector<std::unique_ptr<TabularSource>> srcs, const Co
     {
         TuiSession session;
         if (session.open()) {
+            region_notes_on_stderr(false);
             // `t` on a JSON file's tab: that file's tree view, in the
             // same session; `t` there on the whole document comes back.
             std::map<std::string, std::unique_ptr<JsonTreeView>> trees;

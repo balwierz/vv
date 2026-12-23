@@ -109,6 +109,7 @@ extern "C" {
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <zlib.h>
 #include <list>
 #include <map>
@@ -726,6 +727,7 @@ std::string chrom_alias(const std::string& n);
 // Resolve a queried chromosome to the file's naming: `chrom` if the file has it,
 // else its human/mouse alias if the file has that (noting the swap once), else
 // `chrom` unchanged (so an actually-missing contig still errors/empties as before).
+void region_note(const std::string& path, const std::string& text);   // see take_region_note
 template <typename HavePred>
 static std::string resolve_chrom(const std::string& chrom, HavePred have,
                                  const std::string& path, bool& noted) {
@@ -733,9 +735,8 @@ static std::string resolve_chrom(const std::string& chrom, HavePred have,
     std::string alt = chrom_alias(chrom);
     if (!alt.empty() && have(alt)) {
         if (!noted) {
-            std::fprintf(stderr, "vv: %s: region chromosome '%s' not found; using "
-                         "'%s' (UCSC/Ensembl naming)\n",
-                         path.c_str(), chrom.c_str(), alt.c_str());
+            region_note(path, "region chromosome '" + chrom + "' not found; using '" + alt +
+                                  "' (UCSC/Ensembl naming)");
             noted = true;
         }
         return alt;
@@ -820,33 +821,59 @@ std::vector<std::string> strip_tsv_csv_preamble(
 
 // ── Region parsing ───────────────────────────────────────────────────────────
 //
-// Parse one "chrom:start-end" element (BED-style 0-based half-open). Open
-// ends are accepted: "chr1:" → whole chrom, "chr1:78-" → 78 to end,
-// "chr1:-99" → start to 99. Returns false on a syntactically bad spec.
-struct Region {
+// Append the windows of a -r list, "chrom[:start[-end]][,…]", to *out as
+// 0-based half-open (region.cpp has the grammar). `one_based`: the positions
+// are 1-based inclusive (--coords NCBI). "" or an error naming the window.
+std::string parse_region_list(const std::string& spec, bool one_based, std::vector<Region>* out);
+// The list as -r text, 0-based half-open.
+std::string region_list_text(const std::vector<Region>& windows);
+
+// The contig lookup of the two functions below: a file's contig → its place
+// among the file's contigs, or -1 for one the file does not have.
+using ContigRank = std::function<int64_t(const std::string&)>;
+
+// A window over a file's contig. The windows file_windows() returns do not
+// overlap, but a row can reach into two of them; it is returned for the first.
+// In ascending order that is the case exactly when the row starts at or after
+// the end of the window before, `seen_end`.
+struct FileWindow {
     std::string chrom;
-    int64_t     start;   // INT64_MIN means open lower bound
-    int64_t     end;     // INT64_MAX means open upper bound
+    int64_t     start    = INT64_MIN;
+    int64_t     end      = INT64_MAX;
+    int64_t     seen_end = INT64_MIN;     // of the window before on this contig
 };
 
-bool parse_region_one(const std::string& s, Region* out,
-                       bool one_based = false);
+// The windows asked for as windows over the file's contigs: names resolved
+// (UCSC / Ensembl aliases, contig names that hold a colon), contigs the file
+// lacks noted on stderr and dropped, the rest in the order of the file's
+// contigs, then by position, with overlapping ones joined.
+std::vector<FileWindow> file_windows(const std::vector<Region>& asked, const ContigRank& rank,
+                                     const std::string& path);
+// The windows as asked, one for one, with their names resolved: for the
+// outputs with something per window (FASTA -r, --bins). One the file lacks
+// keeps its name.
+std::vector<Region> resolve_windows(const std::vector<Region>& asked, const ContigRank& rank,
+                                    const std::string& path);
+// "no contig 'x' in the file" as a region_note, once per file and contig.
+void note_absent_contigs(const std::vector<std::string>& names, const std::string& path);
 
-std::vector<Region> parse_region_list(const std::string& spec,
-                                       bool one_based = false);
+// Positions of one contig: windows that are added in any order, then seal()ed
+// into a sorted list without overlaps to ask with a binary search.
+class Spans {
+    std::vector<std::pair<int64_t, int64_t>> v_;
+public:
+    void add(int64_t start, int64_t end) { v_.emplace_back(start, end); }
+    void seal();
+    const std::vector<std::pair<int64_t, int64_t>>& list() const { return v_; }
+    bool overlaps(int64_t beg, int64_t end) const {
+        const auto it = std::partition_point(v_.begin(), v_.end(), [&](const auto& w) { return w.second <= beg; });
+        return it != v_.end() && it->first < end;
+    }
+};
 
-std::string region_to_htslib(const Region& r);
-
-std::string regions_to_htslib(const std::string& canonical);
-
-// Rewrite each region window's chromosome in place via resolve_chrom() (defined
-// earlier, before TabixInputStream, so the string-based tabix path can reuse it).
-template <typename HavePred>
-static void resolve_region_chroms(std::vector<Region>& ws, HavePred have,
-                                  const std::string& path) {
-    bool noted = false;
-    for (auto& w : ws) w.chrom = resolve_chrom(w.chrom, have, path, noted);
-}
+// htslib's text for a window: 1-based inclusive, the name in braces when it
+// holds a colon or comma.
+std::string region_to_htslib(const FileWindow& w);
 
 bool tabix_index_exists(const std::string& path);
 // True when `schema` has the chromosome / start / end columns a Parquet
@@ -1199,7 +1226,7 @@ struct DelimitedHints {
     // --types: (column, string|int|float); plain CSV / TSV only.
     std::vector<std::pair<std::string, std::string>> col_types;
 };
-std::string open_delimited_source(const std::string& path, DelimKind kind, const std::string& region,
+std::string open_delimited_source(const std::string& path, DelimKind kind, const std::vector<Region>& region,
                                   std::unique_ptr<TabularSource>* out, char delim_override = 0,
                                   HeaderMode header_mode = HeaderMode::Auto,
                                   TsvDialect dialect = TsvDialect::None,
@@ -1208,7 +1235,7 @@ std::string open_delimited_source(const std::string& path, DelimKind kind, const
 
 std::string open_delimited_stream(std::shared_ptr<arrow::io::InputStream> input,
                                   const std::string& path_label, DelimKind kind, bool is_gz,
-                                  const std::string& region, std::unique_ptr<TabularSource>* out,
+                                  const std::vector<Region>& region, std::unique_ptr<TabularSource>* out,
                                   char delim_override = 0, HeaderMode header_mode = HeaderMode::Auto,
                                   DelimitedHints hints = {});
 

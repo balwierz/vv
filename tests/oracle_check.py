@@ -76,7 +76,7 @@ def quotes_are_text_in_genomic_formats(rng):
         "q.paf": ("", lambda i: [q(), "100", "0", "9", "+", "t%d" % i, "100", "0", "9", "9", "9", "60"], 0),
         "q.pileup": ("", lambda i: ["chr1", str(i + 1), "A", "8", "........", q()], 5),
         "q.pairs": ("## pairs format v1.0\n#columns: readID chr1 pos1 chr2 pos2 strand1 strand2\n",
-                    lambda i: [q(), "chr1", str(i + 1), "chr2", str(i + 7), "+", "-"], 0),
+                    lambda i: ["r" + q(), "chr1", str(i + 1), "chr2", str(i + 7), "+", "-"], 0),
     }
     for name, (head, make, col) in files.items():
         recs = [make(i) for i in range(n)]
@@ -626,6 +626,107 @@ def windows_from_a_file(rng):
             rc, out, err = ask(text, z)
             assert rc == 1 and not out and "line %d:" % line in err, (text, rc, err)
     assert run("-r", "chr2:9-5", path("r.bed"))[0] == 1, "-r with its end before its start"
+
+
+def some_windows(rng, contigs):
+    """A -r list and what it means: windows that overlap, touch, hold each
+    other or lie apart, on contigs the file has and one it lacks."""
+    w = []
+    for _ in range(rng.randint(2, 7)):
+        a = rng.randint(0, 5000)
+        w.append((rng.choice(contigs), a, a + rng.choice((1, 30, 700, 4000))))
+    if rng.random() < 0.3:
+        w.append((rng.choice(contigs), None, None))
+    w.append(("nowhere", 1, 9))
+    rng.shuffle(w)
+
+    def text(c, a, b):
+        num = (lambda v: "{:,}".format(v)) if rng.random() < 0.3 else str
+        c = "{%s}" % c if "," in c or rng.random() < 0.2 else c
+        return c if a is None else "%s:%s-%s" % (c, num(a), num(b))
+    return ("," if rng.random() < 0.5 else ", ").join(text(*x) for x in w), w
+
+
+def in_windows(w, contig, start, end):
+    return any(c == contig and (a is None or (start < b and end > a)) for c, a, b in w)
+
+
+@case(needs=("bgzip", "tabix", "pyarrow"))
+def a_row_once_in_every_format(rng):
+    """Any list of windows gives each overlapping row once, in the file's
+    order, from the text, tabix, Parquet and pileup readers alike."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    contigs = ["chr1", "chr2", "HLA-A*01:01:01:01", "odd,name"]
+    recs = []
+    for c in contigs:
+        at = sorted(rng.randint(0, 9000) for _ in range(400))
+        recs += [(c, a, a + rng.choice((1, 5, 60, 2500))) for a in at]
+    lines = ["%s\t%d\t%d\tr%d\n" % (*r, i) for i, r in enumerate(recs)]
+    with open(path("o.bed"), "w") as f:
+        f.writelines(lines)
+    with open(path("o.bed.gz"), "wb") as f:
+        subprocess.run(["bgzip", "-c", path("o.bed")], check=True, stdout=f)
+    subprocess.run(["tabix", "-f", "-p", "bed", path("o.bed.gz")], check=True)
+    pq.write_table(pa.table({"chrom": [r[0] for r in recs], "start": [r[1] for r in recs],
+                             "end": [r[2] for r in recs], "name": ["r%d" % i for i in range(len(recs))]}),
+                   path("o.parquet"), row_group_size=150)
+    head = "##fileformat=VCFv4.2\n" + "".join("##contig=<ID=%s>\n" % c for c in contigs[:3]) + \
+           '##INFO=<ID=END,Number=1,Type=Integer,Description="e">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n'
+    with open(path("o.vcf"), "w") as f:
+        f.write(head)
+        f.writelines("%s\t%d\tr%d\tN\t<DEL>\t.\t.\tEND=%d\n" % (c, a + 1, i, b)
+                     for i, (c, a, b) in enumerate(recs) if c != "odd,name")
+    files = ["o.bed", "o.bed.gz", "o.parquet", "o.vcf"]
+    if shutil.which("bcftools"):
+        subprocess.run(["bcftools", "view", "-Ob", "-o", path("o.bcf"), path("o.vcf")], check=True,
+                       stderr=subprocess.DEVNULL)
+        subprocess.run(["bcftools", "index", "-f", path("o.bcf")], check=True)
+        files.append("o.bcf")
+    column = {"o.bed": "f3", "o.bed.gz": "f3", "o.parquet": "name", "o.vcf": "ID", "o.bcf": "ID"}
+    head = rows_of(ok("--tsv", "-n", "1", path("o.bed")))[0]
+    column["o.bed"] = column["o.bed.gz"] = head[3]
+    for _ in range(12):
+        spec, w = some_windows(rng, contigs)
+        for f in files:
+            want = ["r%d" % i for i, r in enumerate(recs) if in_windows(w, *r)
+                    and (r[0] != "odd,name" or f in ("o.bed", "o.bed.gz", "o.parquet"))]
+            rc, out, err = run("-r", spec, "--select", column[f], "--tsv", "--no-header", path(f))
+            assert rc == 0 and "no contig" in err and "nowhere" in err, "%s -r '%s': exit %d %s" % (f, spec, rc, err)
+            same(out.split(), want, "%s -r '%s'" % (f, spec))
+    assert run("-r", "chr1:5x", path("o.bed"))[0] == 1, "-r chr1:5x"
+
+
+@case(needs=("samtools",))
+def reads_and_pileups_once(rng):
+    """BAM -r and --pileup -r over several windows, as `samtools view -M` and
+    `samtools mpileup -l` print them."""
+    names = ["chr1", "HLA-A*01:01:01:01"]
+    out, k = ["@SQ\tSN:%s\tLN:9000\n" % n for n in names], 0
+    for n in names:
+        for p in sorted(rng.randint(1, 6000) for _ in range(300)):
+            k += 1
+            out.append("r%d\t0\t%s\t%d\t60\t%s\t*\t0\t0\t%s\t%s\n"
+                       % (k, n, p, rng.choice(("20M", "10M900N10M")), "ACGTA" * 4, "I" * 20))
+    with open(path("p.sam"), "w") as f:
+        f.writelines(out)
+    subprocess.run(["samtools", "view", "-b", "--write-index", "-o", path("p.bam") + "##idx##" + path("p.bam.bai"),
+                    path("p.sam")], check=True)
+    for _ in range(6):
+        spec, w = some_windows(rng, names)
+        w = [(c, a or 0, 9000 if b is None else min(b, 9000)) for c, a, b in w if c != "nowhere"]
+        with open(path("p.bed"), "w") as f:
+            f.writelines("%s\t%d\t%d\n" % x for x in w)
+        sam = subprocess.run(["samtools", "view", "-M", "-L", path("p.bed"), path("p.bam")], check=True,
+                             capture_output=True, text=True).stdout
+        same(ok("-r", spec, "--select", "QNAME", "--tsv", "--no-header", path("p.bam")).split(),
+             [r[0] for r in rows_of(sam)], "bam -r '%s'" % spec)
+        pile = subprocess.run(["samtools", "mpileup", "-l", path("p.bed"), path("p.bam")], check=True,
+                              capture_output=True, text=True).stdout
+        got = rows_of(ok("--pileup", "-r", spec, "--tsv", "--no-header", path("p.bam")))
+        same([r[:2] + r[3:4] for r in got if r[3] != "0"],
+             [r[:2] + r[3:4] for r in csv.reader(io.StringIO(pile), delimiter="\t", quoting=csv.QUOTE_NONE)
+              if r[3] != "0"], "pileup -r '%s'" % spec)
 
 
 @case(needs=("bgzip", "tabix"))

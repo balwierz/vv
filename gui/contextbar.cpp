@@ -518,6 +518,7 @@ void ContextBar::focusRegion() {
     regionEdit_->selectAll();
 }
 
+QString ContextBar::hintForTest() const { return hint_->isHidden() ? QString() : hint_->text(); }
 QString ContextBar::fileForTest() const {
     return fileGroup_->isVisibleTo(this) ? fileName_->text() : QString();
 }

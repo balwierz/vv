@@ -347,6 +347,9 @@ jobs:
           # A region that cannot be applied keeps the file's tabs.
           VVG_WINTEST=1 VVG_REGION='chr1:x-y' ./build-gui/gui/vvg tests/data/tiny.bed.gz 2>/dev/null \
             | grep -q -- '-> tabs=1 rows=20 '
+          # A contig the file does not have: no rows, and the options bar says why.
+          VVG_WINTEST=1 VVG_REGION='chrZ:5-90' ./build-gui/gui/vvg tests/data/tiny.bed.gz 2>/dev/null \
+            | grep -qxF "region-note no contig 'chrZ' in the file"
           # The strip under the tab bar shows only the format options the
           # tab's file (and tab) offers; none on a plain CSV or an obs tab.
           ctx() { VVG_WINTEST=1 VVG_CONTEXT=1 ./build-gui/gui/vvg "$@" 2>/dev/null | sed -n 's/^context: //p'; }
@@ -729,6 +732,9 @@ jobs:
           test "$(gg 0 tests/data/tiny.gtf)" = "gg --coords bed -l chr1:11868-14409 tiny.gtf"
           test "$(gg 0 tests/data/tiny.fa)" = "gg -g tiny.fa"
           test "$(gg 0 tests/data/tiny.csv)" = "not for gg"
+          # Without a row, the first window of the file's region.
+          VVG_WINTEST=1 VVG_GG_CMD=-1 ./build-gui/gui/vvg -r 'chr1:1,000-2,000, chr2:5-9' tests/data/tiny.bam 2>/dev/null \
+            | grep -qxF 'ggcmd gg --coords bed -l chr1:1000-2000 tiny.bam'
           # Sequence columns: bases coloured (A C G T), quality strings on a
           # red-to-green ramp by Phred score; VCF REF / ALT; not Parquet.
           printf '@r1\nACGTN\n+\n!+5?I\n' > "$RUNNER_TEMP/ramp.fq"

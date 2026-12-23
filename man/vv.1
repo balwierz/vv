@@ -1029,6 +1029,15 @@ by default; pass \fB\-\-coords NCBI\fR for 1-based inclusive
 \fB\-\-coords NCBI\fR, \fBchr1:100-100\fR) \(en not samtools' reading of
 \fBchr1:100\fR as position 100 to the end of the chromosome.
 .IP
+Positions may have thousands separators (\fBchr1:1,000-2,000\fR). A contig
+name may hold colons (\fBHLA-A*01:01:100-200\fR); one with a comma is written
+in braces, \fB{odd,name}:100-200\fR.
+.IP
+A row that overlaps several windows is returned once, in the order of the
+file. A contig the file does not have is named on standard error and gives no
+rows. A FASTA and \fB\-\-bins\fR answer each window by itself, in the order
+asked.
+.IP
 If the queried chromosome isn't in the file but its UCSC\(->Ensembl
 counterpart is, vv retries with the alias and notes the swap on stderr
 \(en so \fB\-r chr1\fR works on a file that names the contig \fB1\fR, and

@@ -44,6 +44,7 @@ std::string scan_chrom_column(const std::string& path, const Config& cfg, Contig
     Config c = cfg;
     c.path = path;
     c.region.clear();
+    c.windows.clear();
     c.filter_expr.clear();
     c.select_cols.clear();
     std::unique_ptr<TabularSource> src;

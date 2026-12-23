@@ -26,8 +26,9 @@ class BigSource : public TabularSource {
 
     // For region-mode, the precomputed plan of (chrom, start, end).
     bool                                     region_mode_ = false;
-    std::vector<Region>                      windows_;
+    std::vector<FileWindow>                  windows_;
     mutable size_t                           cur_window_ = 0;
+    mutable int64_t                          cur_seen_   = INT64_MIN;   // seen_end of the window being read
     mutable size_t                           cur_chrom_  = 0;
     mutable bool                             all_read_   = false;
 
@@ -63,8 +64,8 @@ class BigSource : public TabularSource {
             if (region_mode_) {
                 int64_t a = windows_[i].start;
                 int64_t b = windows_[i].end;
-                *s = (a == INT64_MIN) ? 0u : (uint32_t)std::max<int64_t>(0, a);
-                *e = (b == INT64_MAX) ? UINT32_MAX : (uint32_t)b;
+                *s = (uint32_t)std::clamp<int64_t>(a, 0, UINT32_MAX);
+                *e = (uint32_t)std::min<int64_t>(b, UINT32_MAX);
             } else {
                 *s = 0u;
                 *e = fp_->cl->len[i];
@@ -127,6 +128,7 @@ class BigSource : public TabularSource {
                 cur_label_ = chrom_at(idx);
                 uint32_t qs, qe;
                 chrom_span(idx, &qs, &qe);
+                cur_seen_ = region_mode_ ? windows_[idx].seen_end : INT64_MIN;
                 ++idx;
                 cur_off_ = 0;
                 // NULL for a chromosome the file lacks.
@@ -148,6 +150,7 @@ class BigSource : public TabularSource {
                 const bbOverlappingEntries_t* bb = cur_it_->entries;
                 step_len = bb->l;
                 for (; cur_off_ < bb->l && count < BATCH_SIZE; ++cur_off_) {
+                    if ((int64_t)bb->start[cur_off_] < cur_seen_) continue;
                     ARROW_RETURN_NOT_OK(chrom_b.Append(cur_label_));
                     ARROW_RETURN_NOT_OK(start_b.Append(bb->start[cur_off_]));
                     ARROW_RETURN_NOT_OK(end_b.Append(bb->end[cur_off_]));
@@ -180,6 +183,7 @@ class BigSource : public TabularSource {
                 const bwOverlappingIntervals_t* iv = cur_it_->intervals;
                 step_len = iv->l;
                 for (; cur_off_ < iv->l && count < BATCH_SIZE; ++cur_off_) {
+                    if ((int64_t)iv->start[cur_off_] < cur_seen_) continue;
                     ARROW_RETURN_NOT_OK(chrom_b.Append(cur_label_));
                     ARROW_RETURN_NOT_OK(start_b.Append(iv->start[cur_off_]));
                     ARROW_RETURN_NOT_OK(end_b.Append(iv->end[cur_off_]));
@@ -293,13 +297,12 @@ public:
         }
 
         // Region plan.
-        if (!cfg.region.empty()) {
-            self->windows_ = parse_region_list(cfg.region, cfg.coords_one_based);
+        if (!cfg.windows.empty()) {
             const chromList_t* cl = self->fp_ ? self->fp_->cl : nullptr;
-            resolve_region_chroms(self->windows_, [&](const std::string& n) {
+            self->windows_ = file_windows(cfg.windows, [&](const std::string& n) -> int64_t {
                 for (int64_t i = 0; cl && i < (int64_t)cl->nKeys; ++i)
-                    if (n == cl->chrom[i]) return true;
-                return false;
+                    if (n == cl->chrom[i]) return i;
+                return -1;
             }, path);
             self->region_mode_ = true;
         }
@@ -634,16 +637,16 @@ std::string open_bigwig_bins(const Config& cfg, std::unique_ptr<TabularSource>* 
             if (c == fp->cl->chrom[i]) return fp->cl->len[i];
         return -1;
     };
-    if (!cfg.region.empty()) {
-        std::vector<Region> asked = parse_region_list(cfg.region, cfg.coords_one_based);
-        resolve_region_chroms(asked, [&](const std::string& n) { return chrom_len(n) >= 0; }, path);
-        for (const auto& w : asked) {
+    if (!cfg.windows.empty()) {
+        std::vector<std::string> absent;
+        for (const Region& w : resolve_windows(cfg.windows, chrom_len, path)) {
             const int64_t len = chrom_len(w.chrom);
-            if (len < 0) continue;                       // a chromosome the file lacks
+            if (len < 0) { absent.push_back(w.chrom); continue; }
             const int64_t s = w.start == INT64_MIN ? 0 : std::max<int64_t>(0, w.start);
             const int64_t e = w.end == INT64_MAX ? len : std::min<int64_t>(w.end, len);
             if (s < e) windows.push_back({w.chrom, (uint32_t)s, (uint32_t)e});
         }
+        note_absent_contigs(absent, path);
     } else {
         for (int64_t i = 0; i < (int64_t)fp->cl->nKeys; ++i)
             windows.push_back({fp->cl->chrom[i], 0, fp->cl->len[i]});
@@ -692,9 +695,9 @@ std::string open_bigwig_bins(const Config& cfg, std::unique_ptr<TabularSource>* 
     auto table = arrow::Table::Make(schema, {a[0], a[1], a[2], a[3], a[4], a[5], a[6]});
     auto src = std::make_unique<MemoryTableSource>(
         table, path, "Format: bigWig  |  " + std::to_string(cfg.bins) + " bins per " +
-                         (cfg.region.empty() ? "chromosome" : "window") +
+                         (cfg.windows.empty() ? "chromosome" : "window") +
                          "  |  mean / min / max of the covered bases; coverage: their share");
-    if (!cfg.region.empty()) src->mark_region_applied();
+    if (!cfg.windows.empty()) src->mark_region_applied();
     *out = std::move(src);
     return "";
 }

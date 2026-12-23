@@ -733,7 +733,7 @@ class ParquetSource : public TabularSource {
         int      row_group;
         int64_t  off_in_rg;    // first row of the slice inside the row group
         int64_t  len;          // number of rows to consider before filtering
-        Region   window;       // the window the slice belongs to
+        FileWindow window;     // the window the slice belongs to
     };
     bool                          region_mode_ = false;
     std::vector<RegionSlice>      slices_;
@@ -745,6 +745,7 @@ class ParquetSource : public TabularSource {
     // Not kept for a slice of more than kRunsMax runs.
     std::vector<std::vector<std::pair<int64_t, int64_t>>> slice_runs_;
     std::vector<char>             slice_runs_known_;
+    std::vector<int64_t>          slice_first_match_;   // its first matching row in the row group
     static constexpr size_t       kRunsMax = 4096;
     // The rows of each slice its window can overlap, as ascending ranges
     // [first, end) of rows of the row group: the whole slice, or what is left
@@ -873,7 +874,7 @@ public:
         }
 
         // ── Region pruning (LociSSD-aware, otherwise generic) ────────────────
-        if (!cfg.region.empty()) {
+        if (!cfg.windows.empty()) {
             // Parquet column statistics are indexed by *leaf* column, not Arrow
             // field: a nested column (e.g. a list) before chrom/start/end
             // shifts the two apart, so a raw field index would read the wrong
@@ -922,7 +923,7 @@ public:
                 }
                 return false;
             };
-            auto windows = parse_region_list(cfg.region, cfg.coords_one_based);
+            std::vector<FileWindow> windows;
 
             // Detect chrom/start/end columns. The user may override via
             // --region-cols (used to disambiguate non-standard names).
@@ -1018,7 +1019,10 @@ public:
                     for (auto& c : chromosomes) if (c.name == name) return &c;
                     return nullptr;
                 };
-                resolve_region_chroms(windows, [&](const std::string& n) { return find_chrom(n) != nullptr; }, path);
+                windows = file_windows(cfg.windows, [&](const std::string& n) -> int64_t {
+                    const LocissChrom* c = find_chrom(n);
+                    return c ? c->row_offset : -1;
+                }, path);
                 auto rg_range_for_rows = [&](int64_t row_a, int64_t row_b,
                                              int* rg_first, int* rg_last) {
                     int n_rg = self->meta_->num_row_groups();
@@ -1075,15 +1079,12 @@ public:
                 // and applying the per-row predicate inside read_chunk is
                 // always correct — pruning is best-effort.
                 int n_rg = self->meta_->num_row_groups();
-                {
-                    std::map<std::string, bool> known;       // many windows, few chromosomes
-                    resolve_region_chroms(windows, [&](const std::string& n) {
-                        auto [it, fresh] = known.try_emplace(n, false);
-                        // A name with no other spelling needs no look.
-                        if (fresh) it->second = chrom_alias(n).empty() || file_has(n);
-                        return it->second;
-                    }, path);
-                }
+                std::unordered_map<std::string, bool> known;     // many windows, few chromosomes
+                windows = file_windows(cfg.windows, [&](const std::string& n) -> int64_t {
+                    auto [it, fresh] = known.try_emplace(n, false);
+                    if (fresh) it->second = file_has(n);
+                    return it->second ? 0 : -1;
+                }, path);
                 for (const auto& w : windows) {
                     for (int g = 0; g < n_rg; ++g) {
                         if (group_has(g, w.chrom) == 0) continue;
@@ -1172,6 +1173,7 @@ public:
             self->slice_count_.assign(self->slices_.size(), 0);
             self->slice_runs_.assign(self->slices_.size(), {});
             self->slice_runs_known_.assign(self->slices_.size(), 0);
+            self->slice_first_match_.assign(self->slices_.size(), 0);
             std::vector<size_t> by_group(self->slices_.size());
             for (size_t i = 0; i < by_group.size(); ++i) by_group[i] = i;
             std::stable_sort(by_group.begin(), by_group.end(), [&](size_t a, size_t b) {
@@ -1182,16 +1184,45 @@ public:
                 if (auto st = self->read_chunk((int)i, {self->j_chrom_}, &t); !st.ok()) return st.ToString();
                 if (t) self->slice_count_[i] = t->num_rows();
             }
-            int64_t exact = 0;
-            for (size_t i = 0; i < self->slices_.size(); ++i) {
-                self->slice_first_row_[i] = exact;
-                exact += self->slice_count_[i];
-            }
-            self->region_total_rows_ = exact;
+            self->order_slices();
         }
 
         *out = std::move(self);
         return "";
+    }
+
+    // After the count pass: drop the slices without a matching row and put the
+    // others in the order of their first one, so the rows of a sorted file come
+    // in its order whatever the order of the windows.
+    void order_slices() {
+        std::vector<size_t> keep;
+        for (size_t i = 0; i < slices_.size(); ++i)
+            if (slice_count_[i] > 0) keep.push_back(i);
+        std::stable_sort(keep.begin(), keep.end(), [&](size_t a, size_t b) {
+            return std::pair(slices_[a].row_group, slice_first_match_[a]) <
+                   std::pair(slices_[b].row_group, slice_first_match_[b]);
+        });
+        auto pick = [&](auto& v) {
+            if (v.size() != slices_.size()) return;     // no page index: not filled
+            std::remove_reference_t<decltype(v)> w;
+            for (size_t i : keep) w.push_back(std::move(v[i]));
+            v = std::move(w);
+        };
+        pick(slice_count_);
+        pick(slice_runs_);
+        pick(slice_runs_known_);
+        pick(slice_ranges_);
+        pick(slice_count_paged_);
+        pick(slice_first_match_);
+        std::vector<RegionSlice> s;
+        for (size_t i : keep) s.push_back(std::move(slices_[i]));
+        slices_ = std::move(s);
+        slice_first_row_.assign(slices_.size(), 0);
+        region_total_rows_ = 0;
+        for (size_t i = 0; i < slices_.size(); ++i) {
+            slice_first_row_[i] = region_total_rows_;
+            region_total_rows_ += slice_count_[i];
+        }
     }
 
     std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
@@ -1793,11 +1824,19 @@ public:
                 int64_t en = cell_int(end_arr,   r, true);
                 if (s.window.end   != INT64_MAX && st >= s.window.end)   match = false;
                 if (s.window.start != INT64_MIN && en <= s.window.start) match = false;
+                if (st < s.window.seen_end) match = false;       // the window before has it
             }
             if (match) { if (run_start < 0) run_start = r; }
             else       { flush(r); }
         }
         flush(n_rows);
+        if (!found.empty() && (size_t)i < slice_first_match_.size()) {
+            int64_t at = found.front().first;          // among the candidates laid end to end
+            for (const auto& [a, b] : candidate) {
+                if (at < b - a) { slice_first_match_[(size_t)i] = a + at; break; }
+                at -= b - a;
+            }
+        }
         if (found.size() <= kRunsMax && (size_t)i < slice_runs_known_.size()) {
             slice_runs_[(size_t)i] = found;
             slice_runs_known_[(size_t)i] = 1;
