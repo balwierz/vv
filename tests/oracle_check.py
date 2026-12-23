@@ -628,6 +628,68 @@ def windows_from_a_file(rng):
     assert run("-r", "chr2:9-5", path("r.bed"))[0] == 1, "-r with its end before its start"
 
 
+@case()
+def many_samples_and_info_keys(rng):
+    """A VCF of 150 samples as struct text and JSON, and --expand INFO."""
+    import json
+    kinds = {"GT": "String", "DP": "Integer", "GQ": "Float"}
+    head = "##fileformat=VCFv4.2\n" + "".join(
+        '##FORMAT=<ID=%s,Number=1,Type=%s,Description="d">\n' % kv for kv in kinds.items())
+    keys = ["I%d" % k for k in range(40)]
+    head += "".join('##INFO=<ID=%s,Number=1,Type=%s,Description="d">\n' % (k, "Integer" if i % 2 else "String")
+                    for i, k in enumerate(keys))
+    names = ["S%d" % i for i in range(150)]
+    recs = []
+    for r in range(120):
+        fmt = rng.sample(list(kinds), rng.randint(1, 3))
+        cells = []
+        for _ in names:
+            v = {"GT": rng.choice(("0/1", "1|1", "./.")), "DP": rng.choice((".", str(rng.randint(0, 99)))),
+                 "GQ": rng.choice((".", "7.5", "99"))}
+            cells.append("." if rng.random() < 0.05 else ":".join(v[k] for k in fmt))
+        info = [(k, str(rng.randint(0, 999))) for k in rng.sample(keys, rng.randint(1, 30))]
+        info += rng.sample(info, 1)[:1] if rng.random() < 0.3 else []
+        recs.append((r + 1, info, fmt, cells))
+    with open(path("many.vcf"), "w") as f:
+        f.write(head + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(names) + "\n")
+        f.writelines("chr1\t%d\t.\tA\tC\t.\t.\t%s\t%s\t%s\n"
+                     % (p, ";".join("%s=%s" % kv for kv in info), ":".join(fmt), "\t".join(cells))
+                     for p, info, fmt, cells in recs)
+
+    def fields(fmt, cell):
+        if cell == ".":
+            return None
+        d = dict(zip(fmt, cell.split(":")))
+        return {k: d.get(k, ".") for k in kinds}
+    want_text = [["" if (d := fields(fmt, c)) is None else
+                  "{" + ", ".join("%s: %s" % kv for kv in d.items() if kv[1] != ".") + "}" for c in cells]
+                 for _, _, fmt, cells in recs]
+    got = rows_of(ok("--tsv", "--no-header", "--select", ",".join(names), path("many.vcf"),
+                     env={"VV_FORMAT_CHECK": "1"}))
+    same(got, want_text, "samples as text")
+    num = {"GT": str, "DP": int, "GQ": float}
+    want_json = [[None if (d := fields(fmt, c)) is None else
+                  {k: None if v == "." else num[k](v) for k, v in d.items()} for c in cells]
+                 for _, _, fmt, cells in recs]
+    got = json.loads(ok("--json", "--select", ",".join(names), path("many.vcf")))
+    same([[r[n] for n in names] for r in got], want_json, "samples as JSON")
+    want_info = [[next((v for k2, v in info if k2 == k), "") for k in keys] for _, info, _, _ in recs]
+    same(rows_of(ok("--expand", "INFO", "--select", ",".join(keys), "--tsv", "--no-header", path("many.vcf"))),
+         want_info, "--expand INFO")
+
+
+@case()
+def headerless_text_is_whole(rng):
+    """A CSV without a header past the 16 MiB type sample, with leading zeros."""
+    n = 60000
+    pad = "x" * 300
+    with open(path("nohead.csv"), "w") as f:
+        f.writelines("%d,%03d,%s%d\n" % (i, i % 1000, pad, i % 7) for i in range(n))
+    got = rows_of(ok("--tsv", "--no-header", "--select", "f0,f1", path("nohead.csv")))
+    same(got, [[str(i), "%03d" % (i % 1000)] for i in range(n)], "headerless CSV")
+    os.unlink(path("nohead.csv"))
+
+
 def some_windows(rng, contigs):
     """A -r list and what it means: windows that overlap, touch, hold each
     other or lie apart, on contigs the file has and one it lacks."""

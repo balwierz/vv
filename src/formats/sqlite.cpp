@@ -105,13 +105,8 @@ class SqliteSource : public TabularSource {
     mutable bool                             total_counted_  = false;
     std::vector<std::string>                 sibling_tables_;  // others in same DB
 
-    mutable std::vector<std::shared_ptr<arrow::RecordBatch>> batches_;
-    mutable std::vector<int64_t>             batch_first_row_;
-    mutable std::vector<int64_t>             batch_num_rows_;   // kept after eviction
-    mutable int64_t                          rows_so_far_ = 0;
+    mutable BatchWindow batches_;
     mutable bool                             all_read_   = false;
-    mutable bool                             retain_all_  = false;
-    mutable bool                             evicted_any_ = false;
     mutable arrow::Status                    read_status_;   // sticky stream error
     mutable sqlite3_stmt*                    stmt_       = nullptr;
 
@@ -168,7 +163,7 @@ class SqliteSource : public TabularSource {
                 }
                 switch (col_types_[i]) {
                     case arrow::Type::INT64: {
-                        if (held != SQLITE_INTEGER) return misfit(i, rows_so_far_ + count + 1);
+                        if (held != SQLITE_INTEGER) return misfit(i, batches_.rows() + count + 1);
                         auto b = static_cast<arrow::Int64Builder*>(builders[i].get());
                         ARROW_RETURN_NOT_OK(b->Append(sqlite3_column_int64(stmt_, i)));
                         break;
@@ -177,7 +172,7 @@ class SqliteSource : public TabularSource {
                         const int64_t whole = held == SQLITE_INTEGER ? sqlite3_column_int64(stmt_, i) : 0;
                         if ((held != SQLITE_FLOAT && held != SQLITE_INTEGER) ||
                             whole > kExactInDouble || whole < -kExactInDouble)
-                            return misfit(i, rows_so_far_ + count + 1);
+                            return misfit(i, batches_.rows() + count + 1);
                         auto b = static_cast<arrow::DoubleBuilder*>(builders[i].get());
                         ARROW_RETURN_NOT_OK(b->Append(sqlite3_column_double(stmt_, i)));
                         break;
@@ -210,9 +205,7 @@ class SqliteSource : public TabularSource {
             ARROW_RETURN_NOT_OK(b->Finish(&a));
             arrays.push_back(a);
         }
-        stream_retain(batches_, batch_first_row_, batch_num_rows_, rows_so_far_,
-                      retain_all_, evicted_any_,
-                      arrow::RecordBatch::Make(schema_, count, arrays));
+        batches_.push(arrow::RecordBatch::Make(schema_, count, arrays));
         return arrow::Status::OK();
     }
 
@@ -357,7 +350,7 @@ public:
     std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
     int64_t total_rows() const override {
         // Once we've streamed the whole table the exact count is free.
-        if (all_read_) return rows_so_far_;
+        if (all_read_) return batches_.rows();
         // Otherwise run COUNT(*) once, on first ask — so a preview / thumbnail
         // that never needs the total doesn't trigger a full table scan.
         if (!total_counted_) {
@@ -371,23 +364,23 @@ public:
                 sqlite3_finalize(st);
             }
         }
-        return total_rows_ >= 0 ? total_rows_ : (all_read_ ? rows_so_far_ : -1);
+        return total_rows_ >= 0 ? total_rows_ : (all_read_ ? batches_.rows() : -1);
     }
-    int     num_chunks() const override { return (int)batches_.size(); }
+    int     num_chunks() const override { return batches_.size(); }
     arrow::Status read_status() const override { return read_status_; }
     ChunkMeta chunk_meta(int i) const override {
-        return {batch_first_row_[i], batch_num_rows_[i]};
+        return batches_.meta(i);
     }
-    void set_retain_all(bool b) override { retain_all_ = b; }
-    bool evicted_any() const override { return evicted_any_; }
-    int64_t chunk_bytes(int i) const override { return stream_chunk_bytes(batches_, i); }
+    void set_retain_all(bool b) override { batches_.pin(b); }
+    bool evicted_any() const override { return batches_.evicted_any(); }
+    int64_t chunk_bytes(int i) const override { return batches_.bytes(i); }
     void ensure(int i) override {
-        while (!all_read_ && (int)batches_.size() <= i) (void)advance();
+        while (!all_read_ && batches_.size() <= i) (void)advance();
     }
     arrow::Status read_chunk(int i, const std::vector<int>& col_indices,
                               std::shared_ptr<arrow::Table>* out) override {
         ensure(i);
-        if (i >= (int)batches_.size())
+        if (i >= batches_.size())
             return arrow::Status::IndexError("chunk ", i, " out of range");
         if (!batches_[i])
             return arrow::Status::CapacityError(
@@ -404,9 +397,9 @@ public:
         std::shared_ptr<arrow::Table> acc;
         for (int c = 0; !acc || acc->num_rows() < rows; ++c) {
             const int64_t got = acc ? acc->num_rows() : 0;
-            while (!all_read_ && c >= (int)batches_.size())
+            while (!all_read_ && c >= batches_.size())
                 ARROW_RETURN_NOT_OK(advance(rows - got));
-            if (c >= (int)batches_.size()) break;
+            if (c >= batches_.size()) break;
             std::shared_ptr<arrow::Table> chunk;
             ARROW_RETURN_NOT_OK(read_chunk(c, col_indices, &chunk));
             if (!acc) { acc = chunk; continue; }

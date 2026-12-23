@@ -25,13 +25,8 @@ class MafSource : public TabularSource {
     mutable bool                           has_score_ = false;
     mutable int64_t                        line_no_ = 0;
 
-    mutable std::vector<std::shared_ptr<arrow::RecordBatch>> batches_;
-    mutable std::vector<int64_t>           batch_first_row_;
-    mutable std::vector<int64_t>           batch_num_rows_;   // kept after eviction
-    mutable int64_t                        rows_so_far_ = 0;
+    mutable BatchWindow batches_;
     mutable bool                           all_read_    = false;
-    mutable bool                           retain_all_  = false;
-    mutable bool                           evicted_any_ = false;
     mutable arrow::Status                  read_status_;      // sticky stream error
 
     static constexpr int BATCH_SIZE = 4096;
@@ -98,8 +93,7 @@ class MafSource : public TabularSource {
         ARROW_RETURN_NOT_OK(strand_b.Finish(&a[5]));
         ARROW_RETURN_NOT_OK(src_size_b.Finish(&a[6]));
         ARROW_RETURN_NOT_OK(text_b.Finish(&a[7]));
-        stream_retain(batches_, batch_first_row_, batch_num_rows_, rows_so_far_, retain_all_, evicted_any_,
-                      arrow::RecordBatch::Make(schema_, count, a));
+        batches_.push(arrow::RecordBatch::Make(schema_, count, a));
         return arrow::Status::OK();
     }
 
@@ -128,22 +122,22 @@ public:
     }
 
     std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
-    int64_t total_rows() const override { return all_read_ ? rows_so_far_ : -1; }
-    int     num_chunks() const override { return (int)batches_.size(); }
-    ChunkMeta chunk_meta(int i) const override { return {batch_first_row_[i], batch_num_rows_[i]}; }
-    void set_retain_all(bool b) override { retain_all_ = b; }
-    bool evicted_any() const override { return evicted_any_; }
-    int64_t chunk_bytes(int i) const override { return stream_chunk_bytes(batches_, i); }
+    int64_t total_rows() const override { return all_read_ ? batches_.rows() : -1; }
+    int     num_chunks() const override { return batches_.size(); }
+    ChunkMeta chunk_meta(int i) const override { return batches_.meta(i); }
+    void set_retain_all(bool b) override { batches_.pin(b); }
+    bool evicted_any() const override { return batches_.evicted_any(); }
+    int64_t chunk_bytes(int i) const override { return batches_.bytes(i); }
     arrow::Status read_status() const override { return read_status_; }
     void ensure(int i) override {
-        while (!all_read_ && (int)batches_.size() <= i) {
+        while (!all_read_ && batches_.size() <= i) {
             auto st = advance();
             if (!st.ok()) { if (read_status_.ok()) read_status_ = st; break; }
         }
     }
     arrow::Status read_chunk(int i, const std::vector<int>& cols, std::shared_ptr<arrow::Table>* out) override {
         ensure(i);
-        if (i >= (int)batches_.size()) return arrow::Status::IndexError("chunk ", i, " out of range");
+        if (i >= batches_.size()) return arrow::Status::IndexError("chunk ", i, " out of range");
         if (!batches_[i])
             return arrow::Status::CapacityError("chunk ", i, " was released by the streaming window");
         *out = batch_slice_to_table(*batches_[i], cols, schema_);

@@ -360,13 +360,8 @@ class DatasetSource : public TabularSource {
     mutable std::unique_ptr<TabularSource> child_;
     mutable size_t                         cur_file_  = 0;
     mutable int                            cur_local_ = 0;
-    mutable std::vector<std::shared_ptr<arrow::RecordBatch>> batches_;
-    mutable std::vector<int64_t>           batch_first_row_;
-    mutable std::vector<int64_t>           batch_num_rows_;
-    mutable int64_t                        rows_so_far_ = 0;
+    mutable BatchWindow batches_;
     mutable bool                           all_read_    = false;
-    mutable bool                           retain_all_  = false;
-    mutable bool                           evicted_any_ = false;
     mutable arrow::Status                  read_status_;
     struct IndexedChunk {
         size_t    file;
@@ -488,8 +483,7 @@ class DatasetSource : public TabularSource {
                     arrs.push_back(*pa);
                 }
                 auto batch = arrow::RecordBatch::Make(schema_, n, arrs);
-                stream_retain(batches_, batch_first_row_, batch_num_rows_,
-                              rows_so_far_, retain_all_, evicted_any_, std::move(batch));
+                batches_.push(std::move(batch));
                 return arrow::Status::OK();
             }
 
@@ -648,14 +642,14 @@ public:
         return val;
     }
     int64_t total_rows() const override {
-        return indexed_ ? indexed_rows_ : all_read_ ? rows_so_far_ : -1;
+        return indexed_ ? indexed_rows_ : all_read_ ? batches_.rows() : -1;
     }
-    int num_chunks() const override { return indexed_ ? (int)index_.size() : (int)batches_.size(); }
+    int num_chunks() const override { return indexed_ ? (int)index_.size() : batches_.size(); }
     ChunkMeta chunk_meta(int i) const override {
         if (indexed_)
             return i >= 0 && i < (int)index_.size() ? index_[(size_t)i].meta
                                                     : ChunkMeta{indexed_rows_, 0};
-        return {batch_first_row_[i], batch_num_rows_[i]};
+        return batches_.meta(i);
     }
     bool random_access() const override { return indexed_; }
     // A data column's bounds come from the part's own chunk; a partition
@@ -673,12 +667,12 @@ public:
         out->num_rows   = e.meta.num_rows;
         return true;
     }
-    void set_retain_all(bool b) override { retain_all_ = b; }
-    bool evicted_any() const override { return evicted_any_; }
-    int64_t chunk_bytes(int i) const override { return stream_chunk_bytes(batches_, i); }
+    void set_retain_all(bool b) override { batches_.pin(b); }
+    bool evicted_any() const override { return batches_.evicted_any(); }
+    int64_t chunk_bytes(int i) const override { return batches_.bytes(i); }
     void ensure(int i) override {
         if (indexed_) return;
-        while (!all_read_ && (int)batches_.size() <= i) {
+        while (!all_read_ && batches_.size() <= i) {
             auto st = advance();
             if (!st.ok()) { if (read_status_.ok()) read_status_ = st; break; }
         }
@@ -687,7 +681,7 @@ public:
                               std::shared_ptr<arrow::Table>* out) override {
         if (indexed_) return read_indexed(i, col_indices, out);
         ensure(i);
-        if (i >= (int)batches_.size())
+        if (i >= batches_.size())
             return arrow::Status::IndexError("chunk ", i, " out of range");
         if (!batches_[i])
             return arrow::Status::CapacityError(

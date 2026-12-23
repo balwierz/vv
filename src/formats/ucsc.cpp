@@ -40,12 +40,7 @@ class BigSource : public TabularSource {
     mutable std::string                      cur_label_;           // chrom of the window
     uint32_t                                 blocks_    = 16;      // data blocks per step (VV_BIG_BLOCKS)
 
-    mutable std::vector<std::shared_ptr<arrow::RecordBatch>> batches_;
-    mutable std::vector<int64_t>             batch_first_row_;
-    mutable std::vector<int64_t>             batch_num_rows_;   // kept after eviction
-    mutable int64_t                          rows_so_far_ = 0;
-    mutable bool                             retain_all_  = false;
-    mutable bool                             evicted_any_ = false;
+    mutable BatchWindow batches_;
 
     static constexpr int BATCH_SIZE = 32768;
 
@@ -217,8 +212,7 @@ class BigSource : public TabularSource {
             a.push_back(tmp);
         }
         auto batch = arrow::RecordBatch::Make(schema_, count, a);
-        stream_retain(batches_, batch_first_row_, batch_num_rows_, rows_so_far_,
-                      retain_all_, evicted_any_, std::move(batch));
+        batches_.push(std::move(batch));
         return arrow::Status::OK();
     }
 
@@ -314,23 +308,23 @@ public:
     }
 
     std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
-    int64_t total_rows() const override { return all_read_ ? rows_so_far_ : -1; }
-    int     num_chunks() const override { return (int)batches_.size(); }
+    int64_t total_rows() const override { return all_read_ ? batches_.rows() : -1; }
+    int     num_chunks() const override { return batches_.size(); }
     ChunkMeta chunk_meta(int i) const override {
-        return {batch_first_row_[i], batch_num_rows_[i]};
+        return batches_.meta(i);
     }
-    void set_retain_all(bool b) override { retain_all_ = b; }
-    bool evicted_any() const override { return evicted_any_; }
-    int64_t chunk_bytes(int i) const override { return stream_chunk_bytes(batches_, i); }
+    void set_retain_all(bool b) override { batches_.pin(b); }
+    bool evicted_any() const override { return batches_.evicted_any(); }
+    int64_t chunk_bytes(int i) const override { return batches_.bytes(i); }
     bool region_applied() const override { return region_mode_; }
     void ensure(int i) override {
-        while (!all_read_ && (int)batches_.size() <= i)
+        while (!all_read_ && batches_.size() <= i)
             (void)advance();
     }
     arrow::Status read_chunk(int i, const std::vector<int>& col_indices,
                               std::shared_ptr<arrow::Table>* out) override {
         ensure(i);
-        if (i >= (int)batches_.size())
+        if (i >= batches_.size())
             return arrow::Status::IndexError("chunk ", i, " out of range");
         if (!batches_[i])
             return arrow::Status::CapacityError(

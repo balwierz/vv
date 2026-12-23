@@ -553,6 +553,7 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
     // reach it too); it reads only the header and returns the reference-sequence
     // table, which the modes below (--tsv / --json / --sort / --filter / the TUI)
     // then render.
+    if (!tui_wanted(cfg)) stream_forward_only();
     std::string err = open_source(cfg.path, cfg, &src);
     if (!err.empty()) {
         // open_source returns "Cannot open '<path>': <detail>"; split it back

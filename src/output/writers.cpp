@@ -15,9 +15,39 @@ namespace {
 
 // One output column of a table written row by row: the current row's chunk
 // and offset in it, and the appender of the column's type.
+// The fields of one chunk of a struct column, looked up once: a VCF of 2,504
+// samples has as many struct columns, and StructArray::field() takes a shared
+// reference, contended between threads, on every call.
+struct StructField {
+    std::shared_ptr<arrow::Array> arr;
+    CellAppender app;
+    std::string  text_key;           // "name: "
+    std::string  json_key;           // "\"name\": "
+};
+using StructFields = std::vector<std::vector<StructField>>;      // by chunk
+
+std::shared_ptr<const StructFields> struct_fields(const arrow::ChunkedArray& col) {
+    if (col.type()->id() != arrow::Type::STRUCT) return nullptr;
+    auto out = std::make_shared<StructFields>();
+    for (const auto& ch : col.chunks()) {
+        const auto& sa = static_cast<const arrow::StructArray&>(*ch);
+        std::vector<StructField>& v = out->emplace_back();
+        for (int f = 0; f < sa.num_fields(); ++f) {
+            const std::string& name = col.type()->field(f)->name();
+            auto arr = sa.field(f);                  // offset-adjusted
+            StructField sf{arr, pick_appender(*arr->type()), name + ": ", ""};
+            json_append_string(sf.json_key, name);
+            sf.json_key += ": ";
+            v.push_back(std::move(sf));
+        }
+    }
+    return out;
+}
+
 struct ColCursor {
     const arrow::ChunkedArray* col = nullptr;
     CellAppender app = nullptr;
+    const StructFields* fields = nullptr;            // of a struct column
     int chunk = 0;
     int64_t off = 0, len = 0;
     const arrow::Array* arr = nullptr;
@@ -33,6 +63,20 @@ struct ColCursor {
     }
     void seek(int64_t row) { chunk = 0; off = row; settle(); }
     void next() { if (++off >= len) settle(); }
+    // The text of the current cell, which is not null.
+    void append(std::string& out) const {
+        if (!fields) return app(*arr, off, out);
+        out += '{';
+        bool first = true;
+        for (const StructField& f : (*fields)[(size_t)chunk]) {
+            if (f.arr->IsNull(off)) continue;
+            if (!first) out += ", ";
+            first = false;
+            out += f.text_key;
+            f.app(*f.arr, off, out);
+        }
+        out += '}';
+    }
 };
 
 // VV_FORMAT_CHECK=1: compare every exported field with cell_to_string and
@@ -209,13 +253,18 @@ void submit_delimited(OrderedWriter& writer, const std::shared_ptr<arrow::Table>
     const int show_cols = (int)cols.size();
     const bool check = format_check();
     auto proto = std::make_shared<std::vector<ColCursor>>((size_t)show_cols);
+    std::vector<std::shared_ptr<const StructFields>> structs;
     for (int ci = 0; ci < show_cols; ++ci) {
         (*proto)[ci].col = table->column(cols[ci]).get();
         (*proto)[ci].app = pick_appender(*(*proto)[ci].col->type());
+        if (auto sf = struct_fields(*(*proto)[ci].col)) {
+            (*proto)[ci].fields = sf.get();
+            structs.push_back(std::move(sf));
+        }
     }
     if (threads > 1) prepare_columns(*table, cols);
     const bool blank_quoted = show_cols == 1 && sep != '\t';
-    auto fmt = [table, proto, show_cols, sep, check, blank_quoted](int64_t r0, int64_t r1,
+    auto fmt = [table, proto, structs = std::move(structs), show_cols, sep, check, blank_quoted](int64_t r0, int64_t r1,
                                                      std::string& buf) {
         thread_local std::vector<ColCursor> cur;   // no allocation per range
         cur.assign(proto->begin(), proto->end());
@@ -227,7 +276,7 @@ void submit_delimited(OrderedWriter& writer, const std::shared_ptr<arrow::Table>
                 ColCursor& c = cur[ci];
                 if (!c.arr->IsNull(c.off)) {
                     const size_t start = buf.size();
-                    c.app(*c.arr, c.off, buf);
+                    c.append(buf);
                     if (check) check_field(buf, start, *c.arr, c.off);
                     finish_csv_field(buf, start, sep);
                 }
@@ -1095,10 +1144,17 @@ std::string write_json(TabularSource& src, const Config& cfg) {
         if (!chunk || chunk->num_rows() == 0) continue;
         const int64_t take = std::min(chunk->num_rows(), rows_left);
         auto proto = std::make_shared<std::vector<ColCursor>>(requested.size());
-        for (size_t k = 0; k < requested.size(); ++k) (*proto)[k].col = chunk->column(pos[k]).get();
+        std::vector<std::shared_ptr<const StructFields>> structs;
+        for (size_t k = 0; k < requested.size(); ++k) {
+            (*proto)[k].col = chunk->column(pos[k]).get();
+            if (auto sf = struct_fields(*(*proto)[k].col)) {
+                (*proto)[k].fields = sf.get();
+                structs.push_back(std::move(sf));
+            }
+        }
         if (threads > 1) prepare_columns(*chunk, pos);
         const int64_t first = written;
-        auto fmt = [chunk, proto, shared_keys, first, row_sep](int64_t r0, int64_t r1,
+        auto fmt = [chunk, proto, structs = std::move(structs), shared_keys, first, row_sep](int64_t r0, int64_t r1,
                                                                std::string& buf) {
             thread_local std::vector<ColCursor> cur;   // no allocation per range
             cur.assign(proto->begin(), proto->end());
@@ -1109,7 +1165,20 @@ std::string write_json(TabularSource& src, const Config& cfg) {
                 buf += '{';
                 for (size_t k = 0; k < cur.size(); ++k) {
                     buf += keys[k];
-                    json_append_cell(buf, *cur[k].arr, cur[k].off);
+                    const ColCursor& c = cur[k];
+                    if (c.fields && !c.arr->IsNull(c.off)) {
+                        buf += '{';
+                        const char* sep = "";
+                        for (const StructField& f : (*c.fields)[(size_t)c.chunk]) {
+                            buf += sep;
+                            buf += f.json_key;
+                            json_append_cell(buf, *f.arr, c.off);
+                            sep = ", ";
+                        }
+                        buf += '}';
+                    } else {
+                        json_append_cell(buf, *c.arr, c.off);
+                    }
                     cur[k].next();
                 }
                 buf += '}';

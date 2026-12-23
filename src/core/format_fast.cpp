@@ -69,6 +69,24 @@ void app_dictionary(const arrow::Array& a, int64_t row, std::string& out) {
     else out += NULL_SYMBOL;
 }
 
+// {name: value, ...}; a null field is left out (cell_to_string).
+void app_struct(const arrow::Array& a, int64_t row, std::string& out) {
+    auto& sa = static_cast<const arrow::StructArray&>(a);
+    const auto& st = static_cast<const arrow::StructType&>(*a.type());
+    out += '{';
+    bool first = true;
+    for (int f = 0; f < st.num_fields(); ++f) {
+        const auto child = sa.field(f);              // offset-adjusted
+        if (child->IsNull(row)) continue;
+        if (!first) out += ", ";
+        first = false;
+        out += st.field(f)->name();
+        out += ": ";
+        append_cell(*child, row, out);
+    }
+    out += '}';
+}
+
 void app_fallback(const arrow::Array& a, int64_t row, std::string& out) {
     out += cell_to_string(a, row);
 }
@@ -225,6 +243,7 @@ CellAppender pick_appender(const arrow::DataType& t) {
         case T::BINARY_VIEW:  return app_binary<arrow::BinaryViewArray>;
         case T::FIXED_SIZE_BINARY: return app_fixed_binary;
         case T::DICTIONARY:   return app_dictionary;
+        case T::STRUCT:       return app_struct;
         case T::DATE32:       return app_date32;
         case T::DATE64:       return app_date64;
         case T::TIMESTAMP: {

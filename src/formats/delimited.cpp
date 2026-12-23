@@ -1232,16 +1232,8 @@ class DelimitedSource : public TabularSource {
     bool                                  auto_headerless_ = false; // Auto-detected: row 0 is data
     std::string                           format_note_;   // extra footer text (e.g. 10x sidecar)
 
-    // Decoded batches in a bounded trailing window: older entries are freed
-    // (set null) once retain_all_ is false and the window overflows. Per-batch
-    // metadata below is kept for every batch, evicted or not.
-    mutable std::vector<std::shared_ptr<arrow::RecordBatch>> batches_;
-    mutable std::vector<int64_t>          batch_first_row_;
-    mutable std::vector<int64_t>          batch_num_rows_;  // retained after eviction
-    mutable int64_t                       rows_so_far_ = 0;
+    mutable BatchWindow                   batches_;
     mutable bool                          all_read_    = false;
-    mutable bool                          retain_all_  = false; // pinned by full-pass ops
-    mutable bool                          evicted_any_ = false; // any batch freed?
     // True when the data stream was replaced by a tabix iterator for -r.
     bool                                  region_applied_ = false;
     bool vcf_sites_only_ = false;  // VCF lines cut after INFO (no sample column read)
@@ -1293,12 +1285,6 @@ class DelimitedSource : public TabularSource {
         return "";
     }
 
-    // Append a freshly-decoded batch via the shared bounded-window helper.
-    void retain_(std::shared_ptr<arrow::RecordBatch> batch) const {
-        stream_retain(batches_, batch_first_row_, batch_num_rows_, rows_so_far_,
-                      retain_all_, evicted_any_, std::move(batch));
-    }
-
     mutable std::shared_ptr<arrow::RecordBatchReader> reader_;
     std::shared_ptr<ReadGate>             gate_;   // stops reader_'s read-ahead on close
 
@@ -1318,10 +1304,10 @@ class DelimitedSource : public TabularSource {
         }
         if (!batch) {
             all_read_ = true;
-            if (kind_ == DelimKind::Mtx && rows_so_far_ != mtx_nnz_) {
+            if (kind_ == DelimKind::Mtx && batches_.rows() != mtx_nnz_) {
                 read_status_ = arrow::Status::Invalid(
                     "MatrixMarket size line declares ", mtx_nnz_,
-                    " entries, but the file holds ", rows_so_far_);
+                    " entries, but the file holds ", batches_.rows());
                 return read_status_;
             }
             return arrow::Status::OK();
@@ -1335,7 +1321,7 @@ class DelimitedSource : public TabularSource {
             }
             batch = *shifted;
         }
-        retain_(std::move(batch));
+        batches_.push(std::move(batch));
         return arrow::Status::OK();
     }
 
@@ -1357,7 +1343,7 @@ class DelimitedSource : public TabularSource {
                 int64_t v = in.IsNull(i) ? 0 : in.Value(i);
                 if (v < 1 || v > limit[c])
                     return arrow::Status::Invalid(
-                        "MatrixMarket entry ", rows_so_far_ + i + 1, ": ", axis[c],
+                        "MatrixMarket entry ", batches_.rows() + i + 1, ": ", axis[c],
                         " index ", in.IsNull(i) ? std::string("missing") : std::to_string(v),
                         " is outside 1..", limit[c]);
                 bld.UnsafeAppend(v - 1);
@@ -1420,25 +1406,30 @@ class DelimitedSource : public TabularSource {
         return out;
     }
 
-    // Create a StreamingReader from an already-open stream. With `need`, only
-    // the columns it uses are converted once the types are known (the reader's
+    // How make_reader reads a stream.
+    struct ReaderOptions {
+        char delim   = '\t';
+        bool quoting = false;
+        bool autogen_names = false;                    // f0, f1, …: no header, no names given
+        std::vector<std::string> col_names;            // empty: the first line is the header
+        std::vector<std::string> force_string;         // text whatever they look like (leading zeros)
+        bool strings_nullable = false;                 // an unquoted NA / empty text cell is null
+        std::vector<std::pair<std::string, std::shared_ptr<arrow::DataType>>> column_types;
+        std::vector<std::string> extra_nulls;          // VCF's "."
+        int  parse_threads = 1;                        // > 1: a full scan, parsed in parallel
+        int  cut_to_fields = 0;                        // > 0: lines are cut to that many fields
+        const ColumnNeed* need = nullptr;              // convert only the columns it uses
+        std::vector<std::pair<std::string, std::shared_ptr<arrow::DataType>>> user_types;  // --types
+        std::shared_ptr<arrow::DataType> default_type;                                     // --types '*:T'
+        bool bed_notes = false;                        // drop #, track and browser lines anywhere
+    };
+
+    // Create a reader from an already-open stream. With `need`, only the
+    // columns it uses are converted once the types are known (the reader's
     // schema is then those); `full_out` gets every column's name and type.
     static arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>
-    make_reader(std::shared_ptr<arrow::io::InputStream> input, char delim, bool quoting,
-                bool autogen_names, const std::vector<std::string>& col_names,
-                const std::vector<std::string>& force_string_cols = {},
-                bool strings_nullable = false,
-                const std::vector<std::pair<std::string, std::shared_ptr<arrow::DataType>>>&
-                    column_types = {},
-                std::shared_ptr<ReadGate>* gate_out = nullptr,
-                const std::vector<std::string>& extra_nulls = {},
-                int parse_threads = 1, int cut_to_fields = 0,
-                const ColumnNeed* need = nullptr,
-                std::shared_ptr<arrow::Schema>* full_out = nullptr,
-                const std::vector<std::pair<std::string, std::shared_ptr<arrow::DataType>>>*
-                    user_types = nullptr,
-                std::shared_ptr<arrow::DataType> default_type = nullptr,
-                bool bed_notes = false) {
+    make_reader(std::shared_ptr<arrow::io::InputStream> input, const ReaderOptions& o,
+                std::shared_ptr<ReadGate>* gate_out, std::shared_ptr<arrow::Schema>* full_out) {
         if (gate_out) {
             *gate_out = std::make_shared<ReadGate>();
             input = std::make_shared<GatedInputStream>(std::move(input), *gate_out);
@@ -1450,13 +1441,13 @@ class DelimitedSource : public TabularSource {
         // later block of that size costs memory for no speed, so see below.
         ropts.block_size  = (int32_t)std::min<int64_t>(csv_block_bytes(), INT32_MAX);
         ropts.use_threads = true;
-        if (!col_names.empty())
-            ropts.column_names = col_names;
+        if (!o.col_names.empty())
+            ropts.column_names = o.col_names;
         else
-            ropts.autogenerate_column_names = autogen_names;
+            ropts.autogenerate_column_names = o.autogen_names;
         auto popts = arrow::csv::ParseOptions::Defaults();
-        popts.delimiter = delim;
-        popts.quoting = quoting;
+        popts.delimiter = o.delim;
+        popts.quoting = o.quoting;
         auto copts = arrow::csv::ConvertOptions::Defaults();
         // Missing values in string columns. Arrow only nulls a string cell when
         // strings_can_be_null is set; otherwise a bare NA / NULL / empty field
@@ -1467,37 +1458,36 @@ class DelimitedSource : public TabularSource {
         // value is "NA" (e.g. Namibia's country code) survives as long as it is
         // quoted. Only for user CSV/TSV; the fixed-schema genomics formats
         // (BED/VCF/GFF/SAM/PAF) keep their own missing conventions.
-        if (strings_nullable) {
+        if (o.strings_nullable) {
             copts.strings_can_be_null        = true;
             copts.quoted_strings_can_be_null = false;
         }
         // Force the detected leading-zero-ID columns to utf8 so inference can't
         // drop the zeros ("007" -> 7). Keyed by name (Arrow has no by-index
         // override); a no-op for a column Arrow would have made string anyway.
-        for (const auto& ct : column_types) copts.column_types[ct.first] = ct.second;
-        for (const auto& name : force_string_cols)
+        for (const auto& ct : o.column_types) copts.column_types[ct.first] = ct.second;
+        for (const auto& name : o.force_string)
             copts.column_types[name] = arrow::utf8();
         // --types wins over everything above.
-        if (user_types)
-            for (const auto& ut : *user_types) copts.column_types[ut.first] = ut.second;
+        for (const auto& ut : o.user_types) copts.column_types[ut.first] = ut.second;
         // `--types '*:T'`: every column not typed above, once the names are
         // known (from the type probe below, else from a peek at the head).
-        bool default_done = !default_type;
+        bool default_done = !o.default_type;
         auto type_the_rest = [&](const arrow::Schema& names) {
             for (const auto& f : names.fields())
-                if (!copts.column_types.count(f->name())) copts.column_types[f->name()] = default_type;
+                if (!copts.column_types.count(f->name())) copts.column_types[f->name()] = o.default_type;
             default_done = true;
         };
         // Extra missing-value tokens (VCF's "."). They null numeric columns
-        // only, unless strings_nullable: a string column keeps the literal.
-        for (const auto& n : extra_nulls) copts.null_values.push_back(n);
+        // only, unless o.strings_nullable: a string column keeps the literal.
+        for (const auto& n : o.extra_nulls) copts.null_values.push_back(n);
 
         // Types from 16 MiB, parsed in small blocks: the first csv_block_bytes()
         // of the stream are read into memory; a reader over them (cut at their
         // last newline) gives the types today's first block gives, and every
         // column is pinned to its type. The stream (that buffer first) is then
         // parsed in blocks of 16 x its longest line in the sample, at least
-        // 2 MiB and at most the sample: a record longer than the block later
+        // 2 MiB (more for a wide table) and at most the sample: a record longer than the block later
         // fails ("straddling object"), so the block keeps a margin over the
         // lines seen. A column whose type is already fixed (VCF) needs no such
         // parse. Only at the default size: VV_CSV_BLOCK_MB (and the retry for
@@ -1514,18 +1504,23 @@ class DelimitedSource : public TabularSource {
                 buf.append(reinterpret_cast<const char*>(b->data()), (size_t)b->size());
             }
             const bool eof = (int64_t)buf.size() < sample;
-            if (bed_notes) drop_bed_notes(&buf, eof);
-            RecordScan rs = scan_records(buf, delim, quoting);
+            if (o.bed_notes) drop_bed_notes(&buf, eof);
+            RecordScan rs = scan_records(buf, o.delim, o.quoting);
             if (rs.last_end == std::string::npos) rs.last_end = buf.rfind('\n');
             // Arrow cuts its blocks at any newline unless told that values
             // may hold one.
-            popts.newlines_in_values = quoting;
+            popts.newlines_in_values = o.quoting;
             const size_t cut = eof ? buf.size() : rs.last_end;
             if (cut != std::string::npos && cut > 0) {
                 const size_t longest = rs.longest;
-                const int64_t small = std::clamp<int64_t>(16 * (int64_t)longest + 1, 2 << 20, sample);
-                bool pinned = !col_names.empty();
-                for (const auto& n : col_names) pinned = pinned && copts.column_types.count(n);
+// A block of a wide table holds few rows, and a batch of 2,500
+                // columns costs as much for 200 rows as for 500.
+                const size_t line_end = std::min(buf.find('\n'), buf.size());
+                const int64_t columns = 1 + std::count(buf.begin(), buf.begin() + (ptrdiff_t)line_end, o.delim);
+                const int64_t small = std::clamp<int64_t>(std::max<int64_t>(16 * (int64_t)longest, 2048 * columns) + 1,
+                                                          2 << 20, sample);
+                bool pinned = !o.col_names.empty();
+                for (const auto& n : o.col_names) pinned = pinned && copts.column_types.count(n);
                 std::shared_ptr<arrow::Schema> typed;     // every column's name and type
                 if (small < sample && !pinned) {
                     auto probe_in = std::make_shared<arrow::io::BufferReader>(
@@ -1541,7 +1536,7 @@ class DelimitedSource : public TabularSource {
                         for (const auto& f : (*probe)->schema()->fields())
                             repeated = repeated || !names.insert(f->name()).second;
                     }
-                    if (probe.ok() && default_type) type_the_rest(*(*probe)->schema());
+                    if (probe.ok() && o.default_type) type_the_rest(*(*probe)->schema());
                     if (probe.ok() && !repeated) {
                         for (const auto& f : (*probe)->schema()->fields())
                             if (!copts.column_types.count(f->name()))
@@ -1555,20 +1550,20 @@ class DelimitedSource : public TabularSource {
                     g_csv_parse_block = small;
                     if (pinned) {
                         arrow::FieldVector fv;
-                        for (const auto& n : col_names) fv.push_back(arrow::field(n, copts.column_types[n]));
+                        for (const auto& n : o.col_names) fv.push_back(arrow::field(n, copts.column_types[n]));
                         typed = arrow::schema(fv);
                     }
                 }
                 if (typed) {
                     if (full_out) *full_out = typed;
-                    if (need) copts.include_columns = project_columns(*need, *typed);
+                    if (o.need) copts.include_columns = project_columns(*o.need, *typed);
                 }
                 // A full scan with several threads: parse blocks in parallel,
                 // every type known. The header row (CSV / TSV: names not given
                 // nor generated) is in the first block.
-                if (typed && parse_threads > 1 && !eof) {
+                if (typed && o.parse_threads > 1 && !eof) {
                     input = std::make_shared<PrependInputStream>(std::move(buf), std::move(input));
-                    const bool header = col_names.empty() && !autogen_names;
+                    const bool header = o.col_names.empty() && !o.autogen_names;
                     // The parse types: `typed` holds the probe's inferred ones,
                     // copts every pinned one (--types '*' included).
                     arrow::FieldVector pinned_fields;
@@ -1578,7 +1573,7 @@ class DelimitedSource : public TabularSource {
                     }
                     return std::shared_ptr<arrow::RecordBatchReader>(std::make_shared<ParallelCsvReader>(
                         std::move(input), arrow::schema(std::move(pinned_fields)), ropts, popts, copts,
-                        small, parse_threads, header, cut_to_fields, rs.quoted_newline, bed_notes));
+                        small, o.parse_threads, header, o.cut_to_fields, rs.quoted_newline, o.bed_notes));
                 }
             }
             input = std::make_shared<PrependInputStream>(std::move(buf), std::move(input));
@@ -1600,10 +1595,10 @@ class DelimitedSource : public TabularSource {
             if (peek.ok()) type_the_rest(*(*peek)->schema());
             input = std::make_shared<PrependInputStream>(std::move(head), std::move(input));
         }
-        if (bed_notes) input = std::make_shared<BedNotesStream>(std::move(input));
+        if (o.bed_notes) input = std::make_shared<BedNotesStream>(std::move(input));
         // Lines to cut and no parallel parse to do it: cut them in the stream.
-        if (cut_to_fields > 0)
-            input = std::make_shared<TruncateFieldsStream>(std::move(input), cut_to_fields);
+        if (o.cut_to_fields > 0)
+            input = std::make_shared<TruncateFieldsStream>(std::move(input), o.cut_to_fields);
         ARROW_ASSIGN_OR_RAISE(auto rd, arrow::csv::StreamingReader::Make(
             arrow::io::default_io_context(), input, ropts, popts, copts));
         return std::shared_ptr<arrow::RecordBatchReader>(std::move(rd));
@@ -2438,11 +2433,22 @@ private:
             if (self->mtx_field_ == "integer") col_types.push_back({"value", arrow::int64()});
             if (self->mtx_field_ == "real")    col_types.push_back({"value", arrow::float64()});
         }
-        auto r = make_reader(input, self->delimiter_, self->quoted_fields(), autogen, col_names,
-                             force_string, strings_nullable, col_types, &self->gate_,
-                             extra_nulls, self->parse_threads_, self->cut_fields_,
-                             self->need_.active ? &self->need_ : nullptr, &self->full_schema_,
-                             &self->user_types_, self->user_default_, kind == DelimKind::BED);
+        ReaderOptions ro;
+        ro.delim            = self->delimiter_;
+        ro.quoting          = self->quoted_fields();
+        ro.autogen_names    = autogen;
+        ro.col_names        = col_names;
+        ro.force_string     = std::move(force_string);
+        ro.strings_nullable = strings_nullable;
+        ro.column_types     = std::move(col_types);
+        ro.extra_nulls      = std::move(extra_nulls);
+        ro.parse_threads    = self->parse_threads_;
+        ro.cut_to_fields    = self->cut_fields_;
+        ro.need             = self->need_.active ? &self->need_ : nullptr;
+        ro.user_types       = self->user_types_;
+        ro.default_type     = self->user_default_;
+        ro.bed_notes        = kind == DelimKind::BED;
+        auto r = make_reader(input, ro, &self->gate_, &self->full_schema_);
         if (!r.ok()) {
             // A region query whose window overlaps no records leaves the tabix
             // stream empty, and Arrow's CSV reader rejects empty input with
@@ -2472,11 +2478,12 @@ private:
                                            ? self->sample_record(col_names.size()) : "";
             if (!record.empty()) {
                 const auto err = r.status();
+                ReaderOptions one = ro;
+                one.quoting = one.bed_notes = false;
+                one.parse_threads = 1;
+                one.cut_to_fields = 0;
                 r = make_reader(std::make_shared<arrow::io::BufferReader>(arrow::Buffer::FromString(record)),
-                                self->delimiter_, false, autogen, col_names, force_string, strings_nullable,
-                                col_types, &self->gate_, extra_nulls, 1, 0,
-                                self->need_.active ? &self->need_ : nullptr, &self->full_schema_,
-                                &self->user_types_, self->user_default_);
+                                one, &self->gate_, &self->full_schema_);
                 if (!r.ok()) return "Cannot open '" + path + "': " + err.ToString();
                 self->all_read_ = true;          // the sample is not read
             } else {
@@ -2543,7 +2550,9 @@ private:
                     // names; the retry autogenerates f0, f1, …, so recompute the
                     // leading-zero columns under that naming — otherwise a
                     // headerless "007" column loses its zeros (inferred as int).
-                    std::vector<std::string> force2 = detect_leading_zero_columns(
+                    ReaderOptions again = ro;
+                    again.autogen_names = true;
+                    again.force_string = detect_leading_zero_columns(
                         path, is_gz, self->delimiter_, {}, /*headerless=*/true);
                     std::shared_ptr<ReadGate> gate2;
                     // The columns are named f0, f1, … now: the run's names
@@ -2555,11 +2564,7 @@ private:
                         if (!err.empty()) return err;
                         input2 = self->guard_fields(std::move(input2), is_gz, -1, false, 0, "");
                     }
-                    auto r2 = make_reader(input2, self->delimiter_, self->quoted_fields(),
-                                          /*autogen=*/true, {}, force2,
-                                          /*strings_nullable=*/true, {}, &gate2, {}, 1, 0,
-                                          self->need_.active ? &self->need_ : nullptr, &self->full_schema_,
-                                          &self->user_types_, self->user_default_);
+                    auto r2 = make_reader(input2, again, &gate2, &self->full_schema_);
                     if (r2.ok()) {
                         close_stream_reader(self->reader_, self->gate_);
                         self->gate_ = std::move(gate2);
@@ -2714,32 +2719,32 @@ private:
     }
 
     std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
-    int64_t total_rows() const override { return all_read_ ? rows_so_far_ : -1; }
-    int     num_chunks() const override { return (int)batches_.size(); }
+    int64_t total_rows() const override { return all_read_ ? batches_.rows() : -1; }
+    int     num_chunks() const override { return batches_.size(); }
     arrow::Status read_status() const override { return read_status_; }
     bool region_applied() const override { return region_applied_; }
     ChunkMeta chunk_meta(int i) const override {
         // num_rows is read from retained metadata, not the batch, so it stays
         // valid after the batch's data is evicted from the trailing window.
-        return {batch_first_row_[i], batch_num_rows_[i]};
+        return batches_.meta(i);
     }
 
     // Pin retention: stop evicting (used by full-pass ops — search / sort /
     // filter / stats — that must read every row). Already-evicted batches can't
     // be recovered (forward-only stream); evicted_any() reports that case.
-    void set_retain_all(bool b) override { retain_all_ = b; }
-    bool evicted_any() const override { return evicted_any_; }
-    int64_t chunk_bytes(int i) const override { return stream_chunk_bytes(batches_, i); }
+    void set_retain_all(bool b) override { batches_.pin(b); }
+    bool evicted_any() const override { return batches_.evicted_any(); }
+    int64_t chunk_bytes(int i) const override { return batches_.bytes(i); }
 
     void ensure(int i) override {
-        while (!all_read_ && (int)batches_.size() <= i)
+        while (!all_read_ && batches_.size() <= i)
             (void)advance();
     }
 
     arrow::Status read_chunk(int i, const std::vector<int>& col_indices,
                               std::shared_ptr<arrow::Table>* out) override {
         ensure(i);
-        if (i >= (int)batches_.size())
+        if (i >= batches_.size())
             return arrow::Status::IndexError("chunk ", i, " out of range");
         if (!batches_[i])
             return arrow::Status::CapacityError(

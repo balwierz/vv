@@ -101,6 +101,7 @@ extern "C" {
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <strings.h>
 #include <clocale>
@@ -1089,15 +1090,17 @@ std::shared_ptr<arrow::Table> batch_slice_to_table(
 // test suite to force eviction on a modest fixture). Operations that must see
 // the whole file at once (search / sort / filter / stats) pin retention first
 // (set_retain_all), so they keep their current behaviour.
+//
+// A run that prints and exits reads front to back and asks for a window of 4
+// (stream_forward_only); a viewer scrolls back over 64.
+inline std::atomic<int> g_stream_batches{64};
+inline void stream_forward_only() { g_stream_batches = 4; }
 inline int stream_batch_cap() {
-    static const int cap = [] {
-        if (const char* e = std::getenv("VV_STREAM_BATCH_CAP")) {
-            int v = std::atoi(e);
-            if (v > 0) return v;
-        }
-        return 64;
+    static const int asked = [] {
+        const char* e = std::getenv("VV_STREAM_BATCH_CAP");
+        return e ? std::max(0, std::atoi(e)) : 0;
     }();
-    return cap;
+    return asked > 0 ? asked : g_stream_batches.load(std::memory_order_relaxed);
 }
 
 // Per-batch byte budget for record-oriented streaming sources (FASTA/FASTQ).
@@ -1142,53 +1145,48 @@ inline int64_t stream_byte_cap() {
     return cap;
 }
 
-// Append a freshly-decoded batch to a forward-only streaming source's storage:
-// record its (first_row, num_rows) metadata (kept forever, so chunk_meta() /
-// total_rows() stay exact after eviction) and enforce the bounded trailing
-// window — free the batch that just fell out, unless retention is pinned. The
-// freed slot stays in `batches` as nullptr so indices remain stable; callers
-// detect it (read_chunk returns CapacityError). Shared by every forward-only
-// source.
-inline void stream_retain(
-        std::vector<std::shared_ptr<arrow::RecordBatch>>& batches,
-        std::vector<int64_t>& first_row,
-        std::vector<int64_t>& num_rows,
-        int64_t& rows_so_far,
-        bool retain_all, bool& evicted_any,
-        std::shared_ptr<arrow::RecordBatch> batch) {
-    first_row.push_back(rows_so_far);
-    num_rows.push_back(batch->num_rows());
-    rows_so_far += batch->num_rows();
-    batches.push_back(std::move(batch));
-    if (!retain_all) {
-        int drop = (int)batches.size() - stream_batch_cap();
-        if (drop > 0 && batches[drop - 1]) {
-            batches[drop - 1].reset();
-            evicted_any = true;
-        }
-        // Held batches are within the last stream_batch_cap(); sum them
-        // newest first and free the older ones past the byte cap.
-        const int n = (int)batches.size();
-        const int lo = std::max(0, n - stream_batch_cap());
-        int64_t held = 0;
-        for (int i = n - 1; i >= lo; --i) {
-            if (!batches[(size_t)i]) continue;
-            held += arrow::util::TotalBufferSize(*batches[(size_t)i]);
-            if (i < n - 2 && held > stream_byte_cap()) {
-                batches[(size_t)i].reset();
-                evicted_any = true;
-            }
+// The batches of a forward-only streaming source: the trailing window that is
+// still held, and the (first_row, num_rows) of every batch read, kept forever
+// so chunk_meta() / total_rows() stay exact. push() frees the oldest batches
+// past the window's count and byte bounds, unless pin(true) said to keep them
+// all. A freed batch reads as nullptr (read_chunk() returns CapacityError).
+class BatchWindow {
+    std::vector<std::shared_ptr<arrow::RecordBatch>> batches_;
+    std::vector<int64_t> first_row_, num_rows_, bytes_;
+    int64_t rows_    = 0;
+    int64_t held_    = 0;       // bytes of the batches from lo_ on
+    size_t  lo_      = 0;       // the first batch still held
+    bool    pinned_  = false;
+    bool    evicted_ = false;
+public:
+    void push(std::shared_ptr<arrow::RecordBatch> batch) {
+        first_row_.push_back(rows_);
+        num_rows_.push_back(batch->num_rows());
+        rows_ += batch->num_rows();
+        // Once per batch: the walk over a wide batch's buffers is not cheap.
+        bytes_.push_back(arrow::util::TotalBufferSize(*batch));
+        held_ += bytes_.back();
+        batches_.push_back(std::move(batch));
+        if (pinned_) return;
+        while (batches_.size() - lo_ > (size_t)stream_batch_cap() ||
+               (batches_.size() - lo_ > 2 && held_ > stream_byte_cap())) {
+            held_ -= bytes_[lo_];
+            batches_[lo_++].reset();
+            evicted_ = true;
         }
     }
-}
-
-// TabularSource::chunk_bytes for the sources above: the buffers of batch i,
-// -1 once it was released.
-inline int64_t stream_chunk_bytes(const std::vector<std::shared_ptr<arrow::RecordBatch>>& batches,
-                                  int i) {
-    if (i < 0 || i >= (int)batches.size() || !batches[(size_t)i]) return -1;
-    return arrow::util::TotalBufferSize(*batches[(size_t)i]);
-}
+    void pin(bool all) { pinned_ = all; }
+    bool evicted_any() const { return evicted_; }
+    int  size() const { return (int)batches_.size(); }
+    bool empty() const { return batches_.empty(); }
+    int64_t rows() const { return rows_; }              // read so far
+    const std::shared_ptr<arrow::RecordBatch>& operator[](size_t i) const { return batches_[i]; }
+    ChunkMeta meta(int i) const { return {first_row_[(size_t)i], num_rows_[(size_t)i]}; }
+    // TabularSource::chunk_bytes: -1 once the batch was released.
+    int64_t bytes(int i) const {
+        return i < 0 || i >= size() || !batches_[(size_t)i] ? -1 : bytes_[(size_t)i];
+    }
+};
 
 void split_delimited_line(const std::string& line, char delim,
                           std::vector<std::string>* out);

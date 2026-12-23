@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   which ended a query with other windows as well, and silent elsewhere. An
   absent FASTA sequence stays an error.
 
+- Exports of wide VCF files: 30,000 records of 2,504 samples take 1.2 s
+  instead of 7.4 s and 580 MB instead of 750 MB as TSV. `--expand` reads each
+  packed cell once, not once per key (120 keys, 20,000 records: 4.5 s to
+  0.1 s).
+- A run that prints and exits holds 4 batches of a file it reads front to
+  back, not 64: `--tsv` of a 3.2 M-record BAM needs 210 MB instead of 990 MB.
+
 ### Fixed
 - `-r` accepts thousands separators (`chr1:1,000-2,000`), a space after the
   comma between windows, contig names with colons (`HLA-A*01:01:1-100`) and,

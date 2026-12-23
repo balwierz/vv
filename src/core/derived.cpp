@@ -6,6 +6,8 @@
 
 #include "internal.hpp"
 
+#include <arrow/util/parallel.h>
+
 // ── Packed key=value columns (VCF INFO, GFF/GTF attributes) ─────────────────
 // These live ABOVE the VV_CORE_LIB guard on purpose. They used to sit inside
 // the ncurses frontend, which meant the TUI could show INFO as virtual columns
@@ -132,64 +134,55 @@ class ExpandedSource : public TabularSource {
     std::shared_ptr<arrow::Schema>  schema_;
     int                             n_inner_ = 0;
 
-    // Build one expanded column's array from the packed strings of a chunk.
-    arrow::Status build_key_array(const arrow::ChunkedArray& packed,
-                                   size_t ki,
-                                   std::shared_ptr<arrow::Array>* out) const {
-        const std::string& key = keys_[ki];
-        const arrow::Type::type t = types_[ki];
-        arrow::StringBuilder sb;
-        arrow::Int64Builder  ib;
-        arrow::DoubleBuilder db;
-        arrow::BooleanBuilder bb;
+    // The arrays of the keys `ks` (indices into keys_, no repeats) from the
+    // packed strings of a chunk. Each cell is parsed once, for all of them.
+    arrow::Status build_key_arrays(const arrow::ChunkedArray& packed, const std::vector<int>& ks,
+                                   std::vector<std::shared_ptr<arrow::Array>>* out) const {
+        const size_t n = ks.size();
+        std::vector<std::unique_ptr<arrow::ArrayBuilder>> b(n);
+        std::unordered_map<std::string_view, size_t> slot;
+        for (size_t k = 0; k < n; ++k) {
+            ARROW_RETURN_NOT_OK(arrow::MakeBuilder(arrow::default_memory_pool(),
+                                                   arrow_type_for_id(types_[(size_t)ks[k]]), &b[k]));
+            ARROW_RETURN_NOT_OK(b[k]->Reserve(packed.length()));
+            slot.emplace(keys_[(size_t)ks[k]], k);
+        }
+        std::vector<const std::string*> val(n);          // this cell's values; null: absent
         for (const auto& chunk : packed.chunks()) {
             for (int64_t r = 0; r < chunk->length(); ++r) {
-                bool found = false;
-                std::string val;
+                std::fill(val.begin(), val.end(), nullptr);
+                std::vector<std::pair<std::string, std::string>> kvs;
                 if (!chunk->IsNull(r)) {
                     const std::string raw = cell_to_string(*chunk, r);
-                    if (raw != NULL_SYMBOL) {
-                        for (auto& kv : parse_kv_list(raw)) {
-                            if (kv.first == key) { found = true; val = kv.second; break; }
-                        }
-                    }
+                    if (raw != NULL_SYMBOL) kvs = parse_kv_list(raw);
                 }
-                switch (t) {
-                    case arrow::Type::BOOL:
-                        // A VCF Flag is present-or-absent, never null.
-                        ARROW_RETURN_NOT_OK(bb.Append(found));
-                        break;
-                    case arrow::Type::INT64:
-                        if (!found || val.empty()) ARROW_RETURN_NOT_OK(ib.AppendNull());
-                        else {
-                            NumberLiteral v;
-                            if (!parse_number(val, &v) || v.kind != NumberLiteral::Int)
-                                ARROW_RETURN_NOT_OK(ib.AppendNull());
-                            else
-                                ARROW_RETURN_NOT_OK(ib.Append(v.i));
-                        }
-                        break;
-                    case arrow::Type::DOUBLE:
-                        if (!found || val.empty()) ARROW_RETURN_NOT_OK(db.AppendNull());
-                        else {
-                            double d;
-                            if (!vcf_float(val, &d)) ARROW_RETURN_NOT_OK(db.AppendNull());
-                            else                     ARROW_RETURN_NOT_OK(db.Append(d));
-                        }
-                        break;
-                    default:
-                        // A key that is absent is null; a bare flag-like key
-                        // that is present with no value is an empty string.
-                        if (!found) ARROW_RETURN_NOT_OK(sb.AppendNull());
-                        else        ARROW_RETURN_NOT_OK(sb.Append(val));
-                }
+                for (const auto& kv : kvs)               // a repeated key: its first value
+                    if (const auto it = slot.find(kv.first); it != slot.end() && !val[it->second])
+                        val[it->second] = &kv.second;
+                for (size_t k = 0; k < n; ++k)
+                    ARROW_RETURN_NOT_OK(append_kv(b[k].get(), types_[(size_t)ks[k]], val[k]));
             }
         }
+        out->resize(n);
+        for (size_t k = 0; k < n; ++k) ARROW_RETURN_NOT_OK(b[k]->Finish(&(*out)[k]));
+        return arrow::Status::OK();
+    }
+    static arrow::Status append_kv(arrow::ArrayBuilder* b, arrow::Type::type t, const std::string* val) {
         switch (t) {
-            case arrow::Type::BOOL:   return bb.Finish(out);
-            case arrow::Type::INT64:  return ib.Finish(out);
-            case arrow::Type::DOUBLE: return db.Finish(out);
-            default:                  return sb.Finish(out);
+            case arrow::Type::BOOL:      // a VCF Flag is present or absent, never null
+                return static_cast<arrow::BooleanBuilder*>(b)->Append(val != nullptr);
+            case arrow::Type::INT64: {
+                NumberLiteral v;
+                if (!val || !parse_number(*val, &v) || v.kind != NumberLiteral::Int) return b->AppendNull();
+                return static_cast<arrow::Int64Builder*>(b)->Append(v.i);
+            }
+            case arrow::Type::DOUBLE: {
+                double d;
+                if (!val || !vcf_float(*val, &d)) return b->AppendNull();
+                return static_cast<arrow::DoubleBuilder*>(b)->Append(d);
+            }
+            default:                     // a flag-like key without a value is ""
+                return val ? static_cast<arrow::StringBuilder*>(b)->Append(*val) : b->AppendNull();
         }
     }
 
@@ -330,31 +323,25 @@ public:
                                       : inner_->read_chunk(i, inner_req, &in_tbl));
         if (!in_tbl) { *out = nullptr; return arrow::Status::OK(); }
 
-        auto pos_of = [&](int inner_idx) {
-            for (size_t k = 0; k < inner_req.size(); ++k)
-                if (inner_req[k] == inner_idx) return (int)k;
-            return -1;
-        };
+        std::unordered_map<int, int> pos;                // inner column → place in in_tbl
+        for (size_t k = 0; k < inner_req.size(); ++k) pos.emplace(inner_req[k], (int)k);
+
+        std::vector<int> keys;                           // the expanded columns asked for
+        std::unordered_map<int, size_t> key_at;
+        for (int c : col_indices)
+            if (c >= n_inner_ && key_at.emplace(c - n_inner_, keys.size()).second) keys.push_back(c - n_inner_);
+        std::vector<std::shared_ptr<arrow::Array>> expanded;
+        if (!keys.empty()) ARROW_RETURN_NOT_OK(build_key_arrays(*in_tbl->column(pos.at(src_col_)), keys, &expanded));
 
         // Assemble in the caller's requested order — write_delimited and
         // friends index the result by position within col_indices.
         arrow::FieldVector fields;
         std::vector<std::shared_ptr<arrow::ChunkedArray>> cols;
         for (int c : col_indices) {
-            if (c < n_inner_) {
-                int p = pos_of(c);
-                if (p < 0) return arrow::Status::Invalid("expand: lost inner column");
-                fields.push_back(schema_->field(c));
-                cols.push_back(in_tbl->column(p));
-            } else {
-                int p = pos_of(src_col_);
-                if (p < 0) return arrow::Status::Invalid("expand: missing packed column");
-                std::shared_ptr<arrow::Array> arr;
-                ARROW_RETURN_NOT_OK(build_key_array(*in_tbl->column(p),
-                                                     (size_t)(c - n_inner_), &arr));
-                fields.push_back(schema_->field(c));
-                cols.push_back(std::make_shared<arrow::ChunkedArray>(arr));
-            }
+            fields.push_back(schema_->field(c));
+            cols.push_back(c < n_inner_
+                               ? in_tbl->column(pos.at(c))
+                               : std::make_shared<arrow::ChunkedArray>(expanded[key_at.at(c - n_inner_)]));
         }
         *out = arrow::Table::Make(arrow::schema(fields), cols, in_tbl->num_rows());
         return arrow::Status::OK();
@@ -1219,8 +1206,11 @@ public:
         // Inner columns needed: the passed-through ones, plus FORMAT and the
         // samples whenever a sample-derived column is asked for.
         std::vector<int> need;
+        std::vector<int> at((size_t)inner_->schema()->num_fields(), -1);   // inner column → place in `need`
         auto want = [&](int c) {
-            if (std::find(need.begin(), need.end(), c) == need.end()) need.push_back(c);
+            if (at[(size_t)c] >= 0) return;
+            at[(size_t)c] = (int)need.size();
+            need.push_back(c);
         };
         bool any_field = false;
         for (int c : col_indices) {
@@ -1269,7 +1259,7 @@ public:
         std::vector<arrow::ArrayVector> parts(col_indices.size());
         for (int64_t r0 = 0; r0 < n_all || (n_all == 0 && r0 == 0); r0 += step) {
             std::vector<std::shared_ptr<arrow::Array>> cols;
-            ARROW_RETURN_NOT_OK(derive(*in->Slice(r0, std::min(step, n_all - r0)), need, col_indices,
+            ARROW_RETURN_NOT_OK(derive(*in->Slice(r0, std::min(step, n_all - r0)), at, col_indices,
                                        any_field, &cols));
             for (size_t k = 0; k < cols.size(); ++k) parts[k].push_back(std::move(cols[k]));
             if (n_all == 0) break;
@@ -1283,15 +1273,36 @@ public:
         return arrow::Status::OK();
     }
 
-    // The output columns `col_indices` for the records of `in` (the inner
-    // columns `need`, in that order).
-    arrow::Status derive(const arrow::Table& in_t, const std::vector<int>& need,
+    // One sample's column as structs. `keys`: per record, its FORMAT key → def.
+    arrow::Status sample_structs(const arrow::ChunkedArray& col, const std::vector<std::vector<int>>& keys,
+                                 std::shared_ptr<arrow::Array>* out) const {
+        std::unique_ptr<arrow::ArrayBuilder> ub;
+        ARROW_RETURN_NOT_OK(arrow::MakeBuilder(arrow::default_memory_pool(), struct_type_, &ub));
+        auto* sb = static_cast<arrow::StructBuilder*>(ub.get());
+        Strs sc;
+        ARROW_RETURN_NOT_OK(make_strs(col, &sc));
+        std::vector<std::string_view> tok;
+        std::vector<char> has;
+        for (size_t r = 0; r < keys.size(); ++r) {
+            const std::string_view v = sc.get((int64_t)r);
+            const bool missing = v.empty() || v == ".";
+            ARROW_RETURN_NOT_OK(sb->Append(!missing));
+            if (!missing) split_sample(v, keys[r], &tok, &has);
+            for (size_t k = 0; k < defs_.size(); ++k)
+                ARROW_RETURN_NOT_OK(!missing && has[k]
+                                        ? append_value(sb->field_builder((int)k), defs_[k].kind, tok[k])
+                                        : sb->field_builder((int)k)->AppendNull());
+        }
+        return sb->Finish(out);
+    }
+
+    // The output columns `col_indices` for the records of `in`; inner column c
+    // is its column at[c].
+    arrow::Status derive(const arrow::Table& in_t, const std::vector<int>& at,
                          const std::vector<int>& col_indices, bool any_field,
                          std::vector<std::shared_ptr<arrow::Array>>* cols_out) {
         const arrow::Table* in = &in_t;
-        auto col_of = [&](int inner_c) {
-            return in->column((int)(std::find(need.begin(), need.end(), inner_c) - need.begin()));
-        };
+        auto col_of = [&](int inner_c) { return in->column(at[(size_t)inner_c]); };
         const int64_t n = in->num_rows();
         const int64_t S = long_ ? nsamp() : 1;
         std::vector<std::vector<int>> kd;                 // per row: key → def
@@ -1325,6 +1336,7 @@ public:
                 }
         }
         std::vector<std::shared_ptr<arrow::Array>>& cols = *cols_out;
+        std::vector<size_t> sampled;                      // places in cols of the sample structs
         for (int c : col_indices) {
             const OutCol& oc = out_[(size_t)c];
             std::shared_ptr<arrow::Array> arr;
@@ -1363,34 +1375,27 @@ public:
                 } else {
                     arr = field_done[(size_t)oc.idx];
                 }
-            } else {                                      // Sample → struct
-                std::unique_ptr<arrow::ArrayBuilder> ub;
-                ARROW_RETURN_NOT_OK(arrow::MakeBuilder(arrow::default_memory_pool(), struct_type_, &ub));
-                auto* sb = static_cast<arrow::StructBuilder*>(ub.get());
-                Strs sc;
-                ARROW_RETURN_NOT_OK(make_strs(*col_of(oc.inner), &sc));
-                const auto& K = keys();
-                std::vector<std::string_view> tok;
-                std::vector<char> has;
-                for (int64_t r = 0; r < n; ++r) {
-                    const std::string_view v = sc.get(r);
-                    if (v.empty() || v == ".") {
-                        for (size_t k = 0; k < defs_.size(); ++k)
-                            ARROW_RETURN_NOT_OK(sb->field_builder((int)k)->AppendNull());
-                        ARROW_RETURN_NOT_OK(sb->Append(false));
-                        continue;
-                    }
-                    ARROW_RETURN_NOT_OK(sb->Append(true));
-                    split_sample(v, K[(size_t)r], &tok, &has);
-                    for (size_t k = 0; k < defs_.size(); ++k)
-                        ARROW_RETURN_NOT_OK(has[k] ? append_value(sb->field_builder((int)k), defs_[k].kind, tok[k])
-                                                   : sb->field_builder((int)k)->AppendNull());
-                }
-                ARROW_RETURN_NOT_OK(sb->Finish(&arr));
+            } else {                                      // Sample → struct, below
+                sampled.push_back(cols.size());
             }
             cols.push_back(std::move(arr));
         }
-        return arrow::Status::OK();
+        if (sampled.empty()) return arrow::Status::OK();
+        // Each sample is a column of its own: with many, convert them on
+        // Arrow's threads, a run of columns at a time.
+        const auto& K = keys();
+        auto run = [&](size_t a, size_t b) {
+            for (size_t k = a; k < b; ++k) {
+                const size_t c = sampled[k];
+                ARROW_RETURN_NOT_OK(sample_structs(*col_of(out_[(size_t)col_indices[c]].inner), K, &cols[c]));
+            }
+            return arrow::Status::OK();
+        };
+        constexpr size_t kRun = 64;
+        if (sampled.size() <= kRun) return run(0, sampled.size());
+        return arrow::internal::ParallelFor((int)((sampled.size() + kRun - 1) / kRun), [&](int t) {
+            return run((size_t)t * kRun, std::min(sampled.size(), ((size_t)t + 1) * kRun));
+        });
     }
 
     int64_t total_rows() const override {
