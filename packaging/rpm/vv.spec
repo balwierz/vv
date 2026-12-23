@@ -22,7 +22,7 @@
 %global xlsxio_version 0.2.36
 
 Name:           vv
-Version:        1.39.0
+Version:        1.39.1
 Release:        1%{?dist}
 Summary:        Universal data/genomic file viewer (Parquet, Arrow, HDF5, BAM, VCF, BED, …)
 License:        MIT
@@ -137,6 +137,10 @@ XLSXIO_A="$(echo $PWD/xlsxio-local/lib*/libxlsxio_read.a)"
 %{_datadir}/thumbnailers/vv.thumbnailer
 
 %changelog
+* Wed Dec 23 2026 Piotr Balwierz <piotr.balwierz@genomika.ai> - 1.39.1-1
+- Update to 1.39.1: fixes for wrong results in filters, sorting, regions,
+  quoted text, AnnData, SQLite, R matrices and pileups, and for crashes of vvg
+  and the terminal viewer.
 * Mon Dec 07 2026 Piotr Balwierz <piotr.balwierz@genomika.ai> - 1.39.0-1
 - Update to 1.39.0: vvg zooms its data views (Ctrl++, Ctrl+-, Ctrl+0), has
   keys for tabs, the previous Find match and the cursor column, and a

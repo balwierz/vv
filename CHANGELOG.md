@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.39.1] - 2026-12-23
+
+Fixes for results that were wrong without a message, and for crashes. Some
+commands that ran are now errors: a filter that cannot match its column, two
+outputs in one run, an option value or a `--regions-file` line that vv cannot
+read.
+
 ### Fixed
 - A double quote in SAM, VCF, GFF, BED, PAF, mpileup, pairs, BEDPE and BLAST
   text is an ordinary character. A field that began with one (a base quality
@@ -24,7 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   operator on a column that is not text, a comparison on a list, struct or
   map, a value or `in (…)` member that is not wholly a number or date
   (`1.5abc` was read as 1.5, `day > 2024-01-01` as 2024), and a trailing
-  `AND` / `OR`. An unquoted date is accepted; numbers below 2.2e-308 are.
+  `AND` / `OR`. An unquoted date and
+  numbers below 2.2e-308 are accepted.
 - `--expand INFO`: a value that only begins with a number (`12abc`) in an
   Integer or Float field is null instead of that number.
 - Sorting (`--sort`, vvg, the terminal viewer) compares integers, uint64,
