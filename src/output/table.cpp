@@ -158,7 +158,7 @@ std::string print_vertical_table(TabularSource& src, const Config& cfg) {
 
     std::shared_ptr<arrow::Table> data;
     if (cfg.head_rows > 0 && !have_filter) {
-        (void)src.read_first(rows_wanted, read_indices, &data);
+        note_chunk_error(src.read_first(rows_wanted, read_indices, &data));
     } else {
         int64_t need = rows_wanted;
         for (int c = 0; need > 0; ++c) {
@@ -343,7 +343,7 @@ std::string print_table(TabularSource& src, const Config& cfg,
     // the fast path when --filter is active.
     std::shared_ptr<arrow::Table> data;
     if (cfg.head_rows > 0 && !have_filter) {
-        (void)src.read_first(rows_wanted, read_indices, &data);
+        note_chunk_error(src.read_first(rows_wanted, read_indices, &data));
     } else {
         int64_t need = rows_wanted;
         for (int c = 0; need > 0; ++c) {

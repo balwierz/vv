@@ -604,6 +604,9 @@ FILE* out_stream();
 // Write text to the current export sink: out_stream(), or its hash.
 void out_write(const char* p, size_t n);
 inline void out_putc(char c) { out_write(&c, 1); }
+// std::fwrite that remembers why a write failed (a full disk, a closed pipe).
+void file_write(const char* p, size_t n, FILE* out);
+int stdout_errno();   // the errno of the first failed write to stdout, or 0
 
 bool export_canceled();
 

@@ -555,6 +555,54 @@ static bool parse_percentiles(const std::string& list, std::vector<double>* out,
     return true;
 }
 
+// The value of an option that takes a whole number, at least `least`.
+static int64_t number_arg(const char* option, const char* text, int64_t least, int64_t most = INT_MAX) {
+    int64_t v = 0;
+    const char* end = text + std::strlen(text);
+    const auto [stop, ec] = std::from_chars(text, end, v);
+    if (stop == text || stop != end || (ec == std::errc() && v < least)) {
+        std::fprintf(stderr, "%s: '%s' is not a number of %lld or more\n", option, text, (long long)least);
+        std::exit(2);
+    }
+    if (ec != std::errc() || v > most) {
+        std::fprintf(stderr, "%s: '%s' is too large (at most %lld)\n", option, text, (long long)most);
+        std::exit(2);
+    }
+    return v;
+}
+
+// A run gives one answer in one form. Two of them would drop one without a
+// word. JSON is a form of most answers, a delimiter of some.
+static void refuse_two_outputs(const Config& cfg) {
+    std::vector<const char*> answers, forms;
+    if (cfg.check)        answers.push_back("--check");
+    if (cfg.diff)         answers.push_back("--diff");
+    if (cfg.validate)     answers.push_back("--validate");
+    if (cfg.list_columns) answers.push_back("--list-columns");
+    if (cfg.list_tabs)    answers.push_back("--list-tabs");
+    if (cfg.schema_only)  answers.push_back("--schema");
+    if (cfg.info)         answers.push_back("--info");
+    if (cfg.stats_only)   answers.push_back("--stats");
+    if (cfg.describe)     answers.push_back("--describe");
+    if (cfg.count)        answers.push_back("--count");
+    if (cfg.heatmap)      answers.push_back("--heatmap");
+    if (!cfg.unique_cols.empty()) answers.push_back("--value-counts");
+    const size_t n_answers = answers.size();
+    if (cfg.delimiter)    forms.push_back(cfg.delimiter == '\t' ? "--tsv" : cfg.delimiter == ',' ? "--csv" : "--delimiter");
+    if (cfg.json_array)   forms.push_back("--json");
+    if (cfg.json_lines)   forms.push_back("--ndjson");
+    if (cfg.md)           forms.push_back("--md");
+    if (!cfg.parquet_out.empty()) forms.push_back("--parquet");
+    if (!cfg.arrow_out.empty())   forms.push_back("--arrow");
+    const char *a = nullptr, *b = nullptr;
+    if (n_answers > 1)         { a = answers[0]; b = answers[1]; }
+    else if (forms.size() > 1) { a = forms[0];   b = forms[1]; }
+    else if (n_answers && (!cfg.parquet_out.empty() || !cfg.arrow_out.empty())) { a = answers[0]; b = forms[0]; }
+    if (!a) return;
+    std::fprintf(stderr, "vv: %s and %s are two outputs; a run gives one\n", a, b);
+    std::exit(2);
+}
+
 Config parse_args(int argc, char** argv) {
     const char* pileup_opt = nullptr;   // a --pileup filter option, if given
     bool percentiles_set = false;
@@ -593,13 +641,13 @@ Config parse_args(int argc, char** argv) {
             cfg.vertical       = true;
             cfg.no_interactive = true;
         } else if (!std::strcmp(argv[i], "-n") && i + 1 < argc) {
-            cfg.head_rows     = std::atoi(argv[++i]);
+            cfg.head_rows     = (int)number_arg("-n", argv[i + 1], 0); ++i;
             cfg.head_rows_set = true;
         } else if (!std::strcmp(argv[i], "-w") && i + 1 < argc) {
-            cfg.max_col_w = std::max(4, std::atoi(argv[++i]));
+            cfg.max_col_w = std::max(4, (int)number_arg("-w", argv[i + 1], 0)); ++i;
             cfg.max_col_w_set = true;
         } else if (!std::strcmp(argv[i], "-c") && i + 1 < argc) {
-            cfg.max_cols = std::atoi(argv[++i]);
+            cfg.max_cols = (int)number_arg("-c", argv[i + 1], 0); ++i;
             cfg.max_cols_set = true;
         } else if ((!std::strcmp(argv[i], "-r") ||
                     !std::strcmp(argv[i], "--region") ||
@@ -610,7 +658,7 @@ Config parse_args(int argc, char** argv) {
         } else if (!std::strcmp(argv[i], "--region-cols") && i + 1 < argc) {
             cfg.region_cols = argv[++i];
         } else if (!std::strcmp(argv[i], "--slop") && i + 1 < argc) {
-            cfg.slop = (int64_t)std::atoll(argv[++i]);
+            cfg.slop = number_arg("--slop", argv[i + 1], 0, INT64_MAX / 4); ++i;
         } else if (!std::strcmp(argv[i], "--coords") && i + 1 < argc) {
             const char* v = argv[++i];
             // NCBI / GenBank / tabix / VCF / samtools: 1-based inclusive
@@ -632,7 +680,7 @@ Config parse_args(int argc, char** argv) {
                 std::exit(2);
             }
         } else if (!std::strcmp(argv[i], "--tail") && i + 1 < argc) {
-            cfg.tail_rows     = std::max(0, std::atoi(argv[++i]));
+            cfg.tail_rows     = (int)number_arg("--tail", argv[i + 1], 0); ++i;
             cfg.tail_rows_set = true;
         } else if (!std::strcmp(argv[i], "--sort") && i + 1 < argc) {
             // COL, or COL:asc / COL:desc. Only a trailing :asc/:desc is a
@@ -652,9 +700,9 @@ Config parse_args(int argc, char** argv) {
             cfg.bam_tags = argv[++i];
         } else if ((!std::strcmp(argv[i], "-@") ||
                     !std::strcmp(argv[i], "--threads")) && i + 1 < argc) {
-            cfg.threads = std::max(0, std::atoi(argv[++i]));
+            cfg.threads = (int)number_arg("--threads", argv[i + 1], 0); ++i;
         } else if (!std::strcmp(argv[i], "--decode-threads") && i + 1 < argc) {
-            cfg.decode_threads = std::max(0, std::atoi(argv[++i]));
+            cfg.decode_threads = (int)number_arg("--decode-threads", argv[i + 1], 0); ++i;
         } else if (!std::strcmp(argv[i], "--parquet") && i + 1 < argc) {
             cfg.parquet_out = argv[++i];
         } else if ((!std::strcmp(argv[i], "--arrow") ||
@@ -744,7 +792,7 @@ Config parse_args(int argc, char** argv) {
                 std::exit(2);
             }
         } else if (!std::strcmp(argv[i], "--sample") && i + 1 < argc) {
-            cfg.sample_n = std::max(0, std::atoi(argv[++i]));
+            cfg.sample_n = (int)number_arg("--sample", argv[i + 1], 0); ++i;
         } else if (!std::strcmp(argv[i], "--filter") && i + 1 < argc) {
             cfg.filter_expr = argv[++i];
         } else if ((!std::strcmp(argv[i], "--select") ||
@@ -961,5 +1009,6 @@ Config parse_args(int argc, char** argv) {
         std::fprintf(stderr, "vv: %s applies to --pileup\n", pileup_opt);
         std::exit(2);
     }
+    refuse_two_outputs(cfg);
     return cfg;
 }

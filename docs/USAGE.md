@@ -972,7 +972,8 @@ machine-readable (`sum`, `std`, `percentiles: {"25%": …}`).
   values in all are kept (128 MiB, shared by the numeric columns, at least
   1024 each). A column with more is summarised from a uniform random sample
   of that size, and its percentiles show as `~value` (`"percentiles_sampled":
-  true` in JSON). Count, nulls, min, max, mean and std are always exact.
+  true` in JSON). Count, nulls, min, max, mean and std never use the sample;
+  min and max of an integer column show every digit.
 
 ## `--stats` (Parquet-only)
 
@@ -1427,7 +1428,8 @@ chr1	1000	1200	peak_2	0.2	1200
 
 Reservoir sampling of N rows uniformly without replacement, from the rows
 `--filter` keeps, shown in source order. Reads the whole source but holds
-only the sampled rows. Combines with every view / export mode.
+only the sampled rows. Combines with every view / export mode, and with the
+reports: `--sample 1000 --describe` summarises those rows.
 
 ## `--tail N`
 
@@ -1439,7 +1441,8 @@ chr2	7100	7200	0.95	[promoter, TF]
 ```
 
 The last N rows instead of the first N, through any active `--filter`.
-Combines with every view / export mode. Parquet and ORC read only the
+Combines with every view / export mode and with `--describe`, `--count` and
+`--value-counts`, which then report on those rows. Parquet and ORC read only the
 trailing row groups / stripes (and, to count the total, the rest — with
 `--filter`, only the filter's columns); streaming sources (TSV, BAM, BCF,
 FASTX, …) are read through, holding just the last chunks.

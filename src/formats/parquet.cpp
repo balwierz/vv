@@ -1179,8 +1179,8 @@ public:
             });
             for (size_t i : by_group) {
                 std::shared_ptr<arrow::Table> t;
-                if (self->read_chunk((int)i, {self->j_chrom_}, &t).ok() && t)
-                    self->slice_count_[i] = t->num_rows();
+                if (auto st = self->read_chunk((int)i, {self->j_chrom_}, &t); !st.ok()) return st.ToString();
+                if (t) self->slice_count_[i] = t->num_rows();
             }
             int64_t exact = 0;
             for (size_t i = 0; i < self->slices_.size(); ++i) {

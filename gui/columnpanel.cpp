@@ -359,7 +359,7 @@ void ColumnPanel::showSummary(const ColumnSummary& s, int digits,
         add(tr("Mean"), stat(s.mean, fd));
         if (!s.temporal) add(tr("Std"), s.has_std ? num(s.std, fd) : QStringLiteral("-"),
                               tr("standard deviation, n - 1 denominator"));
-        add(tr("Min"), stat(s.min, digits));
+        add(tr("Min"), s.min_text.empty() ? stat(s.min, digits) : QString::fromStdString(s.min_text));
         static const char* kPct[] = {"25%", "Median", "75%"};
         const QString approx = s.percentiles_sampled
             ? tr("estimated from a uniform random sample of the values") : QString();
@@ -368,7 +368,7 @@ void ColumnPanel::showSummary(const ColumnSummary& s, int digits,
                 (s.percentiles_sampled ? QStringLiteral("~") : QString()) +
                     stat(s.percentiles[i], fd),
                 approx);
-        add(tr("Max"), stat(s.max, digits));
+        add(tr("Max"), s.max_text.empty() ? stat(s.max, digits) : QString::fromStdString(s.max_text));
     } else if (!s.numeric && s.count > 0) {
         add(tr("Min"), QString::fromStdString(s.s_min));
         add(tr("Max"), QString::fromStdString(s.s_max));

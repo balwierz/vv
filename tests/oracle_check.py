@@ -632,6 +632,67 @@ def damaged_file_behind_an_index(rng):
         assert rc == 1, "%s: exit %d" % (mode, rc)
 
 
+@case(needs=("pyarrow",))
+def answers_are_whole_or_errors(rng):
+    """--tail / --sample / --distinct before the reports, exact extremes, a
+    lost output, a damaged page and options that cannot be meant."""
+    import json
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    n = 5000
+    big = [rng.choice((1, -1)) * (2 ** 53 + rng.randint(0, 10 ** 6)) for _ in range(n)]
+    past = [2 ** 63 + rng.randint(0, 10 ** 6) for _ in range(n)]
+    name = [rng.choice("abcde") for _ in range(n)]
+    t = pa.table({"i": pa.array(big), "u": pa.array(past, pa.uint64()), "s": name})
+    f = path("a.parquet")
+    pq.write_table(t, f, row_group_size=700)
+    k = rng.randint(1, n)
+    for cut, rows in ((["--tail", str(k)], range(n - k, n)), ([], range(n))):
+        got = {c["column"]: c for c in json.loads(ok(*cut, "--describe", "--json", f))}
+        for col, v in (("i", big), ("u", past)):
+            same((got[col]["min"], got[col]["max"], got[col]["count"]),
+                 (min(v[i] for i in rows), max(v[i] for i in rows), len(rows)), "%s %s" % (cut, col))
+        same(ok(*cut, "--count", f).strip(), str(len(rows)), "count %s" % cut)
+    same(ok("--sample", str(k), "--count", f).strip(), str(k), "sample")
+    same(json.loads(ok("--distinct", "--select", "s", "--describe", "--json", f))[0]["count"], len(set(name)), "distinct")
+
+    pq.write_table(pa.table({"x": pa.array([5, None, 7, None])}), path("one.parquet"))
+    same([r[0] for r in rows_of(ok("--csv", path("one.parquet")), ",")], ["x", "5", "", "7", ""], "one column")
+    with open(path("one.csv"), "w") as o:
+        o.write(ok("--csv", path("one.parquet")))
+    same(ok("--count", path("one.csv")).strip(), "4", "one column, read again")
+
+    if os.path.exists("/dev/full"):
+        for mode in (["--tsv"], ["--json"], ["-t", "-n", "3"], ["--count"], ["--describe"]):
+            with open("/dev/full", "w") as full:
+                r = subprocess.run([VV, *mode, f], stdout=full, stderr=subprocess.PIPE, timeout=60)
+            assert r.returncode == 1 and b"No space" in r.stderr, (mode, r)
+    p = subprocess.Popen([VV, "--tsv", f], stdout=subprocess.PIPE, stderr=subprocess.PIPE, restore_signals=False)
+    p.stdout.readline()
+    p.stdout.close()
+    err = p.stderr.read()
+    p.stderr.close()
+    same((p.wait(), err), (0, b""), "a reader that stops early")
+
+    pq.write_table(pa.table({"chrom": ["chr1"] * n, "start": range(n), "end": range(1, n + 1)}),
+                   path("ok.parquet"), row_group_size=n, use_dictionary=False)
+    at = pq.ParquetFile(path("ok.parquet")).metadata.row_group(0).column(0).data_page_offset
+    data = bytearray(open(path("ok.parquet"), "rb").read())
+    data[at:at + 60] = bytes(60)
+    with open(path("bad.parquet"), "wb") as o:
+        o.write(data)
+    for mode in (["-t", "-n", "3"], ["--vertical", "-n", "3"], ["--count", "-r", "chr1:10-4000"], ["--tsv"]):
+        rc, _out, _err = run(*mode, path("bad.parquet"))
+        assert rc == 1, "damaged page, %s: exit %d" % (mode, rc)
+
+    for bad in (["-n", "abc"], ["-n", "5x"], ["--tail", "1.5"], ["--sample", ""], ["--slop", "-1"], ["-@", "x"],
+                ["--tsv", "--json"], ["--count", "--describe"], ["--tsv", "--parquet", path("no.parquet")],
+                ["--describe", "--arrow", path("no.arrow")]):
+        rc, out, _err = run(*bad, f)
+        assert rc == 2 and not out, "%s: exit %d" % (bad, rc)
+    assert not os.path.exists(path("no.parquet"))
+
+
 def available(name):
     """A Python module or a program."""
     import importlib.util

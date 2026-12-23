@@ -171,7 +171,7 @@ private:
     // Writes happen on the thread that made the writer (in submit / finish).
     void emit(const std::string& t) {
         if (hash_) hash_->update(t.data(), t.size());
-        else std::fwrite(t.data(), 1, t.size(), out_);
+        else file_write(t.data(), t.size(), out_);
     }
 
     FILE* out_;
@@ -214,12 +214,14 @@ void submit_delimited(OrderedWriter& writer, const std::shared_ptr<arrow::Table>
         (*proto)[ci].app = pick_appender(*(*proto)[ci].col->type());
     }
     if (threads > 1) prepare_columns(*table, cols);
-    auto fmt = [table, proto, show_cols, sep, check](int64_t r0, int64_t r1,
+    const bool blank_quoted = show_cols == 1 && sep != '\t';
+    auto fmt = [table, proto, show_cols, sep, check, blank_quoted](int64_t r0, int64_t r1,
                                                      std::string& buf) {
         thread_local std::vector<ColCursor> cur;   // no allocation per range
         cur.assign(proto->begin(), proto->end());
         for (auto& c : cur) c.seek(r0);
         for (int64_t r = r0; r < r1; ++r) {
+            const size_t row = buf.size();
             for (int ci = 0; ci < show_cols; ++ci) {
                 if (ci) buf += sep;
                 ColCursor& c = cur[ci];
@@ -231,6 +233,8 @@ void submit_delimited(OrderedWriter& writer, const std::shared_ptr<arrow::Table>
                 }
                 c.next();
             }
+            // One column, no value: CSV readers skip a blank line.
+            if (blank_quoted && buf.size() == row) buf += "\"\"";
             buf += '\n';
         }
     };
@@ -317,6 +321,7 @@ std::string write_delimited(TabularSource& src, const Config& cfg) {
     LateReadTally tally;      // read_filtered_chunk: split reads while matches are sparse
     for (int c = 0; rows_left > 0; ++c) {
         if (export_canceled()) return kExportCanceled;
+        if (stdout_errno()) break;   // main() reports it
         src.ensure(c);
         if (c >= src.num_chunks()) break;
 
@@ -917,7 +922,7 @@ std::string write_arrow(TabularSource& src, const Config& cfg) {
 void json_emit_string(const std::string& v) {
     std::string buf;
     json_append_string(buf, v);
-    std::fwrite(buf.data(), 1, buf.size(), out_stream());
+    file_write(buf.data(), buf.size(), out_stream());
 }
 
 // One Arrow cell as a JSON value, appended. Numbers go bare, strings are
@@ -1080,6 +1085,7 @@ std::string write_json(TabularSource& src, const Config& cfg) {
     LateReadTally tally;      // read_filtered_chunk: split reads while matches are sparse
     for (int c = 0; rows_left > 0; ++c) {
         if (export_canceled()) return kExportCanceled;
+        if (stdout_errno()) break;   // main() reports it
         src.ensure(c);
         if (c >= src.num_chunks()) break;
         std::shared_ptr<arrow::Table> chunk;

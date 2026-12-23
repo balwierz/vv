@@ -51,8 +51,21 @@ static int run_rereading(Config cfg, const ModeCtx& ctx);
 static int run_fingerprint(const Config& cfg, const ModeCtx& ctx);
 static const char* fingerprint_clash(const Config& cfg);
 
+static int run(int argc, char** argv);
+
 int main(int argc, char** argv) {
     init_console();
+    const int rc = run(argc, argv);
+    // A full disk shows up here at the latest: what stdio still holds is
+    // written now. A reader that has gone away (`| head`) is no failure.
+    int why = stdout_errno();
+    if (std::fflush(stdout) != 0 && !why) why = errno;
+    if ((!why && !std::ferror(stdout)) || why == EPIPE) return rc;
+    std::fprintf(stderr, "vv: writing the output failed%s%s\n", why ? ": " : "", why ? std::strerror(why) : "");
+    return rc ? rc : 1;
+}
+
+static int run(int argc, char** argv) {
     Config cfg = parse_args(argc, argv);
 #ifdef VV_NO_TUI
     if (cfg.interactive)
@@ -732,6 +745,51 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
         return 0;
     }
 
+    // --distinct: drop duplicate rows over the shown columns, then fall through
+    // to the normal path. Runs, as --sample and --tail do, before --describe /
+    // --count / --value-counts / --heatmap / output so they see
+    // the deduplicated set (`--distinct --count` counts distinct rows, and
+    // `--select chrom --distinct` lists distinct chromosomes). Materialises like
+    // --sort; it bakes in --select / --filter, so those are cleared inside.
+    if (cfg.distinct) {
+        std::string derr = build_distinct(src, cfg);
+        if (!derr.empty() && reread(*src)) return kReread;
+        if (!derr.empty()) { report(cfg.path, derr); return 1; }
+    }
+
+    // --sample N: reservoir-sample N rows, then fall through to normal output.
+    // build_sample applies --filter while reading, so clear it afterwards so
+    // the rendering layer doesn't redo the work.
+    if (cfg.sample_n > 0) {
+        std::string err = build_sample(src, cfg);
+        if (!err.empty() && reread(*src)) return kReread;
+        if (!err.empty()) { report(cfg.path, err); return 1; }
+        cfg.filter_expr.clear();
+        cfg.head_rows = 0; cfg.head_rows_set = false;  // sample IS the row set
+    }
+
+    // --tail N: keep only the last N rows. Like --sample, this fully
+    // materialises the result as a MemoryTableSource so every downstream
+    // view / export mode renders it identically.
+    // Plain text is the exception: build_tail() concatenates every chunk to
+    // slice off the last N rows, and `vv --tail 100 /var/log/syslog` is
+    // exactly the command where slurping the file is worst. emit_text_stream()
+    // keeps a bounded ring instead, so the pipe path skips this. The TUI still
+    // materialises (it needs random access), and mark_text() keeps the result
+    // rendering as text.
+    const bool text_tail_streams = src->is_text() && !tui_wanted(cfg) && !cfg.count && !cfg.describe &&
+                                   cfg.unique_cols.empty();
+    if (cfg.tail_rows > 0 && !text_tail_streams) {
+        bool was_text = src->is_text();
+        std::string err = build_tail(src, cfg);
+        if (!err.empty() && reread(*src)) return kReread;
+        if (!err.empty()) { report(cfg.path, err); return 1; }
+        if (was_text)
+            if (auto* m = dynamic_cast<MemoryTableSource*>(src.get())) m->mark_text();
+        cfg.filter_expr.clear();
+        cfg.head_rows = 0; cfg.head_rows_set = false;
+    }
+
     // --describe: per-column statistics.
     if (cfg.describe) {
         std::string err = print_describe(*src, cfg);
@@ -745,17 +803,6 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
         return 0;
     }
 
-    // --distinct: drop duplicate rows over the shown columns, then fall through
-    // to the normal path. Runs before --count / --heatmap / output so they see
-    // the deduplicated set (`--distinct --count` counts distinct rows, and
-    // `--select chrom --distinct` lists distinct chromosomes). Materialises like
-    // --sort; it bakes in --select / --filter, so those are cleared inside.
-    if (cfg.distinct) {
-        std::string derr = build_distinct(src, cfg);
-        if (!derr.empty() && reread(*src)) return kReread;
-        if (!derr.empty()) { report(cfg.path, derr); return 1; }
-    }
-
     // --count: row count and exit. Reflects any -r region (baked into
     // total_rows()); with --filter, counts the matching rows via a scan.
     if (cfg.count) {
@@ -765,6 +812,7 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
         // without reading them (samtools idxstats / bcftools index --stats).
         // --samples long makes one row per record × sample, so it scans.
         if (cfg.filter_expr.empty() && cfg.region.empty() && !cfg.no_windows && !cfg.distinct &&
+            cfg.sample_n == 0 && !cfg.tail_rows_set &&
             !cfg.pileup && !cfg.contigs && cfg.tab.empty() && cfg.samples != "long" &&
             read_index_stats(cfg.path, &ix, cfg.index_path)) {
             total = (int64_t)ix.total();
@@ -820,38 +868,6 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
             return 1;
         }
         return 0;
-    }
-
-    // --sample N: reservoir-sample N rows, then fall through to normal output.
-    // build_sample applies --filter while reading, so clear it afterwards so
-    // the rendering layer doesn't redo the work.
-    if (cfg.sample_n > 0) {
-        std::string err = build_sample(src, cfg);
-        if (!err.empty() && reread(*src)) return kReread;
-        if (!err.empty()) { report(cfg.path, err); return 1; }
-        cfg.filter_expr.clear();
-        cfg.head_rows = 0; cfg.head_rows_set = false;  // sample IS the row set
-    }
-
-    // --tail N: keep only the last N rows. Like --sample, this fully
-    // materialises the result as a MemoryTableSource so every downstream
-    // view / export mode renders it identically.
-    // Plain text is the exception: build_tail() concatenates every chunk to
-    // slice off the last N rows, and `vv --tail 100 /var/log/syslog` is
-    // exactly the command where slurping the file is worst. emit_text_stream()
-    // keeps a bounded ring instead, so the pipe path skips this. The TUI still
-    // materialises (it needs random access), and mark_text() keeps the result
-    // rendering as text.
-    const bool text_tail_streams = src->is_text() && !tui_wanted(cfg);
-    if (cfg.tail_rows > 0 && !text_tail_streams) {
-        bool was_text = src->is_text();
-        std::string err = build_tail(src, cfg);
-        if (!err.empty() && reread(*src)) return kReread;
-        if (!err.empty()) { report(cfg.path, err); return 1; }
-        if (was_text)
-            if (auto* m = dynamic_cast<MemoryTableSource*>(src.get())) m->mark_text();
-        cfg.filter_expr.clear();
-        cfg.head_rows = 0; cfg.head_rows_set = false;
     }
 
     // The TUI opens with --select / --filter / --sort as its own live state
@@ -1074,7 +1090,12 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
                 for (auto& sib : sibs) tabs.push_back(std::move(sib));
                 std::string terr = render_multitab_table(tabs, cfg);
                 if (!terr.empty()) { report(cfg.path, terr); return 1; }
-                return 0;   // src moved into tabs; skip the read_status check
+                for (const auto& t : tabs)
+                    if (auto st = run_read_status(*t); !st.ok()) {
+                        report(cfg.path, shorten_reader_error(st.ToString()));
+                        return 1;
+                    }
+                return 0;
             }
         }
         std::string terr = cfg.vertical ? print_vertical_table(*src, cfg)

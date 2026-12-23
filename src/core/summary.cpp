@@ -12,13 +12,19 @@
 
 namespace {
 
-struct Acc {
+// One per column, each filled by one thread at a time: whole cache lines, so
+// that neighbours do not slow each other down.
+struct alignas(128) Acc {
     bool        numeric = false, track = false;
     int64_t     count = 0, nulls = 0;
     double      d_min = std::numeric_limits<double>::infinity();
     double      d_max = -std::numeric_limits<double>::infinity();
     long double sum = 0.0L;
     std::string s_min, s_max;
+    // An integer column's extremes: a double rounds past 2^53. uint64 values
+    // are kept with the sign bit flipped, which keeps their order.
+    bool        whole = false, whole_u64 = false;
+    int64_t     i_min = INT64_MAX, i_max = INT64_MIN;
     // Standard deviation by Welford's update (stable where a sum of squares
     // cancels).
     int64_t     w_n = 0;
@@ -33,6 +39,36 @@ struct Acc {
     bool        overflow = false;
 };
 
+// Take an integer array's extremes into a.i_min / a.i_max.
+template <typename ArrayT>
+void widen_by(Acc& a, const arrow::Array& ch) {
+    const auto& arr = static_cast<const ArrayT&>(ch);
+    int64_t lo = a.i_min, hi = a.i_max;
+    const bool nulls = arr.null_count() > 0;
+    for (int64_t r = 0, n = arr.length(); r < n; ++r) {
+        if (nulls && arr.IsNull(r)) continue;
+        int64_t v;
+        if constexpr (std::is_same_v<ArrayT, arrow::UInt64Array>) v = (int64_t)(arr.Value(r) ^ (1ULL << 63));
+        else v = (int64_t)arr.Value(r);
+        lo = std::min(lo, v);
+        hi = std::max(hi, v);
+    }
+    a.i_min = lo;
+    a.i_max = hi;
+}
+void widen(Acc& a, const arrow::Array& ch) {
+    switch (ch.type_id()) {
+        case arrow::Type::INT8:   return widen_by<arrow::Int8Array>(a, ch);
+        case arrow::Type::INT16:  return widen_by<arrow::Int16Array>(a, ch);
+        case arrow::Type::INT32:  return widen_by<arrow::Int32Array>(a, ch);
+        case arrow::Type::INT64:  return widen_by<arrow::Int64Array>(a, ch);
+        case arrow::Type::UINT8:  return widen_by<arrow::UInt8Array>(a, ch);
+        case arrow::Type::UINT16: return widen_by<arrow::UInt16Array>(a, ch);
+        case arrow::Type::UINT32: return widen_by<arrow::UInt32Array>(a, ch);
+        case arrow::Type::UINT64: return widen_by<arrow::UInt64Array>(a, ch);
+        default: return;
+    }
+}
 
 }  // namespace
 
@@ -87,6 +123,8 @@ std::string summarize_columns(TabularSource& src, const SummaryOptions& opt,
         cs.temporal = cs.numeric && is_date_or_timestamp(*f->type());
         acc[k].numeric = cs.numeric;
         acc[k].track   = opt.value_counts || !cs.numeric;
+        acc[k].whole     = is_integer_type(f->type()->id());
+        acc[k].whole_u64 = f->type()->id() == arrow::Type::UINT64;
         n_numeric += cs.numeric;
     }
 
@@ -140,6 +178,7 @@ std::string summarize_columns(TabularSource& src, const SummaryOptions& opt,
             Acc& a = acc[k];
             for (auto& ch : tbl->column(pos[k])->chunks()) {
                 const int64_t len = ch->length();
+                if (a.whole) widen(a, *ch);
                 for (int64_t r = 0; r < len; ++r) {
                     if (ch->IsNull(r)) { a.nulls++; continue; }
                     a.count++;
@@ -216,6 +255,13 @@ std::string summarize_columns(TabularSource& src, const SummaryOptions& opt,
         if (cs.numeric) {
             cs.min  = a.d_min;
             cs.max  = a.d_max;
+            if (a.whole && a.i_min <= a.i_max) {
+                auto text = [&](int64_t v) {
+                    return a.whole_u64 ? std::to_string((uint64_t)v ^ (1ULL << 63)) : std::to_string(v);
+                };
+                cs.min_text = text(a.i_min);
+                cs.max_text = text(a.i_max);
+            }
             cs.sum  = (double)a.sum;
             cs.mean = a.count ? (double)(a.sum / (long double)a.count) : 0;
             // n - 1 in the denominator, as R's sd() and pandas' std().

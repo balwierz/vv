@@ -73,6 +73,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the whole chromosome. An end before the start is an error.
 - `-r` on a tabix-indexed file reports a damaged block instead of ending the
   output there with exit 0.
+- **Output that cannot be written** (a full disk) is an error with exit 1; it
+  was exit 0. A reader that closes the pipe early (`| head`) is not an error.
+- `--tail`, `--sample` and `--distinct` apply before `--describe`, `--count`
+  and `--value-counts`, which reported on the whole file.
+- Two outputs in one run (`--tsv --parquet F`, `--count --describe`) are an
+  error; one of them was dropped. So is an option value that is not wholly a
+  number: `-n abc` showed every row.
+- `-t`, `--vertical` and `--count -r` exit 1 when a part of the file cannot be
+  read.
+- `--describe` and vvg's column statistics show the minimum and maximum of an
+  integer column with every digit.
+- `--csv` of one column writes an empty value as `""`: CSV readers skip the
+  blank line it was.
 
 ## [1.39.0] - 2026-12-07
 

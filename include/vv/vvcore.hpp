@@ -326,6 +326,7 @@ struct ColumnSummary {
     int64_t     nulls = 0;              // count + nulls = rows summarised
     // Numeric. min / max are ±inf when no value converted; mean = sum / count.
     double      min = 0, max = 0, mean = 0, sum = 0;
+    std::string min_text, max_text;     // an integer column's, every digit (else "")
     double      std = 0;                // n - 1 denominator; valid when has_std
     bool        has_std = false;        // at least two values
     std::string s_min, s_max;           // non-numeric

@@ -395,7 +395,8 @@ std::string print_describe(TabularSource& src, const Config& cfg) {
                 if (cs.numeric) std::printf(",\"mean\":null,\"sum\":0");
             } else if (cs.numeric) {
                 std::printf(",\"min\":%s,\"max\":%s,\"mean\":%s,\"sum\":%s",
-                            jnum(cs.min).c_str(), jnum(cs.max).c_str(),
+                            cs.min_text.empty() ? jnum(cs.min).c_str() : cs.min_text.c_str(),
+                            cs.max_text.empty() ? jnum(cs.max).c_str() : cs.max_text.c_str(),
                             jnum(cs.mean).c_str(), jnum(cs.sum).c_str());
             } else {
                 std::printf(",\"min\":"); json_emit_string(cs.s_min);
@@ -460,8 +461,8 @@ std::string print_describe(TabularSource& src, const Config& cfg) {
         if (cs.count == 0) {
             mn = "-"; mx = "-"; me = "-";
         } else if (cs.numeric) {
-            mn = fmt(cs.min);
-            mx = fmt(cs.max);
+            mn = cs.min_text.empty() ? fmt(cs.min) : cs.min_text;
+            mx = cs.max_text.empty() ? fmt(cs.max) : cs.max_text;
             me = fmt(cs.mean);
         } else {
             mn = cs.s_min; mx = cs.s_max; me = "";

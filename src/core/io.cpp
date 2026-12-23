@@ -17,9 +17,17 @@ void export_count(int64_t rows) {
     if (t_export && t_export->progress) t_export->progress->rows += rows;
 }
 
+static std::atomic<int> g_stdout_errno{0};
+int stdout_errno() { return g_stdout_errno; }
+void file_write(const char* p, size_t n, FILE* out) {
+    if (std::fwrite(p, 1, n, out) == n || out != stdout) return;
+    int none = 0;
+    g_stdout_errno.compare_exchange_strong(none, errno ? errno : EIO);
+}
+
 void out_write(const char* p, size_t n) {
     if (t_export && t_export->hash) t_export->hash->update(p, n);
-    else std::fwrite(p, 1, n, out_stream());
+    else file_write(p, n, out_stream());
 }
 
 std::string csv_field_text(const std::string& val, char sep) {

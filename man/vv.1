@@ -836,7 +836,7 @@ default) decides by comparing row 0 against the types inferred from the
 rows below it: a value that fits a numeric or boolean column is data, a
 label over such a column is a header. A file with no informative column
 (all text) keeps its header. When row 0 is judged to be data, the
-columns are auto-named \fBf0\fR, \fBf1\fR, \(... and the table footer
+columns are auto-named \fBf0\fR, \fBf1\fR, ... and the table footer
 says so. \fBon\fR forces the first row to be treated as a header;
 \fBoff\fR forces it to be treated as data (auto-named columns). Applies
 to file inputs; a piped stream cannot be re-read, so its first row is
@@ -1280,7 +1280,7 @@ out-of-range values clamp to the last page).
 .IP \(bu 2
 \fB:w FILE\fR \(en write the view (filter, sort, shown columns) to
 \fIFILE\fR, in the format its extension names (.parquet, .arrow, .tsv,
-.csv, .json, .ndjson); \fB:w! FILE\fR replaces an existing file.
+\&.csv, .json, .ndjson); \fB:w! FILE\fR replaces an existing file.
 .IP \(bu 2
 \fB:region R\fR \(en read the tab's file again for region \fIR\fR, in
 the convention \fB\-r\fR takes (UCSC, or NCBI after \fB\-\-coords NCBI\fR);
@@ -1559,13 +1559,15 @@ an unknown
 .B \-\-select
 column, an unparseable
 .B \-\-filter
-expression, a read error that truncated the output, or more than one input
+expression, a read error that truncated the output, output that could not be
+written (a full disk), or more than one input
 file in a non\-interactive mode (extra positionals are only meaningful in the
 interactive viewer, which gives each file a tab).
 .TP
 .B 2
 An invalid command\-line option argument: a flag was missing its required value,
-or a value was not one of the accepted choices (e.g.
+a value was not one of the accepted choices or not a number where one is
+needed, or two outputs were asked for in one run (e.g.
 \fB\-\-image\-mode\fR, \fB\-\-coords\fR).
 .SH SEE ALSO
 .BR samtools (1),
