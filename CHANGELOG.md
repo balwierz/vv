@@ -39,6 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   back, not 64: `--tsv` of a 3.2 M-record BAM needs 210 MB instead of 990 MB.
 
 ### Fixed
+- vvg: a tab reloaded again before it was read, or closed and reopened as the
+  only tab, keeps its filter, sort, hidden columns and cursor; a reload fits
+  the columns of a filtered tab, and leaves text typed in the Filter box; the
+  Cancel button stays while any tab works; Find matches a number typed
+  without digit grouping; a position copied from a BED, VCF, GFF or BAM is
+  plain digits.
 - Terminal viewer: a text column right of the first screen is as wide as its
   cells, not as its header; the mouse wheel scrolls also when the cursor is at
   the edge of the screen; a click on a header puts the cursor on that column;

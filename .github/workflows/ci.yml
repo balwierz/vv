@@ -508,6 +508,12 @@ jobs:
           # A filter and a find entered while the tab loads are done once it has.
           VVG_WINTEST=1 VVG_TEST_READ_DELAY_MS=300 VVG_EARLY='1;Score > 0.5;0.9' ./build-gui/gui/vvg tests/data/tiny.csv tests/data/tiny.parquet \
             | grep -qxF 'early loading=1 rows=9 filter=Score > 0.5 found=0.9'
+          # Reloading twice before the tab is read keeps its filter, sort and
+          # hidden column, its columns are sized to the filtered cells, and text
+          # typed in the Filter box stays. Cancel shows while any tab works.
+          VVG_WINTEST=1 VVG_TEST_READ_DELAY_MS=150 VVG_DOUBLE_RELOAD='Score > 0.2;Score:desc;Tags' ./build-gui/gui/vvg tests/data/tiny.parquet \
+            | grep -qxF 'double-reload loading=1 waiting=Score > 0.2/Score:desc/Tags after=Score > 0.2/Score:desc/Tags rows=15 sized=1111 box=typed'
+          VVG_WINTEST=1 VVG_BUSY=1 ./build-gui/gui/vvg tests/data/tiny.parquet tests/data/tiny.csv | grep -qxF 'busy both=1 one=1 none=0'
           # A canceled filter and sort leave the ones before in the Filter box,
           # the header and the tab's view state.
           VVG_WINTEST=1 VVG_CANCEL_STATE='Score > 0.5;Score > 0.9' ./build-gui/gui/vvg tests/data/tiny.parquet \
@@ -838,6 +844,8 @@ jobs:
           grep -q '^state varp\[corr\] ' <<<"$out"
           out=$(VVG_WINTEST=1 VVG_TABLABELS=1 VVG_REOPEN_CLOSED=3 ./build-gui/gui/vvg tests/data/tiny.obsp.h5ad tests/data/tiny.parquet)
           grep -qx 'reopen-closed 1' <<<"$out"
+          # The last tab open, closed and reopened, has its filter again.
+          VVG_WINTEST=1 VVG_AFILTER='Score > 0.2' VVG_REOPEN_CLOSED=0 ./build-gui/gui/vvg tests/data/tiny.parquet | grep -qx 'reopened rows=15'
           test "$(sed -n 's/^tab \(.*\)|1$/\1/p' <<<"$out" | tr '\n' ',')" = "tiny.obsp.h5ad ▸ summary,X,obs,var,obsp[connectivities],obsp[distances],varp[corr],"
           # Filter history: applied filters head their format family's recent
           # list, a saved one is named, both persist; another family has its own.
@@ -931,6 +939,12 @@ jobs:
             | grep -qx "wfind 'gene249' -> row=0 col=250 name=gene249 cell=249"
           VVG_WINTEST=1 VVG_WFIND='chr2' ./build-gui/gui/vvg tests/data/tiny.parquet \
             | grep -qx "wfind 'chr2' -> row=12 col=0 name=Chr cell=chr2"
+          # A number is found as plain digits and as shown; copied, it is plain.
+          printf 'chr1\t1234567\t1234600\tx\nchr1\t2234567\t2234600\ty\n' > "$RUNNER_TEMP/pos.bed"
+          out=$(VVG_WINTEST=1 VVG_WFIND='2234567;1_234' ./build-gui/gui/vvg "$RUNNER_TEMP/pos.bed")
+          grep -qxF "wfind '2234567' -> row=1 col=1 name=[Beg cell=2_234_567" <<<"$out"
+          grep -qxF "wfind '1_234' -> row=0 col=1 name=[Beg cell=1_234_567" <<<"$out"
+          VVG_WINTEST=1 VVG_SELECT=0,1,0,2 VVG_COPYAS=tsv ./build-gui/gui/vvg "$RUNNER_TEMP/pos.bed" | grep -qP '1234567\t1234600'
           diff "$RUNNER_TEMP/sel.tsv" <(./build/vv --tsv --sort Score:desc --select Chr,Start,End,Score tests/data/tiny.parquet | sed -n '1p;5,7p')
           # Filter to / Exclude from cells: the expression, ANDed into the
           # current filter; several cells of a column give in (…).
@@ -1502,6 +1516,12 @@ jobs:
           # A filter and a find entered while the tab loads are done once it has.
           VVG_WINTEST=1 VVG_TEST_READ_DELAY_MS=300 VVG_EARLY='1;Score > 0.5;0.9' ./build/gui/vvg tests/data/tiny.csv tests/data/tiny.parquet \
             | grep -qxF 'early loading=1 rows=9 filter=Score > 0.5 found=0.9'
+          # Reloading twice before the tab is read keeps its filter, sort and
+          # hidden column, its columns are sized to the filtered cells, and text
+          # typed in the Filter box stays. Cancel shows while any tab works.
+          VVG_WINTEST=1 VVG_TEST_READ_DELAY_MS=150 VVG_DOUBLE_RELOAD='Score > 0.2;Score:desc;Tags' ./build/gui/vvg tests/data/tiny.parquet \
+            | grep -qxF 'double-reload loading=1 waiting=Score > 0.2/Score:desc/Tags after=Score > 0.2/Score:desc/Tags rows=15 sized=1111 box=typed'
+          VVG_WINTEST=1 VVG_BUSY=1 ./build/gui/vvg tests/data/tiny.parquet tests/data/tiny.csv | grep -qxF 'busy both=1 one=1 none=0'
           # A canceled filter and sort leave the ones before in the Filter box,
           # the header and the tab's view state.
           VVG_WINTEST=1 VVG_CANCEL_STATE='Score > 0.5;Score > 0.9' ./build/gui/vvg tests/data/tiny.parquet \

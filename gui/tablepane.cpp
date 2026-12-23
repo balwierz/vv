@@ -140,7 +140,7 @@ void VvTablePane::build(int i) {
     view->setItemDelegate(new CursorColumnDelegate(view));
     auto sized = std::make_shared<QMetaObject::Connection>();
     *sized = connect(model, &ArrowTableModel::chunksLoaded, view, [view, model, sized] {
-        if (model->loadedPrefixRows() <= 0) return;
+        if (model->isComputing() || model->loadedPrefixRows() <= 0) return;
         QObject::disconnect(*sized);
         autosizeColumns(view, model);
     });

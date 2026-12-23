@@ -48,6 +48,17 @@ std::string chunked_cell_raw(const arrow::ChunkedArray& ca, int64_t i) {
     return {};
 }
 
+// Whether Find's pattern matches a cell: its text as an export writes it
+// (1234567) or, for an integer, as the table shows it (1_234_567).
+bool findMatches(const QRegularExpression& re, const TabularSource& src, int srcCol,
+                 const arrow::ChunkedArray& ca, int64_t i) {
+    const std::string raw = chunked_cell_raw(ca, i);
+    if (re.match(QString::fromStdString(raw)).hasMatch()) return true;
+    if (!arrow::is_integer(ca.type()->id())) return false;
+    const std::string shown = src.format_cell(srcCol, chunked_cell(ca, i));
+    return shown != raw && re.match(QString::fromStdString(shown)).hasMatch();
+}
+
 }  // namespace
 
 ArrowTableModel::ArrowTableModel(std::unique_ptr<TabularSource> src,
@@ -541,7 +552,12 @@ void ArrowTableModel::onChunksLoaded(uint64_t gen, std::vector<LoadedChunk> chun
 }
 
 int64_t ArrowTableModel::loadedPrefixRows() const {
-    if (!identity_) return 0;
+    if (!identity_) {
+        const int64_t most = std::min<int64_t>(viewRows(), 2000);
+        int64_t n = 0;
+        while (n < most && cachedChunk(sourceRow((int)n))) ++n;
+        return n;
+    }
     int64_t end = 0;
     for (;;) {
         bool grew = false;
@@ -631,9 +647,8 @@ QString ArrowTableModel::rawCellText(int viewRow, int dispCol) const {
     const LoadedChunk* lc = chunkFor(sourceRow(viewRow), dispCol);
     if (!lc) return {};
     int64_t local = sourceRow(viewRow) - lc->first_row;
-    std::string raw = chunked_cell_raw(*lc->column(dispCol), local);
-    raw = core_->src->format_cell(displayCols_[dispCol], std::move(raw));
-    return QString::fromStdString(raw);
+    // Not format_cell(): it groups the digits of position columns.
+    return QString::fromStdString(chunked_cell_raw(*lc->column(dispCol), local));
 }
 
 QString ArrowTableModel::cellTextUpTo(int viewRow, int dispCol, size_t maxBytes, bool* cut) const {
@@ -675,7 +690,10 @@ bool ArrowTableModel::cellMatches(int viewRow, int dispCol) const {
     // Matched against the whole text, so a match past the cut shows and the
     // cut's "…" never matches. (Reading the cell may change the cache: look
     // the entry up again.)
-    const bool hit = searchRe_.match(cellText(viewRow, dispCol)).hasMatch();
+    const int64_t sr = sourceRow(viewRow);
+    const LoadedChunk* lc = chunkFor(sr, dispCol);
+    const bool hit = lc && findMatches(searchRe_, *core_->src, displayCols_[(size_t)dispCol],
+                                       *lc->column(dispCol), sr - lc->first_row);
     cachedCell(viewRow, dispCol).match = hit ? 1 : 0;
     return hit;
 }
@@ -1178,9 +1196,7 @@ ArrowTableModel::computeFindPos(TabularSource& src, std::vector<int> displayCols
                 viewRow = it->second;
             }
             for (int j = 0; j < (int)scan.size() && j < tbl->num_columns(); ++j) {
-                std::string raw = chunked_cell(*tbl->column(j), i);
-                raw = src.format_cell(scanSrc[(size_t)j], std::move(raw));
-                if (re.match(QString::fromStdString(raw)).hasMatch())
+                if (findMatches(re, src, scanSrc[(size_t)j], *tbl->column(j), i))
                     pos.push_back(viewRow * (int64_t)cols + scan[(size_t)j]);
             }
         }

@@ -181,8 +181,9 @@ public:
     // Batches of rows sent to the owner thread so far (the self-test's
     // measure of a view that keeps re-reading).
     int64_t readBatches() const { return readBatches_; }
-    // Rows 0..n-1 of the source, all in the chunk cache (identity view only):
-    // what column autosizing may sample without asking for more.
+    // The view's leading rows that are in the chunk cache (of a sorted or
+    // filtered view, 2,000 at most): what column autosizing may sample
+    // without asking for more.
     int64_t loadedPrefixRows() const;
     // A tab of more than kColumnWindowMin display columns reads only the
     // columns near the view (setColumnWindow), not every column of each

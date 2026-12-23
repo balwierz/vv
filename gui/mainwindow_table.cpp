@@ -424,8 +424,10 @@ void MainWindow::showCursorColumn() {
     updateColumnLocation();
 }
 
-QString MainWindow::activeFilterText(ArrowTableModel* m) const {
-    if (const Tab* t = tabOf(m); t && t->waiting && !t->waiting->filter.isEmpty()) return t->waiting->filter;
+QString MainWindow::activeFilterText(const ArrowTableModel* m) const {
+    const Tab* t = tabOf(m);
+    if (t && t->waiting && !t->waiting->filter.isEmpty()) return t->waiting->filter;
+    if (t && t->state) return t->state->filter;
     return m->filterText();
 }
 
@@ -993,9 +995,7 @@ void MainWindow::jumpToFind(ArrowTableModel* m, QTableView* v,
 }
 
 void MainWindow::onFindReady(ArrowTableModel* m, qint64 matches) {
-    if (m == computingModel_) computingModel_ = nullptr;
-    if (progress_)  progress_->setVisible(false);
-    if (cancelBtn_) cancelBtn_->setVisible(false);
+    syncBusy();
     if (m != activeModel() || m != pendingFindModel_) return;
     pendingFindModel_ = nullptr;
     if (matches == 0) {
@@ -1321,8 +1321,7 @@ void MainWindow::startExport(const VvCommandSpec& spec, const QString& out, Expo
         return QString::fromStdString(export_view(cfg, outPath, f, prog.get()));
     }));
     if (exportAction_) exportAction_->setEnabled(false);
-    progress_->setVisible(true);
-    cancelBtn_->setVisible(true);
+    syncBusy();
     if (!exportTimer_) {
         exportTimer_ = new QTimer(this);
         exportTimer_->setInterval(250);
@@ -1344,10 +1343,7 @@ void MainWindow::onExportDone() {
     exportProgress_.reset();
     if (exportTimer_) exportTimer_->stop();
     if (exportAction_) exportAction_->setEnabled(true);
-    if (!computingModel_) {
-        progress_->setVisible(false);
-        cancelBtn_->setVisible(false);
-    }
+    syncBusy();
     if (lastExportError_.isEmpty()) {
         if (openExportDirAct_) openExportDirAct_->setEnabled(true);
         statusBar()->showMessage(tr("Exported %L1 rows to %2")
@@ -1533,19 +1529,30 @@ void MainWindow::updateSelectionSummary() {
     selSum_->setVisible(true);
 }
 
-void MainWindow::onRecomputeStarted(ArrowTableModel* m) {
-    computingModel_ = m;
+ArrowTableModel* MainWindow::computingModel() const {
+    if (auto* m = activeModel(); m && m->isComputing()) return m;
+    for (const auto& t : tabList_)
+        if (t->model && t->model->isComputing()) return t->model;
+    return nullptr;
+}
+
+void MainWindow::syncBusy() {
+    if (!progress_ || !cancelBtn_) return;
+    bool on = exportWatcher_ || computingModel();
+    for (const auto& t : tabList_) on = on || (t->json && t->json->searching());
+    progress_->setVisible(on);
+    cancelBtn_->setVisible(on);
+}
+
+void MainWindow::onRecomputeStarted(ArrowTableModel*) {
     selSum_->setVisible(false);
-    progress_->setVisible(true);
-    cancelBtn_->setVisible(true);
+    syncBusy();
     statusBar()->showMessage(tr("Working…"));
 }
 
 void MainWindow::onRecomputeFinished(ArrowTableModel* m) {
-    if (m == computingModel_) computingModel_ = nullptr;
     if (colTimer_) colTimer_->start();
-    progress_->setVisible(false);
-    cancelBtn_->setVisible(false);
+    syncBusy();
     if (const Tab* t = tabOf(m); t && t->waiting) QTimer::singleShot(0, this, [this, m = QPointer(m)] { if (m) applyWaiting(m); });
     if (m != activeModel()) return;
     if (m->hasFilter())
@@ -1560,14 +1567,12 @@ void MainWindow::onRecomputeFinished(ArrowTableModel* m) {
 // Canceled: the rows are the ones from before, and so are the Filter box
 // and the header's sort marks.
 void MainWindow::onRecomputeStopped(ArrowTableModel* m) {
-    computingModel_ = nullptr;
     if (Tab* t = tabOf(m)) t->waiting.reset();
     if (m == activeModel()) {
         filterEdit_->setText(m->filterText());
         filterEdit_->setStyleSheet({});
     }
     if (auto* v = viewOf(m)) showSortKeys(m, v);
-    progress_->setVisible(false);
-    cancelBtn_->setVisible(false);
+    syncBusy();
     statusBar()->showMessage(tr("canceled"), 2000);
 }

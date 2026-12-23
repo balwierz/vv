@@ -554,6 +554,12 @@ void MainWindow::waitIdleForTest() {
     while (busy() && t.elapsed() < 30000);
 }
 
+int MainWindow::activeRowsForTest() {
+    waitIdleForTest();
+    const auto* m = activeModel();
+    return m ? m->rowCount() : -1;
+}
+
 int  MainWindow::builtTabsForTest() const {
     int n = 0;
     for (const auto& t : tabList_) n += t->model != nullptr;
@@ -1384,6 +1390,70 @@ QString MainWindow::reloadForTest(const QString& spec, const QString& line) {
     return out;
 }
 
+// Self-test: filter, sort and hide as reloadForTest, then with every read
+// slow: reload twice before the tab is read, type a filter without applying
+// it and reload once more. The view state after each, the text in the box, and
+// whether the columns were sized to their cells.
+QString MainWindow::doubleReloadForTest(const QString& spec) {
+    resize(900, 500);
+    show();
+    waitIdleForTest();
+    const QStringList p = spec.split(QLatin1Char(';'));
+    const OpenFile* f = activeFile();
+    if (!activeModel() || !f || p.size() != 3) return QStringLiteral("no table");
+    const int id = f->id;
+    useFilter(p[0]);
+    sortActiveByNames({p[1]});
+    hideActiveColumnForTest(p[2]);
+    waitIdleForTest();
+    auto state = [this] {
+        const TabViewState st = captureViewState(tabs_->currentIndex());
+        QStringList keys;
+        for (const auto& [c, d] : st.sort) keys << c + (d ? QStringLiteral(":desc") : QStringLiteral(":asc"));
+        return QStringLiteral("%1/%2/%3").arg(st.filter, keys.join(QLatin1Char(',')), st.hidden.join(QLatin1Char(',')));
+    };
+    reloadFile(id);
+    const bool loading = activeModel() && !activeModel()->isReady();
+    reloadFile(id);
+    QString out = QStringLiteral("loading=%1 waiting=%2").arg(loading ? 1 : 0).arg(state());
+    waitIdleForTest();
+    out += QStringLiteral(" after=%1 rows=%2").arg(state()).arg(activeModel()->rowCount());
+    QStringList widths;
+    for (int c = 0; c < activeModel()->columnCount(); ++c)
+        if (!activeView()->isColumnHidden(c)) widths << QString::number(activeView()->columnWidth(c) == 100 ? 0 : 1);
+    filterEdit_->setText(QStringLiteral("typed"));
+    reloadFile(id);
+    waitIdleForTest();
+    return out + QStringLiteral(" sized=%1 box=%2").arg(widths.join(QString()), filterEdit_->text());
+}
+
+// Self-test: a filter running in the active tab and one in tab `other`, both
+// held back. Whether Cancel shows while both run, once the active tab's is
+// done, and once both are.
+QString MainWindow::busyForTest(int other) {
+    waitIdleForTest();
+    const int first = tabs_->currentIndex();
+    materializeTab(other, false);
+    waitIdleForTest();
+    std::promise<void> ga, gb;
+    ArrowTableModel* a = tabAt(first)->model;
+    ArrowTableModel* b = tabAt(other)->model;
+    if (!a || !b || a == b) return QStringLiteral("no second table");
+    b->postToOwnerForTest([f = gb.get_future().share()] { f.wait(); });
+    a->postToOwnerForTest([f = ga.get_future().share()] { f.wait(); });
+    a->sortAsyncByKeys({{0, Qt::DescendingOrder}});
+    b->sortAsyncByKeys({{0, Qt::DescendingOrder}});
+    QString out = QStringLiteral("both=%1").arg(cancelBtn_->isHidden() ? 0 : 1);
+    ga.set_value();
+    QElapsedTimer t;
+    t.start();
+    while (a->isComputing() && t.elapsed() < 5000) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    out += QStringLiteral(" one=%1").arg(cancelBtn_->isHidden() ? 0 : 1);
+    gb.set_value();
+    while (b->isComputing() && t.elapsed() < 5000) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    return out + QStringLiteral(" none=%1").arg(cancelBtn_->isHidden() ? 0 : 1);
+}
+
 // Self-test: each tab's label and view state, one line each.
 void MainWindow::dumpViewStatesForTest() {
     waitIdleForTest();
@@ -1870,6 +1940,12 @@ int runWindowSelfTest(const QStringList& paths, const MainWindow::ViewOptions& v
         const QStringList q = QString::fromLocal8Bit(cs).split(QLatin1Char(';'));
         std::printf("cancel-state %s\n", win.cancelStateForTest(q.value(0), q.value(1)).toUtf8().constData());
     }
+    // VVG_DOUBLE_RELOAD="<filter>;<COL[:desc]>;<hidden>" with
+    // VVG_TEST_READ_DELAY_MS, VVG_BUSY=<second tab>.
+    if (const char* dr = std::getenv("VVG_DOUBLE_RELOAD"); dr && *dr)
+        std::printf("double-reload %s\n", win.doubleReloadForTest(QString::fromLocal8Bit(dr)).toUtf8().constData());
+    if (const char* bs = std::getenv("VVG_BUSY"); bs && *bs)
+        std::printf("busy %s\n", win.busyForTest(std::atoi(bs)).toUtf8().constData());
     if (const char* mr = std::getenv("VVG_MENU_RELOAD"); mr && *mr)
         std::printf("menu-reload %s\n", win.menuReloadForTest(QString::fromLocal8Bit(mr)).toUtf8().constData());
     // Optional superseded-jobs check: VVG_RACE="<filter>" (raceForTest).
@@ -1908,7 +1984,8 @@ int runWindowSelfTest(const QStringList& paths, const MainWindow::ViewOptions& v
     // VVG_VIEWSTATES=1 prints each tab's view state.
     if (const char* rc = std::getenv("VVG_REOPEN_CLOSED"); rc && *rc) {
         win.closeTabForTest(std::atoi(rc));
-        std::printf("reopen-closed %d\n", win.reopenClosedTab() ? 1 : 0);
+        const bool ok = win.reopenClosedTab();
+        std::printf("reopen-closed %d\nreopened rows=%d\n", ok ? 1 : 0, win.activeRowsForTest());
     }
     if (const char* sr = std::getenv("VVG_RESTORE"); sr && *sr && *sr != '0' && paths.isEmpty())
         std::printf("restored files=%d\n", win.restoreSession());

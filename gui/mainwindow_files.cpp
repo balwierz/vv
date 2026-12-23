@@ -206,13 +206,14 @@ void MainWindow::buildTab(Tab* t, std::unique_ptr<TabularSource> src) {
     // later manual drag is preserved for the life of the tab.
     auto sized = std::make_shared<QMetaObject::Connection>();
     *sized = connect(model, &ArrowTableModel::chunksLoaded, view, [this, view, model, sized] {
-        if (model->loadedPrefixRows() <= 0) return;
+        if (model->isComputing() || model->loadedPrefixRows() <= 0) return;
         QObject::disconnect(*sized);
         autosizeColumns(view, model, maxColumnChars_);
     });
     // The schema and the first rows arrive from the owner thread.
     connect(model, &ArrowTableModel::ready, this, [this, t, model] {
         if (t->waiting) applyWaiting(model);
+        if (t->state) applyViewState(model, t->view, *std::exchange(t->state, std::nullopt));
         if (model != activeModel()) return;
         syncFileControls();           // the tab's traits came with its schema
         refreshStatus();
@@ -358,13 +359,9 @@ void MainWindow::closeTab(int i, bool keepFile) {
     if (m && m == statsModel_) cancelColumnStats();
     t->json.reset();              // its search reads the document: stopped first
     if (m && m == pendingFindModel_) pendingFindModel_ = nullptr;
-    if (m && m == computingModel_) {   // its worker is cancelled+joined in ~ArrowTableModel
-        computingModel_ = nullptr;
-        if (progress_)  progress_->setVisible(false);
-        if (cancelBtn_) cancelBtn_->setVisible(false);
-    }
     delete t->page;   // a TableView detaches from its model
-    delete m;         // the model is parented to MainWindow; free it now
+    delete m;         // the model is parented to MainWindow; free it now (its worker is joined)
+    syncBusy();
     if (!keepFile) {
         relabelTabs();
         updateTitle();
@@ -718,13 +715,15 @@ FileOptions MainWindow::withQuery(FileOptions o, const QString& region, bool ncb
     return o;
 }
 
-// The view state of tab `i` (a tab never shown: the state it is waiting
-// to be given, or none).
+// The view state of tab `i`. One that is not shown or not read yet has the
+// state it waits to be given, with what was typed in its Filter box since.
 TabViewState MainWindow::captureViewState(int i) const {
     const Tab* t = tabAt(i);
-    if (t && t->state) return *t->state;
     TabViewState s;
     s.label = tabs_->label(i);
+    if (t && t->state) s = *t->state;
+    if (t && t->waiting && !t->waiting->filter.isEmpty()) s.filter = t->waiting->filter;
+    if (t && t->state) return s;
     ArrowTableModel* m = t ? t->model : nullptr;
     QTableView* v = t ? t->view : nullptr;
     if (!m || !v || !m->isReady()) return s;
@@ -746,26 +745,24 @@ TabViewState MainWindow::captureViewState(int i) const {
     if (cur.isValid()) {
         s.curColumn = m->columnName(cur.column());
         s.curRow = cur.row();
+    } else if (t->cursor) {               // its rows are being filtered or sorted
+        s.curColumn = m->columnName(t->cursor->second);
+        s.curRow = t->cursor->first;
+    } else if (t->keepCol) {
+        s.curColumn = m->columnName(*t->keepCol);
+        s.curRow = 0;
     }
     return s;
 }
 
 // Give tab (m, v) a view state: columns hidden and ordered at once, the
 // filter and sort as one recompute, the cursor once its rows are there.
-// A model still reading its schema gets it when ready.
+// A model still reading its schema gets it when ready (buildTab).
 void MainWindow::applyViewState(ArrowTableModel* m, QTableView* v, TabViewState st) {
     if (!m || !v || st.isDefault()) return;
-    if (!m->isReady()) {
-        auto* once = new QMetaObject::Connection;
-        *once = connect(m, &ArrowTableModel::ready, this, [this, m, v, st, once] {
-            QObject::disconnect(*once);
-            delete once;
-            applyViewState(m, v, st);
-        });
-        return;
-    }
     Tab* t = tabOf(m);
     if (!t) return;
+    if (!m->isReady()) { t->state = std::move(st); return; }
     QHash<QString, int> byName;
     for (int c = m->columnCount() - 1; c >= 0; --c) byName.insert(m->columnName(c), c);   // the first wins
     auto colOf = [&byName](const QString& name) { return byName.value(name, -1); };
@@ -783,6 +780,7 @@ void MainWindow::applyViewState(ArrowTableModel* m, QTableView* v, TabViewState 
         statusBar()->showMessage(
             tr("%1: the filter and sort were not applied again; on this file they read every row")
                 .arg(QString::fromStdString(m->tabLabel())), 8000);
+        if (m == activeModel() && filterEdit_->text() == st.filter) filterEdit_->clear();
         st.filter.clear();
         st.sort.clear();
     }
@@ -793,7 +791,7 @@ void MainWindow::applyViewState(ArrowTableModel* m, QTableView* v, TabViewState 
         if (parse_filter_expr(st.filter.toStdString(), *m->schema(), &fx, &err)) {
             m->setFilterAsync(fx, st.filter);
             recompute = true;
-            if (m == activeModel()) filterEdit_->setText(st.filter);
+            if (m == activeModel() && filterEdit_->text().isEmpty()) filterEdit_->setText(st.filter);
         }
     }
     std::vector<ArrowTableModel::SortKey> keys;
@@ -1015,11 +1013,14 @@ void MainWindow::giveStates(int id, const QHash<QString, TabViewState>& states) 
     for (int i = 0; i < tabs_->count(); ++i) {
         Tab* t = tabAt(i);
         if (t->fileId != id) continue;
-        auto st = states.find(tabs_->label(i));
-        if (st == states.end()) continue;
-        if (t->source) t->state = *st;
-        else if (t->model) applyViewState(t->model, t->view, *st);
+        if (auto st = states.find(tabs_->label(i)); st != states.end()) giveState(t, *st);
     }
+}
+
+// Give tab `t` a view state: now, or once it is shown and read.
+void MainWindow::giveState(Tab* t, const TabViewState& st) {
+    if (t->source) t->state = st;
+    else if (t->model) applyViewState(t->model, t->view, st);
 }
 
 void MainWindow::rememberClosedTab(int i) {
@@ -1082,7 +1083,7 @@ bool MainWindow::reopenClosedTab() {
     }
     addSourceTab(std::move(r.sources[(size_t)k]), r.origins[(size_t)k], r.primary[(size_t)k],
                  r.expands[(size_t)k], r.owners[(size_t)k], id, /*now=*/false, at);
-    tabAt(at)->state = c.state;
+    giveState(tabAt(at), c.state);     // the only tab is shown, and built, at once
     tabs_->setCurrentIndex(at);
     relabelTabs();
     updateTitle();
@@ -1114,6 +1115,9 @@ bool MainWindow::reopenFile(int id, const FileOptions& opts,
     // The current tab's place among its file's tabs: the tab shown again
     // when no new tab has its label ("X (preview)" becomes "X (long)").
     int curOffset = 0;
+    // Text typed in the Filter box and not applied yet stays there.
+    const ArrowTableModel* am = curInFile ? activeModel() : nullptr;
+    const QString draft = am && filterEdit_->text() != activeFilterText(am) ? filterEdit_->text() : QString();
     for (int i = 0; curInFile && i < tabs_->currentIndex(); ++i)
         curOffset += fileOfTab(i) == id;
     int at = -1, target = -1;
@@ -1135,7 +1139,13 @@ bool MainWindow::reopenFile(int id, const FileOptions& opts,
         tabs_->setCurrentIndex(target);
     }
     relabelTabs();
-    onCurrentTab(target);
+    if (curInFile) {
+        onCurrentTab(target);
+        if (!draft.isEmpty()) filterEdit_->setText(draft);
+    } else {                              // the tab on screen is as it was
+        updateTitle();
+        syncFileControls();
+    }
     return true;
 }
 
@@ -1413,18 +1423,16 @@ void MainWindow::doJsonFind(JsonTab* jt, bool forward) {
     }
     jt->findCancel = false;
     jt->findPos = 0;
-    progress_->setVisible(true);
-    cancelBtn_->setVisible(true);
     statusBar()->showMessage(tr("Searching…"));
     jt->finder->setFuture(QtConcurrent::run([jt, doc, pat, forward, from, before]() {
         auto tick = [jt](uint64_t pos) { jt->findPos = pos; return !jt->findCancel.load(); };
         return doc->search(pat, forward, from, before, tick, &jt->findWrapped, &jt->findCancelled);
     }));
+    syncBusy();
 }
 
 void MainWindow::onJsonFindDone(JsonTab* jt) {
-    progress_->setVisible(false);
-    cancelBtn_->setVisible(false);
+    syncBusy();
     const uint64_t hit = jt->finder->result();
     if (jt->findCancelled) { statusBar()->showMessage(tr("find: cancelled"), 2000); return; }
     if (hit == UINT64_MAX) { statusBar()->showMessage(tr("find: no match"), 2000); return; }

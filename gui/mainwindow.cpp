@@ -1204,7 +1204,7 @@ void MainWindow::buildProgressUI() {
     connect(cancelBtn_, &QPushButton::clicked, this, [this]{
         if (exportProgress_) exportProgress_->cancel = true;
         else if (JsonTab* jt = activeJsonTab(); jt && jt->searching()) jt->findCancel = true;
-        else if (computingModel_) computingModel_->cancelRecompute();
+        else if (auto* m = computingModel()) m->cancelRecompute();
     });
     // The selection summary is a permanent widget so that timed status
     // messages and refreshStatus() leave it alone; selectable, to copy.

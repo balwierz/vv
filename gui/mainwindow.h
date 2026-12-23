@@ -284,6 +284,7 @@ public:
     int restoreSession();
 private:
     void giveStates(int id, const QHash<QString, TabViewState>& states);
+    void giveState(Tab* t, const TabViewState& st);
 
     // ── Reopen Closed Tab (Ctrl+Shift+T) ─────────────────────────────────────
     struct ClosedTab {
@@ -385,7 +386,7 @@ private:
     void refreshFileTab(bool force = false);
     void updateColumnLocation();
     void showCursorColumn();
-    QString activeFilterText(ArrowTableModel* m) const;
+    QString activeFilterText(const ArrowTableModel* m) const;
     void cancelColumnStats();
 
     void refreshColumnStats(bool force = false);
@@ -578,6 +579,9 @@ private:
     void buildProgressUI();
 
     void updateSelectionSummary();
+    // The model with a filter, sort or find running: the active tab's first.
+    ArrowTableModel* computingModel() const;
+    void syncBusy();                      // the busy bar and Cancel, shown while anything runs
     void onRecomputeStarted(ArrowTableModel* m);
     void onRecomputeFinished(ArrowTableModel* m);
     void onRecomputeStopped(ArrowTableModel* m);
@@ -638,7 +642,6 @@ private:
     QTimer*                        selTimer_   = nullptr;   // coalesces selection changes
     QProgressBar*                  progress_   = nullptr;
     QPushButton*                   cancelBtn_  = nullptr;
-    ArrowTableModel*               computingModel_ = nullptr;  // model with a live worker
     ArrowTableModel*               pendingFindModel_ = nullptr;  // awaiting findReady
     int                            pendingFindRow_ = -1;
     int                            pendingFindCol_ = -1;
@@ -743,9 +746,12 @@ public:
     QString closeLoadingForTest(int i);
     QString earlyInputForTest(int i, const QString& filter, const QString& find);
     QString cancelStateForTest(const QString& first, const QString& second);
+    QString doubleReloadForTest(const QString& spec);
+    QString busyForTest(int other);
     QString freezeFollowForTest();
     QString menuReloadForTest(const QString& line);
     void waitIdleForTest();
+    int  activeRowsForTest();
     int  builtTabsForTest() const;
     int  tabCountForTest() const { return tabs_->count(); }
     void closeTabForTest(int i) { closeTab(i); waitIdleForTest(); }
