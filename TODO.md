@@ -48,7 +48,32 @@ Deferred until a file needs them (owner's decision, 2026-10-07).
   as tabs.
 - Galaxy `.dat` / Galaxy archive — niche but visible.
 
+Valid input that is read in part, or shown in a form that is not useful:
+
+- NDJSON: a key first seen after the first 16 MiB is an error (`unexpected
+  field`); the keys are fixed from that sample. Late type changes of a known
+  key are handled as in CSV.
+- CSV with CR-only line ends (old Mac exports) is read as one line.
+- NumPy: big-endian (`>i4`) and structured dtypes are refused.
+- Arrow run-end-encoded and list-view columns print Arrow's debug text
+  (`-- run_ends: [1 ] …`, `list_view<item: int32>[1, 2]`).
+- Timestamps outside the nanosecond range (year 1677 to 2262) wrap in ORC and
+  in Parquet INT96, as in pyarrow's default: `9999-12-31` reads as 1816.
+  `set_coerce_int96_timestamp_unit(MICRO)` would fix the Parquet half.
+- R list columns: a cell is cut at 200 characters in exports too
+  (`src/formats/rdata.cpp`).
+- Zarr v2 arrays with filters (Delta, …) are refused, and the message does
+  not name the filter.
+- `--stats` counts one leaf of a nested Parquet column, not all of them.
+- DuckDB tables are paged with LIMIT / OFFSET and no ORDER BY: the order is
+  the insertion order by DuckDB's default setting, not by the query.
+
 ## Performance / build
+
+- **`--tail` on an indexed file** reads the file from the start (it converts
+  the last rows only). A `.bai`, `.csi` or `.tbi` gives a place near the end.
+- **A URL whose host does not answer** waits for curl's own timeouts (minutes)
+  before the error; htslib's hFILE offers no shorter one.
 
 - **Bioconda Arrow pin** — revisit `packaging/bioconda/conda_build_config.yaml`
   (libarrow 22 only) when Bioconda's global pinning drops libarrow 19 / 20,
@@ -97,6 +122,9 @@ Deferred until a file needs them (owner's decision, 2026-10-07).
   row. In the viewer a wrapped row always starts at the top of a screen
   line block (no scrolling inside a row taller than the screen), and a
   column cut by the screen edge is not wrapped.
+- The embedding plot reads AnnData / MuData. R objects (Seurat reductions,
+  SingleCellExperiment `reducedDims`) and Loom embeddings have the same data
+  in other tabs and offer no plot; nor does a table with two numeric columns.
 - Long cells still formatted in full where only part is shown: the terminal
   viewer's search highlight and its detail pane (every frame while open),
   vvg's Column panel top values and `summarize_columns` (whole values as
