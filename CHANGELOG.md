@@ -39,6 +39,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   back, not 64: `--tsv` of a 3.2 M-record BAM needs 210 MB instead of 990 MB.
 
 ### Fixed
+- A CSV / TSV on standard input or a pipe is read as the file is: without a
+  header its first row was taken for one, `--header off` had no effect, `007`
+  became 7, and a table with R's row names was an error.
+- `007` below the first 200 rows of a CSV / TSV became 7, as did numeric names
+  in a BED; integers from 2^63 on lost digits (`18446744073709551615` was
+  printed as `18446744073709551616`).
+- CSV and TSV text in Latin-1 / Windows-1252 is converted; the column was
+  binary, printed as hex. The other text formats stopped with an error.
+- BED, peak, bedGraph and GFF files whose scores are whole numbers for the
+  first 16 MiB and real, or `.`, later: the read stopped there.
+- A binary file with an unknown extension opens by its content, as it did from
+  a pipe; so do a VCF, GFF and SAM with a header. `.sam.gz` is read as SAM, it
+  was shown as text. `--tags` reads a SAM from standard input.
 - vvg: a tab reloaded again before it was read, or closed and reopened as the
   only tab, keeps its filter, sort, hidden columns and cursor; a reload fits
   the columns of a filtered tab, and leaves text typed in the Filter box; the

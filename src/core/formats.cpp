@@ -51,7 +51,7 @@ static const FormatInfo kFormats[] = {
   {"BAM / CRAM alignments", ".bam .cram", "BamSource / BamPileupSource",
    false, true,  false, true,  false, "needs a .bai/.csi/.crai index", kAlignments},
   {"SAM alignments (text)", ".sam", "DelimitedSource",
-   false, false, false, true,  false, "no index; convert with `samtools view -b`", kAlignments},
+   true,  false, false, true,  false, "no index; convert with `samtools view -b`", kAlignments},
   {"BCF", ".bcf", "BcfSource",
    false, true,  false, true,  false, "needs a .csi/.tbi index", kVariants},
   {"VCF", ".vcf", "DelimitedSource",

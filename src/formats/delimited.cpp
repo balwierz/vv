@@ -6,6 +6,8 @@
 
 #include "internal.hpp"
 
+#include <arrow/util/utf8.h>
+
 #include <deque>
 #include <future>
 
@@ -511,6 +513,144 @@ static RecordScan scan_records(std::string_view s, char delim, bool quoting) {
 // How far a quoted field may run before its opening quote is taken for text.
 constexpr size_t kMaxQuotedField = (size_t)64 << 20;
 
+static size_t utf8_length(unsigned char c) {
+    return c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
+}
+
+static bool is_utf8(const uint8_t* p, int64_t n) {
+    // Most data is ASCII: OR all bytes (vectorised), then look closer.
+    uint8_t high = 0;
+    for (int64_t i = 0; i < n; ++i) high |= p[i];
+    return high < 0x80 || arrow::util::ValidateUTF8(p, n);
+}
+
+static std::string windows1252_to_utf8(const std::string& s) {
+    static const uint16_t k1252[32] = {
+        0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D,
+        0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A,
+        0x0153, 0x9D, 0x017E, 0x0178};
+    std::string out;
+    out.reserve(s.size() + s.size() / 8);
+    const uint8_t* u = reinterpret_cast<const uint8_t*>(s.data());
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = u[i];
+        if (c < 0x80) { out += (char)c; ++i; continue; }
+        const size_t len = utf8_length(c);
+        if (len > 1 && i + len <= s.size() && arrow::util::ValidateUTF8(u + i, (int64_t)len)) {
+            out.append(s, i, len);
+            i += len;
+            continue;
+        }
+        const uint32_t cp = c < 0xA0 ? k1252[c - 0x80] : c;
+        if (cp < 0x800) {
+            out += (char)(0xC0 | (cp >> 6));
+        } else {
+            out += (char)(0xE0 | (cp >> 12));
+            out += (char)(0x80 | ((cp >> 6) & 0x3F));
+        }
+        out += (char)(0x80 | (cp & 0x3F));
+        ++i;
+    }
+    return out;
+}
+
+// Shared by a Utf8InputStream and the reader of its text.
+struct Utf8State {
+    std::atomic<bool> converted{false};   // some bytes were not UTF-8
+    std::atomic<bool> as_read{false};     // pass the bytes on: the reader checks its blocks
+};
+
+// Text as UTF-8: bytes that are not valid UTF-8 are read as Windows-1252 (a
+// superset of printable Latin-1), as spreadsheets on Windows and older tools
+// write it; valid sequences pass as they are.
+class Utf8InputStream final : public arrow::io::InputStream {
+    std::shared_ptr<arrow::io::InputStream> in_;
+    std::shared_ptr<Utf8State> state_;
+    std::string carry_;                 // an incomplete sequence at the end of the last read
+    std::string out_;                   // converted text not handed out yet
+    size_t pos_ = 0;
+    bool eof_ = false;
+
+    // How many bytes at the end of `p` begin a sequence that goes on.
+    static size_t open_tail(const uint8_t* p, size_t n) {
+        for (size_t k = 1; k <= 3 && k <= n; ++k) {
+            const unsigned char c = p[n - k];
+            if ((c & 0xC0) == 0x80) continue;
+            return utf8_length(c) > k ? k : 0;
+        }
+        return 0;
+    }
+    std::string checked(std::string s) {
+        if (is_utf8(reinterpret_cast<const uint8_t*>(s.data()), (int64_t)s.size())) return s;
+        if (state_) state_->converted = true;
+        return windows1252_to_utf8(s);
+    }
+
+public:
+    explicit Utf8InputStream(std::shared_ptr<arrow::io::InputStream> in,
+                             std::shared_ptr<Utf8State> state = nullptr)
+        : in_(std::move(in)), state_(std::move(state)) {
+        arrow::util::InitializeUTF8();
+    }
+    arrow::Status Close() override { return in_->Close(); }
+    bool closed() const override { return in_->closed(); }
+    arrow::Result<int64_t> Tell() const override { return arrow::Status::NotImplemented("Utf8InputStream::Tell"); }
+    arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t n) override {
+        ARROW_ASSIGN_OR_RAISE(auto b, arrow::AllocateResizableBuffer(n));
+        ARROW_ASSIGN_OR_RAISE(const int64_t got, Read(n, b->mutable_data()));
+        ARROW_RETURN_NOT_OK(b->Resize(got, false));
+        return std::shared_ptr<arrow::Buffer>(std::move(b));
+    }
+    // Reads into the caller's memory and looks at the bytes there; only text
+    // that has to be converted takes a copy.
+    arrow::Result<int64_t> Read(int64_t n, void* p) override {
+        uint8_t* to = static_cast<uint8_t*>(p);
+        while (n > 0) {
+            if (pos_ < out_.size()) {
+                const int64_t take = std::min<int64_t>(n, (int64_t)(out_.size() - pos_));
+                std::memcpy(to, out_.data() + pos_, (size_t)take);
+                pos_ += (size_t)take;
+                return take;
+            }
+            if (eof_) return 0;
+            if (state_ && state_->as_read) {
+                if (carry_.empty()) return in_->Read(n, p);
+                out_ = std::move(carry_);
+                carry_.clear();
+                pos_ = 0;
+                continue;
+            }
+            out_.clear();
+            pos_ = 0;
+            if (n < 16) {                            // no room for a carried sequence
+                char few[64];
+                ARROW_ASSIGN_OR_RAISE(const int64_t got, in_->Read((int64_t)sizeof few, few));
+                eof_ = got == 0;
+                std::string s = std::move(carry_);
+                s.append(few, (size_t)got);
+                const size_t tail = eof_ ? 0 : open_tail(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+                carry_ = s.substr(s.size() - tail);
+                s.resize(s.size() - tail);
+                out_ = checked(std::move(s));
+                continue;
+            }
+            const size_t had = carry_.size();
+            std::memcpy(to, carry_.data(), had);
+            carry_.clear();
+            ARROW_ASSIGN_OR_RAISE(const int64_t got, in_->Read(n - (int64_t)had, to + had));
+            eof_ = got == 0;
+            const size_t all = had + (size_t)got, tail = eof_ ? 0 : open_tail(to, all), whole = all - tail;
+            carry_.assign(reinterpret_cast<const char*>(to) + whole, tail);
+            if (is_utf8(to, (int64_t)whole)) {
+                if (whole > 0) return (int64_t)whole;
+            } else {
+                out_ = checked(std::string(reinterpret_cast<const char*>(to), whole));
+            }
+        }
+        return 0;
+    }
+};
+
 // Parses delimited text on several threads. Arrow's StreamingReader parses
 // its blocks one after another; this reader cuts the (decoded) stream into
 // blocks at the last record end before `block` bytes — a record longer than
@@ -532,10 +672,13 @@ public:
                       std::shared_ptr<arrow::Schema> schema,
                       arrow::csv::ReadOptions ropts, arrow::csv::ParseOptions popts,
                       arrow::csv::ConvertOptions copts, int64_t block, int threads,
-                      bool skip_first, int cut = 0, bool exact = false, bool bed_notes = false)
+                      bool skip_first, int cut = 0, bool exact = false, bool bed_notes = false,
+                      std::shared_ptr<Utf8State> utf8 = nullptr)
         : input_(std::move(input)), schema_(std::move(schema)), ropts_(std::move(ropts)),
           popts_(std::move(popts)), copts_(std::move(copts)), block_(block),
-          threads_(std::max(1, threads)), skip_first_(skip_first), cut_(cut), exact_(exact), bed_notes_(bed_notes) {
+          threads_(std::max(1, threads)), skip_first_(skip_first), cut_(cut), exact_(exact), bed_notes_(bed_notes),
+          utf8_(std::move(utf8)) {
+        if (utf8_) utf8_->as_read = true;       // checked per block, in parallel
         ropts_.column_names.clear();
         for (const auto& f : schema_->fields()) ropts_.column_names.push_back(f->name());
         ropts_.autogenerate_column_names = false;
@@ -636,7 +779,7 @@ private:
             blk.data = data;
             blk.open_quote = std::make_shared<bool>(false);
             blk.result = std::async(std::launch::async,
-                [data, ro, po = popts_, co = copts_, cut = cut_, notes = bed_notes_, check,
+                [data, ro, po = popts_, co = copts_, cut = cut_, notes = bed_notes_, check, utf8 = utf8_,
                  open_quote = blk.open_quote]() mutable -> arrow::Result<Batches> {
                     if (check && scan_records(*data, po.delimiter, true).open_quote) {
                         *open_quote = true;
@@ -646,10 +789,12 @@ private:
                         drop_bed_notes(data.get(), true);
                         if (data->empty()) return Batches{};
                     }
-                    if (cut > 0) {
-                        *data = cut_fields(*data, cut);
-                        ro.block_size = (int32_t)std::min<int64_t>((int64_t)data->size() + 1, INT32_MAX);
+                    if (cut > 0) *data = cut_fields(*data, cut);
+                    if (utf8 && !is_utf8(reinterpret_cast<const uint8_t*>(data->data()), (int64_t)data->size())) {
+                        *data = windows1252_to_utf8(*data);
+                        utf8->converted = true;
                     }
+                    ro.block_size = (int32_t)std::min<int64_t>((int64_t)data->size() + 1, INT32_MAX);
                     auto in = std::make_shared<arrow::io::BufferReader>(
                         std::make_shared<arrow::Buffer>(reinterpret_cast<const uint8_t*>(data->data()),
                                                         (int64_t)data->size()));
@@ -682,6 +827,7 @@ private:
     std::string                             carry_;
     bool                                    exact_;    // cut at record ends only
     bool                                    bed_notes_;   // drop_bed_notes on each block
+    std::shared_ptr<Utf8State>              utf8_;
     struct Block {
         std::future<arrow::Result<Batches>> result;
         std::shared_ptr<std::string>        data;        // its text, to cut again
@@ -1188,6 +1334,91 @@ void split_delimited_line(const std::string& line, char delim,
     }
 }
 
+// Columns (bit per index) of `buf`'s lines, up to `end`, that hold an integer
+// written with leading zeros ("007"), which is an identifier, not a number.
+// `skip_first`: line 1 is the header.
+static std::vector<char> leading_zero_fields(const std::string& buf, size_t end, char delim, bool quoting,
+                                             bool skip_first, int columns) {
+    std::vector<char> found((size_t)std::max(0, columns), 0);
+    const char* p = buf.data();
+    size_t begin = 0;
+    if (skip_first) begin = std::min(end, buf.find('\n'));
+    std::vector<std::string> fields;
+    size_t line = 0;                              // start of the line last looked at
+    auto starts_field = [&](char c) { return c == delim || c == '\n' || (quoting && c == '"'); };
+    for (size_t block = begin; block < end; block += 4096) {
+        const size_t stop = std::min(end, block + 4096);
+        // "0" and a digit after a separator, anywhere in the block? (A plain
+        // loop over bytes, which the compiler vectorises.)
+        unsigned char hit = 0;
+        for (size_t i = std::max<size_t>(block, 1); i + 1 < stop + (stop < end ? 1 : 0); ++i)
+            hit |= (unsigned char)((p[i] == '0') & ((unsigned char)(p[i + 1] - '0') < 10) &
+                                   ((p[i - 1] == delim) | (p[i - 1] == '\n') | (p[i - 1] == '"')));
+        if (!hit && block != 0) continue;
+        for (size_t i = block; i < stop; ++i) {
+            if (p[i] != '0' || (i > 0 && !starts_field(p[i - 1])) || (i == 0 && skip_first)) continue;
+            size_t e = i;
+            while (e < end && p[e] >= '0' && p[e] <= '9') ++e;
+            if (e - i < 2) continue;
+            if (e < end && p[e] != delim && p[e] != '\n' && p[e] != '\r' && !(quoting && p[e] == '"')) continue;
+            const size_t nl = i == 0 ? std::string::npos : buf.rfind('\n', i - 1);
+            line = nl == std::string::npos ? 0 : nl + 1;
+            size_t col = 0;
+            if (quoting && std::memchr(p + line, '"', i - line)) {
+                split_delimited_line(buf.substr(line, e - line), delim, &fields);
+                col = fields.empty() ? 0 : fields.size() - 1;
+            } else {
+                col = (size_t)std::count(p + line, p + i, delim);
+            }
+            if (col < found.size()) found[col] = 1;
+        }
+    }
+    return found;
+}
+
+// The type of a column of integers of which some do not fit int64 (Arrow
+// reads those as doubles, losing digits): uint64 if all fit that, else text.
+// Null when a value is not a plain integer.
+static std::shared_ptr<arrow::DataType> wide_integer_type(const std::string& buf, size_t end, char delim,
+                                                          bool skip_first, int column) {
+    size_t at = skip_first ? std::min(end, buf.find('\n')) + 1 : 0;
+    std::string line;
+    std::vector<std::string> fields;
+    bool wide = false, wider = false, negative = false;
+    while (at < end) {
+        const size_t nl = std::min(end, buf.find('\n', at));
+        line.assign(buf, at, nl - at);
+        at = nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        split_delimited_line(line, delim, &fields);
+        if ((size_t)column >= fields.size() || fields[(size_t)column].empty()) continue;
+        const std::string& f = fields[(size_t)column];
+        if (f == "NA" || f == "null" || f == "NULL" || f == "N/A" || f == "nan" || f == "NaN") continue;
+        uint64_t v = 0;
+        const bool minus = f[0] == '-';
+        negative = negative || minus;
+        const auto r = std::from_chars(f.data() + (minus ? 1 : 0), f.data() + f.size(), v);
+        if (r.ptr != f.data() + f.size()) return nullptr;
+        if (r.ec == std::errc::result_out_of_range) wider = true;
+        else if (v > (uint64_t)INT64_MAX) wide = true;
+    }
+    if (wider || (wide && negative)) return arrow::utf8();
+    return wide ? arrow::uint64() : nullptr;
+}
+
+// Whether a column of doubles holds a whole number past int64.
+static bool past_int64(const arrow::Array& a) {
+    if (a.type_id() != arrow::Type::DOUBLE) return false;
+    const auto& d = static_cast<const arrow::DoubleArray&>(a);
+    for (int64_t i = 0; i < d.length(); ++i)
+        if (!d.IsNull(i) && d.Value(i) >= 9223372036854775807.0 && std::isfinite(d.Value(i))) return true;
+    return false;
+}
+
+// The first bytes of the pipe being opened, for the looks at a file's first
+// lines that happen before the read (open_stream): a pipe opens only once.
+static thread_local const std::string* t_pipe_head = nullptr;
+
 // From a sample of delimited data lines + column names, return the names of
 // columns that contain a leading-zero integer value (so they should be read as
 // utf8, not inferred numeric). Lines are tokenised quote-aware; a column is
@@ -1244,6 +1475,10 @@ class DelimitedSource : public TabularSource {
     int  cut_fields_     = 0;      // > 0: make_reader cuts lines to that many fields
     ColumnNeed need_;              // the columns the run uses (CSV / TSV; see make_reader)
     std::shared_ptr<arrow::Schema> full_schema_;   // every column, when only some are converted
+    // Text that was not UTF-8 was read as Windows-1252.
+    std::shared_ptr<Utf8State> utf8_ = std::make_shared<Utf8State>();
+    bool reread_headerless_ = false;
+    bool no_header_ = false;       // known before the read: the first line of a pipe is data
     mutable arrow::Status                 read_status_;   // sticky stream error
     // --types (plain CSV / TSV): the named columns' types, keyed by the
     // reader's names, and the type of every other column (`*`, else inferred).
@@ -1356,7 +1591,12 @@ class DelimitedSource : public TabularSource {
     // Open the file as a (possibly decompressed) InputStream.
     static std::string open_stream(const std::string& path, bool is_gz,
                                     std::shared_ptr<arrow::io::RandomAccessFile>*  raw_out,
-                                    std::shared_ptr<arrow::io::InputStream>*   input_out) {
+                                    std::shared_ptr<arrow::io::InputStream>*   input_out,
+                                    std::shared_ptr<Utf8State> utf8 = nullptr) {
+        if (t_pipe_head) {
+            *input_out = std::make_shared<arrow::io::BufferReader>(arrow::Buffer::FromString(*t_pipe_head));
+            return "";
+        }
         auto maybe_raw = open_input_file(path);
         if (!maybe_raw.ok())
             return "Cannot open '" + path + "': " + maybe_raw.status().ToString();
@@ -1367,7 +1607,7 @@ class DelimitedSource : public TabularSource {
                 return "'" + path + "': " + e;
         }
         *raw_out   = raw;
-        *input_out = input;
+        *input_out = std::make_shared<Utf8InputStream>(std::move(input), std::move(utf8));
         return "";
     }
 
@@ -1422,6 +1662,10 @@ class DelimitedSource : public TabularSource {
         std::vector<std::pair<std::string, std::shared_ptr<arrow::DataType>>> user_types;  // --types
         std::shared_ptr<arrow::DataType> default_type;                                     // --types '*:T'
         bool bed_notes = false;                        // drop #, track and browser lines anywhere
+        std::shared_ptr<Utf8State> utf8;               // of the stream, if it is a Utf8InputStream
+        int exact_from = -1;                           // columns from this one on: 007 is text, not 7;
+                                                       // integers past int64 are uint64 or text
+        std::vector<std::string> late_double;          // reals by the format, whatever the sample holds
     };
 
     // Create a reader from an already-open stream. With `need`, only the
@@ -1538,12 +1782,37 @@ class DelimitedSource : public TabularSource {
                     }
                     if (probe.ok() && o.default_type) type_the_rest(*(*probe)->schema());
                     if (probe.ok() && !repeated) {
-                        for (const auto& f : (*probe)->schema()->fields())
-                            if (!copts.column_types.count(f->name()))
-                                copts.column_types[f->name()] = f->type();
+                        auto fields = (*probe)->schema()->fields();
+                        const bool header = o.col_names.empty() && !o.autogen_names;
+                        const size_t end = eof ? buf.size() : cut + 1;
+                        std::vector<char> zeros;
+                        std::shared_ptr<arrow::RecordBatch> first;
+                        if (o.exact_from >= 0) {
+                            zeros = leading_zero_fields(buf, end, o.delim, o.quoting, header, (int)fields.size());
+                            if (!(*probe)->ReadNext(&first).ok()) first.reset();
+                        }
+                        for (size_t c = 0; c < fields.size(); ++c) {
+                            auto& f = fields[c];
+                            if (copts.column_types.count(f->name())) continue;
+                            const auto id = f->type()->id();
+                            const bool exact = o.exact_from >= 0 && (int)c >= o.exact_from;
+                            if (exact && zeros[c] && (id == arrow::Type::INT64 || id == arrow::Type::DOUBLE)) {
+                                f = f->WithType(arrow::utf8());
+                            } else if (exact && id == arrow::Type::DOUBLE && first &&
+                                       past_int64(*first->column((int)c))) {
+                                if (auto t = wide_integer_type(buf, end, o.delim, header, (int)c))
+                                    f = f->WithType(t);
+                            } else if (!eof && (id == arrow::Type::INT64 || id == arrow::Type::DOUBLE) &&
+                                       std::count(o.late_double.begin(), o.late_double.end(), f->name())) {
+                                f = f->WithType(arrow::float64());
+                                if (!std::count(copts.null_values.begin(), copts.null_values.end(), "."))
+                                    copts.null_values.push_back(".");
+                            }
+                            copts.column_types[f->name()] = f->type();
+                        }
                         ropts.block_size = (int32_t)small;
                         g_csv_parse_block = small;
-                        typed = (*probe)->schema();
+                        typed = arrow::schema(std::move(fields));
                     }
                 } else if (small < sample) {
                     ropts.block_size = (int32_t)small;
@@ -1573,7 +1842,7 @@ class DelimitedSource : public TabularSource {
                     }
                     return std::shared_ptr<arrow::RecordBatchReader>(std::make_shared<ParallelCsvReader>(
                         std::move(input), arrow::schema(std::move(pinned_fields)), ropts, popts, copts,
-                        small, o.parse_threads, header, o.cut_to_fields, rs.quoted_newline, o.bed_notes));
+                        small, o.parse_threads, header, o.cut_to_fields, rs.quoted_newline, o.bed_notes, o.utf8));
                 }
             }
             input = std::make_shared<PrependInputStream>(std::move(buf), std::move(input));
@@ -1781,6 +2050,36 @@ public:
         if (auto e = self->set_user_types(hints.col_types, kind); !e.empty()) return e;
         self->delimiter_ = delim_override ? delim_override
                                           : (kind == DelimKind::CSV ? ',' : kind == DelimKind::Mtx ? ' ' : '\t');
+        input = std::make_shared<Utf8InputStream>(std::move(input), self->utf8_);
+        // What a file's first lines are read for more than once (is line 1 a
+        // header, R's row names) is answered from the first 1 MiB of a pipe.
+        std::string head;
+        bool eof = false;
+        while (!eof && head.size() < ((size_t)1 << 20)) {
+            auto b = input->Read((1 << 20) - (int64_t)head.size());
+            if (!b.ok()) return b.status().ToString();
+            eof = (*b)->size() == 0;
+            head.append(reinterpret_cast<const char*>((*b)->data()), (size_t)(*b)->size());
+        }
+        const size_t nl = eof ? std::string::npos : head.rfind('\n');
+        const std::string lines = nl == std::string::npos ? head : head.substr(0, nl + 1);
+        struct Head {
+            explicit Head(const std::string* h) { t_pipe_head = h; }
+            ~Head() { t_pipe_head = nullptr; }
+        } scope(&lines);
+        if ((kind == DelimKind::CSV || kind == DelimKind::TSV) && header_mode != HeaderMode::On) {
+            auto probe = std::make_unique<DelimitedSource>();
+            probe->path_ = path_label;
+            probe->kind_ = kind;
+            probe->header_mode_ = header_mode;
+            probe->delimiter_ = self->delimiter_;
+            probe->user_types_ = self->user_types_;
+            std::unique_ptr<DelimitedSource> seen;
+            if (continue_open(std::move(probe), std::make_shared<arrow::io::BufferReader>(arrow::Buffer::FromString(lines)),
+                              nullptr, is_gz, kind, {}, &seen).empty())
+                self->no_header_ = seen->reread_headerless_;
+        }
+        input = std::make_shared<PrependInputStream>(std::move(head), std::move(input));
         return continue_open(std::move(self), std::move(input),
                              /*raw=*/nullptr, is_gz, kind, region, out);
     }
@@ -1846,13 +2145,13 @@ public:
         std::shared_ptr<arrow::io::RandomAccessFile>  raw;
         std::shared_ptr<arrow::io::InputStream>   input;
         {
-            std::string err = open_stream(path, is_gz, &raw, &input);
+            std::string err = open_stream(path, is_gz, &raw, &input, self->utf8_);
             if (!err.empty()) return err;
         }
         // A full scan of a bgzip file: decode it on the parse threads too.
         if (is_gz && self->parse_threads_ > 1 && !is_remote_url(path) && file_is_bgzf(path)) {
             auto bg = BgzfInputStream::Open(path, self->parse_threads_);
-            if (bg.ok()) input = *bg;
+            if (bg.ok()) input = std::make_shared<Utf8InputStream>(*bg, self->utf8_);
         }
         return continue_open(std::move(self), std::move(input),
                              std::move(raw), is_gz, kind, region, out);
@@ -2334,7 +2633,7 @@ private:
             if (kind == DelimKind::SAM) ti = std::make_shared<TruncateFieldsStream>(ti, 11);
             if (kind == DelimKind::VCF && self->vcf_sites_only_ && col_names.size() == 8)
                 ti = std::make_shared<TruncateFieldsStream>(ti, 8);
-            input = ti;
+            input = std::make_shared<Utf8InputStream>(ti, self->utf8_);
             self->region_applied_ = true;
         }
 
@@ -2346,7 +2645,7 @@ private:
         // a tabix region query. The injected `<name><delim>` sits at the front
         // of the stream, so the first (header) line gains the extra field.
         if ((kind == DelimKind::CSV || kind == DelimKind::TSV) &&
-            col_names.empty() && region.empty() &&
+            col_names.empty() && region.empty() && !self->no_header_ &&
             detect_rstyle_index_header(path, is_gz, self->delimiter_)) {
             std::string inject = std::string(kRowIndexColName) + self->delimiter_;
             input = std::make_shared<PrependInputStream>(std::move(inject), input);
@@ -2364,7 +2663,8 @@ private:
         std::vector<std::string> force_string;
         if (kind == DelimKind::CSV || kind == DelimKind::TSV)
             force_string = detect_leading_zero_columns(path, is_gz,
-                                                       self->delimiter_, col_names);
+                                                       self->delimiter_, col_names, self->no_header_);
+        if (self->no_header_) autogen = true;
         bool strings_nullable = (kind == DelimKind::CSV || kind == DelimKind::TSV) ||
                                 !self->paf_tags_.empty();    // a PAF record without the tag
         std::vector<std::pair<std::string, std::shared_ptr<arrow::DataType>>> col_types;
@@ -2448,6 +2748,23 @@ private:
         ro.user_types       = self->user_types_;
         ro.default_type     = self->user_default_;
         ro.bed_notes        = kind == DelimKind::BED;
+        ro.utf8             = self->utf8_;
+        if (kind == DelimKind::CSV || kind == DelimKind::TSV) ro.exact_from = 0;
+        if (kind == DelimKind::BED) ro.exact_from = 3;      // from the name on
+        // Reals by their format's definition: whole numbers for the first
+        // 16 MiB say nothing about the rest ("." is a missing one).
+        if (kind == DelimKind::GFF) ro.late_double = {"score"};
+        if (kind == DelimKind::BED) {
+            const std::string plain = strip_compression_suffix(path);
+            if (fends_ci(plain, ".narrowPeak") || fends_ci(plain, ".broadPeak"))
+                ro.late_double = {"f4", "f6", "f7", "f8"};
+            else if (fends_ci(plain, ".bedGraph") || fends_ci(plain, ".bg"))
+                ro.late_double = {"f3"};
+            else if (fends_ci(plain, ".gappedPeak"))
+                ro.late_double = {"f4", "f12", "f13", "f14"};
+            else
+                ro.late_double = {"f4"};
+        }
         auto r = make_reader(input, ro, &self->gate_, &self->full_schema_);
         if (!r.ok()) {
             // A region query whose window overlaps no records leaves the tabix
@@ -2509,7 +2826,9 @@ private:
         // header is kept (the safe default). --header on/off forces the choice.
         // The all-numeric case (every column numeric, row 0 all numbers) falls
         // out of this as one instance and stays headerless as before.
-        if ((kind == DelimKind::CSV || kind == DelimKind::TSV) &&
+        if (self->no_header_) {
+            self->auto_headerless_ = self->header_mode_ == HeaderMode::Auto;
+        } else if ((kind == DelimKind::CSV || kind == DelimKind::TSV) &&
             col_names.empty() && self->header_mode_ != HeaderMode::On) {
             bool headerless;
             if (self->header_mode_ == HeaderMode::Off) {
@@ -2545,13 +2864,15 @@ private:
             if (headerless) {
                 std::shared_ptr<arrow::io::RandomAccessFile>  raw2;
                 std::shared_ptr<arrow::io::InputStream>   input2;
-                if (open_stream(path, is_gz, &raw2, &input2).empty()) {
+                auto utf2 = std::make_shared<Utf8State>();
+                if (open_stream(path, is_gz, &raw2, &input2, utf2).empty()) {
                     // The first reader keyed force_string to the header-as-data
                     // names; the retry autogenerates f0, f1, …, so recompute the
                     // leading-zero columns under that naming — otherwise a
                     // headerless "007" column loses its zeros (inferred as int).
                     ReaderOptions again = ro;
                     again.autogen_names = true;
+                    again.utf8 = utf2;
                     again.force_string = detect_leading_zero_columns(
                         path, is_gz, self->delimiter_, {}, /*headerless=*/true);
                     std::shared_ptr<ReadGate> gate2;
@@ -2566,6 +2887,8 @@ private:
                     }
                     auto r2 = make_reader(input2, again, &gate2, &self->full_schema_);
                     if (r2.ok()) {
+                        self->reread_headerless_ = true;
+                        self->utf8_ = std::move(utf2);
                         close_stream_reader(self->reader_, self->gate_);
                         self->gate_ = std::move(gate2);
                         self->reader_ = r2.ValueOrDie();
@@ -2714,6 +3037,9 @@ private:
             }
         }
 
+        if (self->utf8_->converted)
+            std::fprintf(stderr, "vv: %s: not all UTF-8; the other bytes are read as Windows-1252 (Latin-1)\n",
+                         path.c_str());
         *out = std::move(self);
         return "";
     }

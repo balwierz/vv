@@ -79,7 +79,7 @@ static void print_usage(const char* prog) {
         "  .lociss                     LociSSD sorted-interval — v3 Parquet (manifest\n"
         "                              in KV) or v4 \"colblock\" binary; dispatched by magic\n"
         "  .bam  .cram                  binary/compressed sequence alignments (htslib)\n"
-        "  .sam                        text sequence alignments\n"
+        "  .sam  .sam.gz               text sequence alignments\n"
         "  .vcf  .vcf.gz               variant calls\n"
         "  .gff  .gff3  .gtf           genome annotations\n"
         "  .bed  .tsv  .csv            intervals, delimited tables\n"

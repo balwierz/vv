@@ -2168,7 +2168,7 @@ std::string read_genomic_header(const std::string& path, const std::string& refe
                                 GenomicHeader* out) {
     *out = GenomicHeader{};
     bool is_aln = fends_ci(path, ".bam") || fends_ci(path, ".cram") ||
-                  fends_ci(path, ".sam");
+                  fends_ci(path, ".sam") || fends_ci(path, ".sam.gz");
     bool is_var = fends_ci(path, ".vcf")   || fends_ci(path, ".vcf.gz") ||
                   fends_ci(path, ".bcf");
     if (!is_aln && !is_var)

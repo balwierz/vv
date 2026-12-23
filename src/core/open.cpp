@@ -91,6 +91,11 @@ std::string display_basename(const std::string& path) {
 // The extension of the binary format `head` (the first bytes of the input)
 // starts with, for the formats whose magic is unambiguous; "bgzf" for a BGZF
 // stream (BAM, BCF or bgzipped text — decided after copying); "" otherwise.
+static std::string tags_refusal(const std::string& path) {
+    return "'" + path + "': --tags applies to BAM/CRAM/SAM alignment "
+           "files and PAF (a record's optional NM/AS/tp/… tags)";
+}
+
 static std::string pipe_binary_ext(const std::string& head) {
     auto at = [&](size_t off, const char* m, size_t n) {
         return head.size() >= off + n && std::memcmp(head.data() + off, m, n) == 0;
@@ -98,9 +103,12 @@ static std::string pipe_binary_ext(const std::string& head) {
     if (at(0, "PAR1", 4))                       return ".parquet";
     if (at(0, "ARROW1\0\0", 8))                 return ".arrow";
     if (at(0, "FEA1", 4))                       return ".feather";
-    if (at(0, "ORC", 3))                        return ".orc";
+    // Three letters that also begin ordinary words.
+    if (at(0, "ORC", 3) && sniff_text(head.data(), head.size()) != TextSniffResult::Text)
+                                                return ".orc";
     if (at(0, "LSB1", 4))                       return ".lociss";
-    if (at(0, "CRAM", 4))                       return ".cram";
+    if (at(0, "CRAM", 4) && head.size() > 4 && (uint8_t)head[4] < 9)   // then the version
+                                                return ".cram";
     if (at(0, "SQLite format 3\0", 16))         return ".sqlite";
     if (at(8, "DUCK", 4))                       return ".duckdb";
     if (at(0, "\x89HDF\r\n\x1a\n", 8))           return ".h5";
@@ -126,6 +134,27 @@ static std::string pipe_binary_ext(const std::string& head) {
                                                   return ".zarr.zip";
     }
     return "";
+}
+
+// The extension of the format htslib finds in a BGZF file; `other` when it is
+// none of these.
+static std::string bgzf_ext(const std::string& path, const std::string& other) {
+    std::string ext = other;
+    if (htsFile* hf = hts_open(path.c_str(), "r")) {
+        switch (hts_get_format(hf)->format) {
+            case bam:          ext = ".bam";    break;
+            case bcf:          ext = ".bcf";    break;
+            case cram:         ext = ".cram";   break;
+            case sam:          ext = ".sam.gz"; break;
+            case vcf:          ext = ".vcf.gz"; break;
+            case bed:          ext = ".bed.gz"; break;
+            case fastq_format: ext = ".fq.gz";  break;
+            case fasta_format: ext = ".fa.gz";  break;
+            default: break;
+        }
+        hts_close(hf);
+    }
+    return ext;
 }
 
 // Copy `head` and then the rest of `fd` into a new temporary file, and return
@@ -159,22 +188,7 @@ static std::string spool_pipe(int fd, const std::string& head, std::string ext,
     }
     ::close(out);
     if (!err.empty()) return "copying the input to " + path + " failed: " + err;
-    if (ext == "bgzf") {
-        ext = ".tsv.gz";
-        if (htsFile* hf = hts_open(path.c_str(), "r")) {
-            switch (hts_get_format(hf)->format) {
-                case bam:          ext = ".bam";    break;
-                case bcf:          ext = ".bcf";    break;
-                case cram:         ext = ".cram";   break;
-                case vcf:          ext = ".vcf.gz"; break;
-                case bed:          ext = ".bed.gz"; break;
-                case fastq_format: ext = ".fq.gz";  break;
-                case fasta_format: ext = ".fa.gz";  break;
-                default: break;
-            }
-            hts_close(hf);
-        }
-    }
+    if (ext == "bgzf") ext = bgzf_ext(path, ".tsv.gz");
     const std::string named = path + ext;
     if (::rename(path.c_str(), named.c_str()) != 0)
         return "renaming " + path + " failed: " + std::strerror(errno);
@@ -1099,7 +1113,7 @@ static std::string open_remote_copy(const std::string& url, const Config& cfg,
 }
 
 static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
-                                    std::unique_ptr<TabularSource>* out);
+                                    std::unique_ptr<TabularSource>* out, const std::string& as = "");
 
 // True when the run reads no FORMAT / sample column of a VCF, so its lines
 // can be cut after INFO before they are parsed: a scripted output (no TUI)
@@ -1281,8 +1295,43 @@ std::string open_source_dispatch(const std::string& path, const Config& cfg,
     return err;
 }
 
+// The extension of the format a file's content shows, for a name that tells
+// nothing: a binary format by its first bytes, a VCF, GFF or SAM by its header
+// line. "" for anything else.
+static std::string extension_by_content(const std::string& path) {
+    auto rf = open_input_file(path);
+    if (!rf.ok()) return "";
+    std::string head(8192, '\0');
+    auto got = (*rf)->Read((int64_t)head.size(), head.data());
+    if (!got.ok()) return "";
+    head.resize((size_t)*got);
+    if (looks_like_ipc_stream(reinterpret_cast<const uint8_t*>(head.data()), head.size())) return ".arrows";
+    std::string ext = pipe_binary_ext(head);
+    if (ext == "bgzf") ext = bgzf_ext(path, "");
+    // Text in BGZF, or in a file named .gz, .zst, ...: its header line.
+    if (ext.empty()) {
+        const StreamCodec comp = sniff_codec(reinterpret_cast<const uint8_t*>(head.data()), head.size());
+        const bool packed = has_compression_suffix(path);
+        if (packed != (comp != StreamCodec::None)) return "";
+        if (packed) {
+            std::shared_ptr<arrow::io::InputStream> in = *rf;
+            if (!(*rf)->Seek(0).ok() || !decode_stream(comp, in, &in).empty()) return "";
+            head.assign(8192, '\0');
+            got = in->Read((int64_t)head.size(), head.data());
+            if (!got.ok()) return "";
+            head.resize((size_t)*got);
+        }
+        const std::string fmt = sniff_text_format(head);
+        if (fmt == "vcf" || fmt == "gff" || fmt == "sam") ext = "." + fmt + (packed ? ".gz" : "");
+    }
+    return ext;
+}
+
+// `as`: the extension the file is read by, when its name has none that says
+// what it holds (extension_by_content).
 static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
-                                    std::unique_ptr<TabularSource>* out) {
+                                    std::unique_ptr<TabularSource>* out, const std::string& as) {
+    const std::string name = as.empty() ? path : strip_url_query(path) + as;
     // ── Determine file kind ──────────────────────────────────────────────────
     bool        is_parquet = false;
     DelimKind   dk         = DelimKind::TSV;
@@ -1291,26 +1340,11 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
     // format: strip it so a foo.csv.xz dispatches like foo.csv (the readers
     // decode by magic bytes). A .gz wrapper stays and is matched explicitly
     // below.
-    std::string det = path;
+    std::string det = name;
     for (const char* z : {".zstd", ".zst", ".bz2", ".xz"})
         if (fends_ci(det, z)) { det.resize(det.size() - std::strlen(z)); break; }
     // `.bgz` (gnomAD's *.vcf.bgz) is the bgzip suffix: read it as `.gz`.
     if (fends_ci(det, ".bgz")) det = det.substr(0, det.size() - 4) + ".gz";
-
-    // --tags names aux-tag columns and applies only to the alignment formats
-    // read through htslib (BamSource). Reject it elsewhere rather than let it be
-    // a silent no-op, and reject the pileup combination (pileup rows are not
-    // alignment records).
-    if (!cfg.bam_tags.empty()) {
-        bool is_aln = fends_ci(path, ".bam") || fends_ci(path, ".cram") ||
-                      fends_ci(path, ".sam") || fends_ci(det, ".paf") || fends_ci(det, ".paf.gz");
-        if (!is_aln)
-            return "'" + path + "': --tags applies to BAM/CRAM/SAM alignment "
-                   "files and PAF (a record's optional NM/AS/tp/… tags)";
-        if (cfg.pileup)
-            return "--tags cannot be combined with --pileup — pileup rows are "
-                   "per-base counts, not alignment records";
-    }
 
     // ── A URL (https://, s3://, gs://, ...) ─────────────────────────────────
     // Read through htslib's hFILE layer (remote.cpp). Formats whose libraries
@@ -1476,6 +1510,15 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
             if (!cfg.force_text && cfg.in_delimiter == 0) {
                 const std::string fmt = sniff_text_format(head);
                 input = std::make_shared<PrependInputStream>(std::move(head), input);
+                if (!cfg.bam_tags.empty()) {
+                    // The tags of a record are read by htslib, from a file.
+                    if (fmt != "sam") return tags_refusal(path);
+                    std::string tmp;
+                    int64_t bytes = 0;
+                    std::string serr = spool_stream(input, ".sam", &tmp, &bytes);
+                    if (!serr.empty()) return serr;
+                    return open_source_dispatch(tmp, cfg, out);
+                }
                 if (fmt == "vcf" || fmt == "gff" || fmt == "sam") {
                     const DelimKind k = fmt == "vcf" ? DelimKind::VCF
                                       : fmt == "gff" ? DelimKind::GFF : DelimKind::SAM;
@@ -1561,28 +1604,47 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         return "";
     }
 
-    if (fends_ci(path, ".parquet")) {
+    const bool is_sam = fends_ci(det, ".sam") || fends_ci(det, ".sam.gz");
+
+    // --tags names aux-tag columns and applies only to the alignment formats
+    // read through htslib (BamSource). Reject it elsewhere rather than let it be
+    // a silent no-op, and reject the pileup combination (pileup rows are not
+    // alignment records).
+    if (!cfg.bam_tags.empty()) {
+        bool is_aln = fends_ci(name, ".bam") || fends_ci(name, ".cram") ||
+                      is_sam || fends_ci(det, ".paf") || fends_ci(det, ".paf.gz");
+        if (!is_aln && as.empty())           // named otherwise: what does it hold?
+            if (const std::string c = extension_by_content(path); !c.empty())
+                return dispatch_by_kind(path, cfg, out, c);
+        if (!is_aln)
+            return tags_refusal(path);
+        if (cfg.pileup)
+            return "--tags cannot be combined with --pileup — pileup rows are "
+                   "per-base counts, not alignment records";
+    }
+
+    if (fends_ci(name, ".parquet")) {
         is_parquet = true;
-    } else if (fends_ci(path, ".arrows") || (fends_ci(path, ".arrow") && file_is_ipc_stream(path))) {
+    } else if (fends_ci(name, ".arrows") || (fends_ci(name, ".arrow") && file_is_ipc_stream(path))) {
         // The IPC stream format: .arrows, or a stream saved as .arrow.
         std::unique_ptr<TabularSource> src;
         std::string err = open_ipc_stream_file(path, &src);
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";
-    } else if (fends_ci(path, ".arrow")) {
+    } else if (fends_ci(name, ".arrow")) {
         std::unique_ptr<TabularSource> src;
         std::string err = open_ipc_source(path, false, &src);
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";
-    } else if (fends_ci(path, ".feather")) {
+    } else if (fends_ci(name, ".feather")) {
         std::unique_ptr<TabularSource> src;
         std::string err = open_ipc_source(path, true, &src);
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";
-    } else if (fends_ci(path, ".orc")) {
+    } else if (fends_ci(name, ".orc")) {
 #if VV_HAVE_ORC
         std::unique_ptr<TabularSource> src;
         std::string err = open_orc_source(path, &src);
@@ -1593,8 +1655,8 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
                "(Arrow needs -DARROW_ORC=ON; rebuild Arrow and vv)";
 #endif
         return "";
-    } else if (fends_ci(path, ".bam") || fends_ci(path, ".cram") ||
-               (fends_ci(path, ".sam") && !cfg.bam_tags.empty())) {
+    } else if (fends_ci(name, ".bam") || fends_ci(name, ".cram") ||
+               (is_sam && !cfg.bam_tags.empty())) {
         // .sam normally reads through the delimited text reader; with --tags it
         // is routed here so htslib decodes the aux fields into typed columns.
         if (cfg.pileup) {
@@ -1620,46 +1682,46 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";
-    } else if (fends_ci(path, ".bcf")) {
+    } else if (fends_ci(name, ".bcf")) {
         std::unique_ptr<TabularSource> src;
         std::string err = open_bcf_source(path, cfg, &src);
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";
-    } else if (fends_ci(path, ".bb") || fends_ci(path, ".bigBed") ||
-               fends_ci(path, ".bw") || fends_ci(path, ".bigWig")) {
+    } else if (fends_ci(name, ".bb") || fends_ci(name, ".bigBed") ||
+               fends_ci(name, ".bw") || fends_ci(name, ".bigWig")) {
         std::unique_ptr<TabularSource> src;
         std::string err = open_big_source(path, cfg, &src);
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";
-    } else if (fends_ci(path, ".2bit")) {
+    } else if (fends_ci(name, ".2bit")) {
         std::unique_ptr<TabularSource> src;
         std::string err = open_twobit_source(path, cfg, &src);
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";
-    } else if (fends_ci(path, ".duckdb") || fends_ci(path, ".ddb") ||
-               (fends_ci(path, ".db") && is_duckdb_file(path))) {
+    } else if (fends_ci(name, ".duckdb") || fends_ci(name, ".ddb") ||
+               (fends_ci(name, ".db") && is_duckdb_file(path))) {
         // (a .db is SQLite unless its header is DuckDB's)
         return open_duckdb_source(path, cfg, out);
-    } else if (fends_ci(path, ".sqlite")  || fends_ci(path, ".sqlite3") ||
-               fends_ci(path, ".db")) {
+    } else if (fends_ci(name, ".sqlite")  || fends_ci(name, ".sqlite3") ||
+               fends_ci(name, ".db")) {
         std::unique_ptr<TabularSource> src;
         std::string err = open_sqlite_source(path, &src);
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";
-    } else if (fends_ci(path, ".xlsx") || fends_ci(path, ".xlsm")) {
+    } else if (fends_ci(name, ".xlsx") || fends_ci(name, ".xlsm")) {
         std::unique_ptr<TabularSource> src;
         std::string err = open_xlsx_source(path, &src);
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";
-    } else if (fends_ci(path, ".ods") || fends_ci(path, ".fods")) {
+    } else if (fends_ci(name, ".ods") || fends_ci(name, ".fods")) {
         // .fods (flat ODF) is the .ods content.xml as a plain XML file.
         std::unique_ptr<TabularSource> src;
-        std::string err = open_ods_source(path, &src, fends_ci(path, ".fods"));
+        std::string err = open_ods_source(path, &src, fends_ci(name, ".fods"));
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";
@@ -1677,19 +1739,19 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
                    return false;
                }()) {
         return open_msa_source(path, cfg, out);
-    } else if (fends_ci(path, ".pod5")) {
+    } else if (fends_ci(name, ".pod5")) {
         return open_pod5_source(path, out);
-    } else if (fends_ci(path, ".cool") || fends_ci(path, ".mcool") || fends_ci(path, ".scool") ||
-               ((fends_ci(path, ".h5") || fends_ci(path, ".hdf5")) && is_cooler_file(path))) {
+    } else if (fends_ci(name, ".cool") || fends_ci(name, ".mcool") || fends_ci(name, ".scool") ||
+               ((fends_ci(name, ".h5") || fends_ci(name, ".hdf5")) && is_cooler_file(path))) {
         return open_cooler_source(path, cfg, out);
-    } else if (fends_ci(path, ".h5ad") || fends_ci(path, ".h5") ||
-               fends_ci(path, ".hdf5") || fends_ci(path, ".loom") ||
+    } else if (fends_ci(name, ".h5ad") || fends_ci(name, ".h5") ||
+               fends_ci(name, ".hdf5") || fends_ci(name, ".loom") ||
                // HDF5 underneath: MuData, Seurat's h5Seurat, Oxford Nanopore
                // FAST5, NetCDF-4.
-               fends_ci(path, ".h5mu") || fends_ci(path, ".h5seurat") ||
-               fends_ci(path, ".fast5") || fends_ci(path, ".nc") || fends_ci(path, ".nc4")) {
+               fends_ci(name, ".h5mu") || fends_ci(name, ".h5seurat") ||
+               fends_ci(name, ".fast5") || fends_ci(name, ".nc") || fends_ci(name, ".nc4")) {
         // NetCDF-3 ("classic": CDF\x01 / \x02 / \x05) is not HDF5.
-        if (fends_ci(path, ".nc") || fends_ci(path, ".nc4")) {
+        if (fends_ci(name, ".nc") || fends_ci(name, ".nc4")) {
             char m[4] = {0, 0, 0, 0};
             std::ifstream f(path, std::ios::binary);
             f.read(m, 4);
@@ -1702,15 +1764,15 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";
-    } else if (fends_ci(path, ".zarr.zip")) {
+    } else if (fends_ci(name, ".zarr.zip")) {
         return h5v::open_zarr_source(path, cfg, out);
-    } else if (fends_ci(path, ".npz")) {
+    } else if (fends_ci(name, ".npz")) {
         std::unique_ptr<TabularSource> src;
         std::string err = npz::open_npz_source(path, &src);
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";
-    } else if (fends_ci(path, ".npy")) {
+    } else if (fends_ci(name, ".npy")) {
         std::unique_ptr<TabularSource> src;
         std::string err = npz::open_npy_source(path, &src);
         if (!err.empty()) return err;
@@ -1744,8 +1806,8 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";
-    } else if (fends_ci(path, ".md")    || fends_ci(path, ".markdown") ||
-               fends_ci(path, ".mdown") || fends_ci(path, ".mkd")) {
+    } else if (fends_ci(name, ".md")    || fends_ci(name, ".markdown") ||
+               fends_ci(name, ".mdown") || fends_ci(name, ".mkd")) {
         // The CLI renders markdown in main() before reaching open_source(); a
         // caller that gets here (the GUI, the KDE plugins) is a grid viewer, so
         // surface the file's GFM tables — each a tab. A markdown file with no
@@ -1765,7 +1827,7 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
                fends_ci(det, ".gff3")  || fends_ci(det, ".gff3.gz") ||
                fends_ci(det, ".gtf")   || fends_ci(det, ".gtf.gz")) {
         dk = DelimKind::GFF;
-    } else if (fends_ci(det, ".sam")) {
+    } else if (is_sam) {
         dk = DelimKind::SAM;
     } else if (fends_ci(det, ".mtx") || fends_ci(det, ".mtx.gz")) {
         if (!cfg.windows.empty())
@@ -1786,7 +1848,7 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
             delimited_first_line_after_meta_raw(path).rfind("##maf", 0) == 0)
             return open_maf_source(path, cfg, out);
         dk = DelimKind::TSV;
-    } else if (fends_ci(path, ".rds") || fends_ci(path, ".rdata") || fends_ci(path, ".rda")) {
+    } else if (fends_ci(name, ".rds") || fends_ci(name, ".rdata") || fends_ci(name, ".rda")) {
         return open_rdata_source(path, cfg, out);
     } else if (fends_ci(det, ".wig") || fends_ci(det, ".wig.gz")) {
         return open_wig_source(path, cfg, out);
@@ -1812,63 +1874,20 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         // "vv never dumps binary to your terminal" promise true.
         return open_text(path, cfg, out);
     } else {
-        // Unknown extension: only accept it if the magic bytes positively
-        // identify a known binary format. The previous fallback ran a
-        // tabs-vs-commas count on the first 4 KiB and routed everything
-        // else through the CSV reader — which produced cryptic parse
-        // errors on binary files (`Expected 1 columns, got 2: …<garbage>`)
-        // when the user's file was e.g. `.bigwig` (case mismatch) or a
-        // format we just don't know.
-        auto rf = open_input_file(path);
-        if (!rf.ok()) return "Cannot open '" + path + "': " + rf.status().ToString();
-        auto buf = rf.ValueOrDie()->Read(8);
-        (void)rf.ValueOrDie()->Close();
-        bool is_ipc = false, is_feather = false;
-        if (buf.ok() && (*buf)->size() >= 4) {
-            const uint8_t* m = (*buf)->data();
-            is_parquet = ((*buf)->size() >= 4 &&
-                          m[0]=='P' && m[1]=='A' && m[2]=='R' && m[3]=='1');
-            is_ipc     = ((*buf)->size() >= 8 &&
-                          m[0]=='A' && m[1]=='R' && m[2]=='R' && m[3]=='O' &&
-                          m[4]=='W' && m[5]=='1' && m[6]==0   && m[7]==0);
-            is_feather = ((*buf)->size() >= 4 &&
-                          m[0]=='F' && m[1]=='E' && m[2]=='A' && m[3]=='1');
-        }
-        if (buf.ok() && looks_like_ipc_stream((*buf)->data(), (size_t)(*buf)->size())) {
-            std::unique_ptr<TabularSource> src;
-            std::string err = open_ipc_stream_file(path, &src);
-            if (!err.empty()) return err;
-            *out = std::move(src);
-            return "";
-        }
-        if (is_ipc || is_feather) {
-            std::unique_ptr<TabularSource> src;
-            std::string err = open_ipc_source(path, is_feather, &src);
-            if (!err.empty()) return err;
-            *out = std::move(src);
-            return "";
-        }
-        // LociSSD v4 "colblock": data magic "LSB1". (v3 .lociss is Parquet → the
-        // PAR1 sniff above; dispatch is by magic, per the spec.)
-        if (buf.ok() && (*buf)->size() >= 4) {
-            const uint8_t* mm = (*buf)->data();
-            if (mm[0]=='L' && mm[1]=='S' && mm[2]=='B' && mm[3]=='1') {
-                std::unique_ptr<TabularSource> src;
-                std::string err = open_lociss_v4_source(path, cfg, &src);
-                if (!err.empty()) return err;
-                *out = std::move(src);
-                return "";
-            }
-        }
-        if (!is_parquet) {
-            // No known format claims it. Before giving up, look at the
-            // content: an alignment that says so in its first line, else
-            // text. Binary is refused — deliberately unlike less, which
-            // offers to dump it anyway.
-            if (const std::string k = msa_kind(path); !k.empty() && k != "afa" && k != "a3m")
-                if (open_msa_source(path, cfg, out, k).empty()) return "";
-            return open_text(path, cfg, out, !has_no_extension(path));
-        }
+        // LociSSD v4 "colblock" (magic "LSB1"); a v3 .lociss is Parquet.
+        if (as == ".lociss") return open_lociss_v4_source(path, cfg, out);
+        // Unknown extension: the content decides. Anything it does not
+        // identify is shown as text, or refused if it is binary: a guess at
+        // a separator would give the CSV reader's errors on a file that is
+        // no table.
+        if (as.empty())
+            if (const std::string c = extension_by_content(path); !c.empty())
+                return dispatch_by_kind(path, cfg, out, c);
+        // An alignment that says so in its first line, else text. Binary is
+        // refused — deliberately unlike less, which offers to dump it anyway.
+        if (const std::string k = msa_kind(path); !k.empty() && k != "afa" && k != "a3m")
+            if (open_msa_source(path, cfg, out, k).empty()) return "";
+        return open_text(path, cfg, out, !has_no_extension(path));
     }
 
     // ── Open appropriate source ───────────────────────────────────────────────
@@ -1965,12 +1984,12 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
     // now that the schema is materialised.
     if (dk == DelimKind::BED) {
         BedVariant bv = BedVariant::None;
-        if      (fends_ci(path, ".narrowPeak") || fends_ci(path, ".narrowPeak.gz")) bv = BedVariant::NarrowPeak;
-        else if (fends_ci(path, ".broadPeak")  || fends_ci(path, ".broadPeak.gz"))  bv = BedVariant::BroadPeak;
-        else if (fends_ci(path, ".gappedPeak") || fends_ci(path, ".gappedPeak.gz")) bv = BedVariant::GappedPeak;
-        else if (fends_ci(path, ".bedGraph")   || fends_ci(path, ".bedGraph.gz")
-              || fends_ci(path, ".bg")         || fends_ci(path, ".bg.gz"))         bv = BedVariant::BedGraph;
-        else if (fends_ci(path, ".tagAlign")   || fends_ci(path, ".tagAlign.gz"))   bv = BedVariant::TagAlign;
+        if      (fends_ci(name, ".narrowPeak") || fends_ci(name, ".narrowPeak.gz")) bv = BedVariant::NarrowPeak;
+        else if (fends_ci(name, ".broadPeak")  || fends_ci(name, ".broadPeak.gz"))  bv = BedVariant::BroadPeak;
+        else if (fends_ci(name, ".gappedPeak") || fends_ci(name, ".gappedPeak.gz")) bv = BedVariant::GappedPeak;
+        else if (fends_ci(name, ".bedGraph")   || fends_ci(name, ".bedGraph.gz")
+              || fends_ci(name, ".bg")         || fends_ci(name, ".bg.gz"))         bv = BedVariant::BedGraph;
+        else if (fends_ci(name, ".tagAlign")   || fends_ci(name, ".tagAlign.gz"))   bv = BedVariant::TagAlign;
         if (bv != BedVariant::None) delimited_apply_bed_variant(*src, bv);
     }
     // Decode per input chunk, preserving the streaming frontier and head reads.

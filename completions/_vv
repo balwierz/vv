@@ -68,7 +68,7 @@ _vv() {
     local -a opts file_exts
     file_exts=(
         '*.parquet' '*.arrow' '*.arrows' '*.feather' '*.lociss'
-        '*.bam' '*.cram' '*.sam'
+        '*.bam' '*.cram' '*.sam' '*.sam.gz' '*.sam.bz2' '*.sam.xz' '*.sam.zst'
         '*.vcf' '*.vcf.gz' '*.vcf.bz2' '*.vcf.xz' '*.vcf.zst' '*.bcf'
         '*.gff' '*.gff.gz' '*.gff.bz2' '*.gff.xz' '*.gff.zst' '*.gff3' '*.gff3.gz' '*.gff3.bz2' '*.gff3.xz' '*.gff3.zst' '*.gtf' '*.gtf.gz' '*.gtf.bz2' '*.gtf.xz' '*.gtf.zst'
         '*.bed' '*.bed.gz' '*.bed.bz2' '*.bed.xz' '*.bed.zst'

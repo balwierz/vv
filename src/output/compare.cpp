@@ -78,7 +78,8 @@ std::string collect_contigs(const std::string& path, const Config& cfg, ContigSe
     if (!std::filesystem::exists(path, ec) && !is_remote_url(path))
         return "no such file";
     const bool hts = ends_with_ci(path, ".bam") || ends_with_ci(path, ".cram") ||
-                     ends_with_ci(path, ".sam") || ends_with_ci(path, ".vcf") ||
+                     ends_with_ci(path, ".sam") || ends_with_ci(path, ".sam.gz") ||
+                     ends_with_ci(path, ".vcf") ||
                      ends_with_ci(path, ".vcf.gz") || ends_with_ci(path, ".vcf.bgz") ||
                      ends_with_ci(path, ".bcf");
     if (hts) {

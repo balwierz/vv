@@ -7535,6 +7535,9 @@ remote_unreachable() {
     return 1
 }
 bg_check remote_unreachable remote_unreachable
+if require "text input" python3; then
+    bg_check text_input run_with_timeout 300 python3 "$HERE/text_input_check.py" "$VV" "$DATA" "$(bg_dir text_input)"
+fi
 case " $REMOTE " in
     *" http "*) HAVE_HTTP=1 ;;
     *)          HAVE_HTTP=0; SKIP=$((SKIP+1)); echo "  skip  remote URLs (this build reads no http:// URLs)" ;;
