@@ -185,7 +185,7 @@ class TableTUI {
         std::vector<std::string>        col_types_str; // the label under the name
         std::vector<int>                col_widths;
         std::vector<bool>               width_manual;  // resized with `,` / `.`
-        bool                            autosized = false;  // string widths fitted once
+        std::vector<bool>               sized;         // width fitted to the cells (not for integers)
         std::vector<bool>               right_align, is_bool, is_rgb;
         std::vector<bool>               is_integer;    // an integer source column (not an INFO key)
         std::vector<int>                virt_src_col;
@@ -324,6 +324,7 @@ class TableTUI {
     // Rows to keep between the cursor and the top/bottom edge while scrolling,
     // à la vim's 'scrolloff'. Overridable from the config file.
     int     scrolloff_ = 3;
+    bool    wheel_wrapped_ = false;  // the wheel placed the wrapped view; until the next key
     int     scr_r_ = 24, scr_c_ = 80;
     bool    help_open_        = false;   // overlay shown via `?` / F1 / H
 
@@ -458,6 +459,14 @@ class TableTUI {
         if (!tab_->order_materialized) return display;
         if (display < 0 || display >= (int64_t)tab_->sort_order.size()) return -1;
         return tab_->sort_order[display];
+    }
+
+    // The number a source row is shown under: its own, not the display
+    // position. Tables keep vv's 0-based row index, the identifier exports
+    // round-trip; text files count from 1, like less -N / grep -n and the
+    // status bar's "Line 1-19/29".
+    std::string row_number(int64_t srow) const {
+        return digits_with_sep(std::to_string(tab_->text_view ? srow + 1 : srow));
     }
 
     // ── Search state ─────────────────────────────────────────────────────────
@@ -778,10 +787,10 @@ class TableTUI {
             const std::string& q = tab_->search_query_lc;
             if (!src_->is_matrix_tab() &&
                 (tab_->cur_col < 0 || tab_->cur_col >= tab_->num_cols ||
-                 !cell_matches(load_row_range(found, tab_->cur_col, tab_->cur_col + 1)[tab_->cur_col], q)))
+                 !cell_matches(load_row_range(found, tab_->cur_col, tab_->cur_col + 1, true)[tab_->cur_col], q)))
                 for (int lo = 0; lo < tab_->num_cols; lo += kRowWindowCols) {
                     const int hi = std::min(tab_->num_cols, lo + kRowWindowCols);
-                    auto vals = load_row_range(found, lo, hi);
+                    auto vals = load_row_range(found, lo, hi, true);
                     int hit = -1;
                     for (int c = lo; c < hi && hit < 0; ++c)
                         if (cell_matches(vals[c], q)) hit = c;
@@ -1041,7 +1050,7 @@ class TableTUI {
             // Only integer columns are re-fitted per frame — their width tracks
             // the digits actually on screen, unbounded, so a huge value that is
             // not visible doesn't reserve space. String / list / other columns
-            // are sized once to their content by autosize_string_columns() and
+            // are sized once to their content by autosize_columns() and
             // then left stable; a column the user resized (`,`/`.`) is pinned.
             if (!tab_->is_integer[vc] || (vc < (int)tab_->width_manual.size() && tab_->width_manual[vc]))
                 continue;
@@ -1073,74 +1082,60 @@ class TableTUI {
         }
     }
 
-    // Size every non-integer column once, when the first chunk is loaded, to the
-    // 95th percentile of a sample of its rendered cells (capped at tui_cap_), so
-    // the common value shows in full and the occasional long one elides. Integer
-    // columns keep the per-frame fit above; a manually resized column is left
-    // alone. Runs once per tab (autosized), and only after data is available.
-    void autosize_string_columns() {
-        if (tab_->autosized || tab_->num_cols == 0) return;
-        bool any = false;
-        std::vector<int> floors(tab_->num_cols);
-        for (int vc = 0; vc < tab_->num_cols; ++vc) {
-            int fl = (int)display_width(tab_->col_names[vc]);
-            if (vc < (int)tab_->col_types_str.size())
-                fl = std::max(fl, std::min(14, (int)display_width(tab_->col_types_str[vc])));
-            int sc = tab_->virt_src_col[vc];
-            fl = std::max(fl, (sc >= 0) ? src_->min_col_width(sc) : 4);
-            floors[vc] = fl;
-            if (!tab_->is_integer[vc] && !(vc < (int)tab_->width_manual.size() && tab_->width_manual[vc]))
-                any = true;
-        }
-        if (!any) { tab_->autosized = true; return; }   // nothing to size
-
+    // Size each non-integer column once, the first time it is on screen with its
+    // data loaded, to the 95th percentile of a sample of its rendered cells
+    // (capped at tui_cap_), so the common value shows in full and the occasional
+    // long one elides. Integer columns keep the per-frame fit above; a manually
+    // resized column is left alone.
+    void autosize_columns(const std::vector<int>& visible_virt_cols) {
+        std::vector<int> todo;
+        for (int vc : visible_virt_cols)
+            if (!tab_->sized[vc] && !tab_->is_integer[vc] && !tab_->width_manual[vc] &&
+                tab_->virt_src_col[vc] >= 0)
+                todo.push_back(vc);
         const int64_t nrows = total_rows();
-        if (nrows == 0) return;
-        const int64_t K = (nrows > 0) ? std::min<int64_t>(nrows, 2000) : 2000;
-        std::vector<std::vector<int>> samples(tab_->num_cols);
-        bool got_data = false;
-        // The columns to sample in each cached chunk: the ones it holds (a
-        // column not read yet has no cells to measure), so a 62,710-column
-        // tab samples the few on screen, not every column of every row.
-        std::unordered_map<int, std::vector<int>> chunk_cols;
-        for (int64_t r = 0; r < K; ++r) {
-            int64_t srow = source_row(r);
-            int     c    = chunk_for_row(srow);
-            auto it = tab_->cache.find(c);
+        if (todo.empty() || nrows == 0) return;
+
+        // 2,000 rows from the top of the screen: a column scrolled into view
+        // is loaded for the chunks on screen only.
+        constexpr int64_t kSample = 2000;
+        const int64_t lo = nrows < 0 ? tab_->top_row
+                                     : std::max<int64_t>(0, std::min(tab_->top_row, nrows - kSample));
+        const int64_t hi = nrows < 0 ? lo + kSample : std::min(nrows, lo + kSample);
+        std::vector<std::vector<int>> samples(todo.size());
+        std::vector<bool>             loaded(todo.size(), false);
+        for (int64_t r = lo; r < hi; ++r) {
+            const int64_t srow = source_row(r);
+            auto it = tab_->cache.find(chunk_for_row(srow));
             if (it == tab_->cache.end() || !it->second.ok) continue;
             const CachedRG& cr = it->second;
-            int64_t         local = srow - cr.first_row;
+            const int64_t local = srow - cr.first_row;
             if (local < 0 || local >= cr.num_rows) continue;
-            got_data = true;
-            auto [cc, fresh] = chunk_cols.try_emplace(c);
-            if (fresh)
-                for (int vc = 0; vc < tab_->num_cols; ++vc) {
-                    if (tab_->is_integer[vc]) continue;
-                    if (vc < (int)tab_->width_manual.size() && tab_->width_manual[vc]) continue;
-                    const int sc = tab_->virt_src_col[vc];
-                    if (sc < 0 || sc >= (int)cr.cols.size() || !cr.cols[sc]) continue;
-                    cc->second.push_back(vc);
-                }
-            for (int vc : cc->second) {
-                std::string val = cell_at(cr, local, vc, nullptr, nullptr, 0);
-                if (val != NULL_SYMBOL) samples[vc].push_back((int)display_width(val));
+            for (size_t k = 0; k < todo.size(); ++k) {
+                const int sc = tab_->virt_src_col[todo[k]];
+                if (sc >= (int)cr.cols.size() || !cr.cols[sc]) continue;
+                loaded[k] = true;
+                const std::string val = cell_at(cr, local, todo[k], nullptr, nullptr, 0);
+                if (val != NULL_SYMBOL) samples[k].push_back((int)display_width(val));
             }
         }
-        if (!got_data) return;   // first chunk not loaded yet — retry next frame
 
+        std::vector<int> floors;
+        for (int vc : todo)
+            floors.push_back(std::max({(int)display_width(tab_->col_names[vc]),
+                                       std::min(14, (int)display_width(tab_->col_types_str[vc])),
+                                       src_->min_col_width(tab_->virt_src_col[vc])}));
         WidthPlanOptions opt;
-        const bool full = cell_cap() > tui_cap_;
-        opt.percentile = full ? 100 : 95;
+        opt.percentile = cell_cap() > tui_cap_ ? 100 : 95;
         opt.c_max      = cell_cap();
         opt.slack      = 2;
         opt.min_floor  = 4;
-        std::vector<int> w = plan_column_widths(samples, floors, 0, opt);
-        for (int vc = 0; vc < tab_->num_cols && vc < (int)w.size(); ++vc) {
-            if (tab_->is_integer[vc]) continue;
-            if (vc < (int)tab_->width_manual.size() && tab_->width_manual[vc]) continue;
-            tab_->col_widths[vc] = w[vc];
+        const std::vector<int> w = plan_column_widths(samples, floors, 0, opt);
+        for (size_t k = 0; k < todo.size() && k < w.size(); ++k) {
+            if (!loaded[k]) continue;      // not read yet: the next frame
+            tab_->col_widths[todo[k]] = w[k];
+            tab_->sized[todo[k]]      = true;
         }
-        tab_->autosized = true;
     }
 
     void prefetch_visible(const std::vector<int>& visible_virt_cols) {
@@ -1286,8 +1281,9 @@ class TableTUI {
         if (dl > 0) {
             // Clamp scrolloff so it can't exceed half the viewport (otherwise
             // the two bounds cross and the row oscillates).
-            int so = std::min(scrolloff_, (dl - 1) / 2);
-            if (so < 0) so = 0;
+            // None after the wheel moved wrapped rows, a few of which can fill
+            // the screen.
+            int so = wheel_wrapped_ ? 0 : std::max(0, std::min(scrolloff_, (dl - 1) / 2));
             if (tab_->cur_row < tab_->top_row + so)          tab_->top_row = tab_->cur_row - so;
             if (tab_->cur_row > tab_->top_row + dl - 1 - so) tab_->top_row = tab_->cur_row - dl + 1 + so;
             if (tab_->top_row < 0) tab_->top_row = 0;
@@ -1297,7 +1293,10 @@ class TableTUI {
             }
         }
 
-        // ── Columns ─────────────────────────────────────────────────────────
+        ensure_cursor_col_visible();
+    }
+
+    void ensure_cursor_col_visible() {
         if (tab_->num_cols <= 0) return;
         if (tab_->cur_col < 0) tab_->cur_col = 0;
         if (tab_->cur_col >= tab_->num_cols) tab_->cur_col = tab_->num_cols - 1;
@@ -1368,6 +1367,37 @@ class TableTUI {
             y += h;
         }
     }
+    // Move the view by `by` rows. The cursor stays on its row until that would
+    // leave the screen, then goes with the edge.
+    void scroll_view(int64_t by) {
+        const int     dl = data_lines();
+        const int64_t tr = total_rows();
+        if (dl <= 0) return;
+        const int64_t before = tab_->top_row;
+        int64_t top = std::max<int64_t>(0, before + by);
+        if (tr >= 0 && by > 0) top = std::min(top, std::max<int64_t>(before, tr - dl));
+        tab_->top_row = top;
+        if (top == before) {
+            // At the last page. In wrap mode its rows may run past the lower
+            // edge; moving the cursor brings them up.
+            if (by > 0 && wrap_active() && tr > 0) tab_->cur_row = std::min(tab_->cur_row + by, tr - 1);
+            return;
+        }
+        int64_t last = top + dl - 1;
+        if (wrap_active()) {
+            const auto vc = visible_cols();
+            int used = 0;
+            for (last = top; last < top + dl - 1; ++last) {
+                used += row_height(last, vc);
+                if (used + row_height(last + 1, vc) > dl) break;
+            }
+        }
+        wheel_wrapped_ = wrap_active();
+        const int64_t so = wheel_wrapped_ ? 0 : std::clamp<int64_t>(scrolloff_, 0, (last - top) / 2);
+        if (top > 0) tab_->cur_row = std::max(tab_->cur_row, top + so);
+        tab_->cur_row = std::min(tab_->cur_row, last - so);
+    }
+
     // Rows a page step moves: the data lines, or in wrap mode the rows the
     // last frame showed whole.
     int page_rows() const {
@@ -1661,14 +1691,7 @@ class TableTUI {
         }
 
         if (!no_index_) {
-            // Show the source-row number, not the display position — it's the
-            // identifier the user knows from --tsv / --parquet round-trips.
-            // Text files are numbered from 1, like less -N / grep -n / every
-            // editor — and like the "Line 1-19/29" the status bar already
-            // shows. Tables keep vv's 0-based row index, which is the
-            // identifier --tsv / --parquet round-trips use.
-            int64_t shown = tab_->text_view ? srow + 1 : srow;
-            std::string idx_s = " " + fit(sub ? std::string() : digits_with_sep(std::to_string(shown)), tab_->idx_w, true) + " ";
+            std::string idx_s = " " + fit(sub ? std::string() : row_number(srow), tab_->idx_w, true) + " ";
             if (is_match) nc_str(sy, 0, idx_s,
                                  is_focused ? (attr_t)(A_BOLD | A_REVERSE) : A_NORMAL,
                                  NCP_SEARCH);
@@ -1975,7 +1998,7 @@ class TableTUI {
             v[(size_t)a] = v[(size_t)b];
             v[(size_t)b] = t;
         };
-        sw(tab_->col_names); sw(tab_->col_types_str); sw(tab_->col_widths); sw(tab_->width_manual);
+        sw(tab_->col_names); sw(tab_->col_types_str); sw(tab_->col_widths); sw(tab_->width_manual); sw(tab_->sized);
         sw(tab_->right_align); sw(tab_->is_bool); sw(tab_->is_rgb); sw(tab_->is_integer);
         sw(tab_->virt_src_col); sw(tab_->virt_info_key); sw(tab_->col_visible);
         auto remap = [&](int& c) { if (c == a) c = b; else if (c == b) c = a; };
@@ -1989,8 +2012,9 @@ class TableTUI {
 
     // Virtual columns [lo, hi) of one row, untruncated; the other entries of
     // the returned vector (num_cols long) stay empty. Reads only the source
-    // columns behind [lo, hi) that are not cached yet.
-    std::vector<std::string> load_row_range(int64_t row, int lo, int hi) {
+    // columns behind [lo, hi) that are not cached yet. `raw`: the values as an
+    // export writes them, without digit grouping.
+    std::vector<std::string> load_row_range(int64_t row, int lo, int hi, bool raw = false) {
         std::vector<std::string> out(tab_->num_cols);
         lo = std::max(0, lo);
         hi = std::min(tab_->num_cols, hi);
@@ -2025,10 +2049,9 @@ class TableTUI {
                     std::string val;
                     const std::string& key = tab_->virt_info_key[vc];
                     if (!key.empty()) {
-                        std::string raw = cell_to_string(*chunk, off);
                         if (parsed_row != (int)local) {
                             parsed.clear();
-                            for (auto& kv : parse_kv_list(raw))
+                            for (auto& kv : parse_kv_list(cell_to_string(*chunk, off)))
                                 parsed.emplace(std::move(kv.first),
                                                std::move(kv.second));
                             parsed_row = (int)local;
@@ -2038,7 +2061,7 @@ class TableTUI {
                                 ? (fit->second.empty() ? "true" : fit->second)
                                 : NULL_SYMBOL;
                     } else {
-                        val = cell_to_display_string(*chunk, off);
+                        val = raw ? cell_to_string(*chunk, off) : cell_to_display_string(*chunk, off);
                     }
                     out[vc] = src_->format_cell(sc, std::move(val));
                     break;
@@ -2321,8 +2344,7 @@ class TableTUI {
         tab_->filter_active   = true;
         filter_err_.clear();
         rebuild_display_order();
-        tab_->top_row = 0; tab_->cur_row = 0;
-        tab_->search_row = -1;
+        to_first_row();
         return true;
     }
 
@@ -2881,6 +2903,13 @@ private:
     // total_rows(), search wrap-around, and the source_row() indirection
     // used by every read path. order_materialized distinguishes no matches
     // from identity (display row N = source row N).
+    // The first row again, after the sort or the filter changed: the cursor's
+    // display row now holds another record.
+    void to_first_row() {
+        tab_->top_row = tab_->cur_row = 0;
+        tab_->search_row = -1;
+    }
+
     void rebuild_display_order() {
         tab_->sort_order.clear();
         tab_->filter_total = 0;
@@ -3164,7 +3193,7 @@ private:
         }
 
         // Borders (rounded, Unicode box-drawing)
-        std::string title = " Row " + std::to_string(detail_row_) + " ";
+        std::string title = " Row " + row_number(source_row(detail_row_)) + " ";
         if (wide)
             title += "\xc2\xb7 columns " + digits_with_sep(std::to_string(wlo + 1)) + "\xe2\x80\x93" +
                      digits_with_sep(std::to_string(whi)) + " of " + digits_with_sep(std::to_string(tab_->num_cols)) + " ";
@@ -3255,8 +3284,10 @@ private:
                 for (auto& c : vc) virt.push_back(c.col);
                 prefetch_visible(virt);
                 frame_cells_.clear();   // per-frame; populated by the fit pass below
-                autosize_string_columns();   // once per tab, when data is available
+                autosize_columns(virt);
                 fit_widths_to_visible(virt);
+                // Wider columns can push the cursor's off the right edge.
+                ensure_cursor_col_visible();
                 auto next = visible_cols();
                 bool same = next.size() == vc.size();
                 for (size_t i = 0; same && i < next.size(); ++i)
@@ -3501,7 +3532,7 @@ public:
 
         tab_->col_widths.assign(tab_->num_cols, 0);
         tab_->width_manual.assign(tab_->num_cols, false);
-        tab_->autosized = false;
+        tab_->sized.assign(tab_->num_cols, false);
         tab_->right_align.assign(tab_->num_cols, false);
         tab_->is_bool.assign(tab_->num_cols, false);
         tab_->is_rgb.assign(tab_->num_cols, false);
@@ -3569,6 +3600,7 @@ public:
         while (!quit) {
             draw();
             int ch = session.read_key();
+            if (ch != KEY_MOUSE && ch != KEY_RESIZE) wheel_wrapped_ = false;
             int dl = data_lines();
 
             // ── Help overlay: any key dismisses it (and is consumed) ─────────
@@ -3668,14 +3700,10 @@ public:
                 MEVENT me;
                 if (getmouse(&me) != ERR) {
                     constexpr int kWheelStep = 3;
-                    if (me.bstate & BUTTON4_PRESSED) {
-                        tab_->top_row = std::max<int64_t>(0, tab_->top_row - kWheelStep);
-                    } else if (me.bstate & BUTTON5_PRESSED) {
-                        int64_t tr = total_rows();
-                        int64_t mt = (tr >= 0)
-                                     ? std::max<int64_t>(0, tr - dl)
-                                     : tab_->top_row + kWheelStep;
-                        tab_->top_row = std::min<int64_t>(tab_->top_row + kWheelStep, mt);
+                    if (me.bstate & (BUTTON4_PRESSED | BUTTON5_PRESSED)) {
+                        const int by = (me.bstate & BUTTON4_PRESSED) ? -kWheelStep : kWheelStep;
+                        if (detail_row_ >= 0) detail_scroll_ = std::max(0, detail_scroll_ + by);
+                        else scroll_view(by);
                     } else if (me.bstate & (BUTTON1_CLICKED |
                                             BUTTON1_DOUBLE_CLICKED)) {
                         auto vc = visible_cols();
@@ -3722,10 +3750,9 @@ public:
                             if (tab_->sort_col == hit_col && tab_->order_materialized)
                                 tab_->sort_desc = !tab_->sort_desc;
                             else { tab_->sort_col = hit_col; tab_->sort_desc = false; }
-                            tab_->left_col = hit_col;  // also focus for S / y
+                            tab_->cur_col = hit_col;   // the column S / y act on
                             rebuild_display_order();
-                            tab_->top_row    = 0;
-                            tab_->search_row = -1;
+                            to_first_row();
                         } else if (in_data) {
                             // Single click puts the cursor on the clicked cell.
                             // (It used to scroll that row to the top and set
@@ -3783,8 +3810,7 @@ public:
                         tab_->filter_expr_str.clear();
                         filter_err_.clear();
                         rebuild_display_order();
-                        tab_->top_row = 0;
-                        tab_->search_row = -1;
+                        to_first_row();
                     } else {
                         FilterExpr fx;
                         std::string err;
@@ -3798,8 +3824,7 @@ public:
                             filter_err_.clear();
                             filter_mode_     = FilterMode::None;
                             rebuild_display_order();
-                            tab_->top_row = 0;
-                            tab_->search_row = -1;
+                            to_first_row();
                         }
                     }
                 } else if (ch == 27) {    // Esc — cancel edit
@@ -3923,8 +3948,7 @@ public:
                         tab_->filter_active = false;
                         tab_->filter_expr_str.clear();
                         rebuild_display_order();
-                        tab_->top_row   = 0;
-                        tab_->search_row = -1;
+                        to_first_row();
                     } else {
                         quit = true;
                     }
@@ -4085,9 +4109,7 @@ public:
                         tab_->sort_desc = false;
                     }
                     rebuild_display_order();
-                    tab_->top_row = 0;
-                    tab_->cur_row = 0;
-                    tab_->search_row = -1;   // search anchor is now stale
+                    to_first_row();
                     break;
                 }
                 case 'u':
@@ -4095,8 +4117,7 @@ public:
                     tab_->sort_col  = -1;
                     tab_->sort_desc = false;
                     rebuild_display_order();
-                    tab_->top_row   = 0;
-                    tab_->search_row = -1;
+                    to_first_row();
                     break;
                 case 'c':
                     if (tab_->text_view) { copy_status_ = TEXT_NA("c"); break; }
@@ -4150,15 +4171,14 @@ public:
                     // Copy the cell under the cursor to the system clipboard
                     // via OSC52 (h/l, j/k, PgUp/PgDn, a search or :N move
                     // the cursor there first).
-                    if (tab_->left_col < 0 || tab_->left_col >= tab_->num_cols) break;
-                    auto vals = load_full_row(tab_->cur_row);
-                    if (tab_->cur_col >= (int)vals.size()) break;
-                    const std::string& v = vals[tab_->cur_col];
+                    if (tab_->cur_col < 0 || tab_->cur_col >= tab_->num_cols) break;
+                    const std::string v = load_row_range(tab_->cur_row, tab_->cur_col, tab_->cur_col + 1,
+                                                         /*raw=*/true)[tab_->cur_col];
                     if (v.empty()) break;
                     osc52_copy(v);
                     std::string preview = v;
                     if (display_width(preview) > 50) {
-                        preview.resize(47);
+                        preview.resize(utf8_prefix_for_width(preview, 47));
                         preview += "...";
                     }
                     copy_status_ = "copied: " + preview;

@@ -14,6 +14,8 @@ Checked on the final frame of each run (22 screen lines: 18 of data):
 - PgDn then PgUp returns to the first row; G shows the last row whole;
 - moving the cursor down 15 rows, or searching for an element of row 44,
   brings that row on screen whole;
+- the mouse wheel moves the wrapped view three rows a step and reaches the
+  last row;
 - `w` again restores one line a row.
 
 Usage: tui_wrap_check.py <vv-binary> <tmpdir>
@@ -23,6 +25,7 @@ import os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from tui_cursor_check import run  # noqa: E402
+from tui_view_check import mouse  # noqa: E402
 
 
 def final_frame(txt):
@@ -91,6 +94,13 @@ def main():
     if not a <= 45 <= b or "GENE44_9]" not in f:
         bad.append("wrap, search: rows %d-%d, GENE44_9]: %r" % (a, b, "GENE44_9]" in f))
 
+    f = frame([b"w"] + [mouse(65, 10, 10)] * 2)
+    if row_range(f)[0] != 7:
+        bad.append("wrap, wheel: rows %r, want them from 7" % (row_range(f),))
+    f = frame([b"w", b"50G"] + [mouse(65, 10, 10)] * 6)
+    if row_range(f)[1] != 60 or "GENE59_22]" not in f:
+        bad.append("wrap, wheel to the end: rows %r" % (row_range(f),))
+
     f = frame([b"w", b"w"])
     if row_range(f) != (1, 18, 60) or "GENE5_12" in f:
         bad.append("wrap off again: rows %r" % (row_range(f),))
@@ -98,7 +108,7 @@ def main():
     for b_ in bad:
         sys.stderr.write("tui_wrap: %s\n" % b_)
     if not bad:
-        print("tui_wrap: 7 checks passed")
+        print("tui_wrap: 9 checks passed")
     return 1 if bad else 0
 
 

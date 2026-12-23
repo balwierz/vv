@@ -224,8 +224,8 @@ $ vv tests/data/tiny.lociss        # default when stdout is a terminal
 | `c`            | open the show/hide columns picker                       |
 | `w`            | wrap cells wider than their column onto up to 8 lines (a list / map at its elements, text at spaces); a row is as tall as its tallest cell. `w` again: one line a row |
 | `H` / `F1`     | help overlay with every keybinding                      |
-| mouse wheel    | scroll three rows                                       |
-| mouse click    | column header → sort by column; data row → scroll to top|
+| mouse wheel    | scroll three rows (in the detail pane: three lines)     |
+| mouse click    | column header → sort by it; cell → put the cursor on it |
 | mouse 2-click  | data row → open detail pane (same as `Enter`)           |
 | Shift + drag   | select text for the OS clipboard (terminal-side)        |
 | `:`            | command line — `:N` (jump to row), `:q` (quit), `:theme NAME`, `:w FILE` (write the view — filter, sort, shown columns — in the format of FILE's extension; `:w!` replaces an existing file), `:region R` (read the file again for region R, in UCSC coordinates, or NCBI ones after `--coords NCBI`; `:region` alone: the whole file) |

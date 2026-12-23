@@ -39,6 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   back, not 64: `--tsv` of a 3.2 M-record BAM needs 210 MB instead of 990 MB.
 
 ### Fixed
+- Terminal viewer: a text column right of the first screen is as wide as its
+  cells, not as its header; the mouse wheel scrolls also when the cursor is at
+  the edge of the screen; a click on a header puts the cursor on that column;
+  a new filter shows its first row; the detail pane names the row number the
+  table shows; `y` copies an integer without digit grouping, and reads only
+  the cursor's cell.
 - `-r` accepts thousands separators (`chr1:1,000-2,000`), a space after the
   comma between windows, contig names with colons (`HLA-A*01:01:1-100`) and,
   in braces as in samtools, any name (`{odd,name}:1-100`).

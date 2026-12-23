@@ -1238,13 +1238,12 @@ delete to the start / end, \fBCtrl-W\fR deletes the word before the
 cursor. Text wider than the screen scrolls with the cursor.
 .TP
 .B mouse wheel
-Scroll three rows up / down.
+Scroll three rows up / down; in the detail pane, three lines.
 .TP
 .B mouse click
-On a column header: toggle sort by that column (same as moving
-\fBleft_col\fR to it and pressing \fBs\fR). On a data row:
-scroll the clicked row to the top of the viewport and make its
-column the focus for follow-up \fBS\fR / \fBy\fR / \fBs\fR.
+On a column header: sort by that column, a second click in descending
+order, with the cursor on it. On a cell: put the cursor there, for
+\fBS\fR / \fBy\fR / \fBs\fR.
 .TP
 .B mouse double-click
 On a data row: open the detail pane for that row (same as

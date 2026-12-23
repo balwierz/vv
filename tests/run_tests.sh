@@ -6688,6 +6688,7 @@ if [ -n "$TUI_PTY" ]; then
     # the numeric cells (no match for a gene) and had no column-window pane.
     bg_check tui_wide_search_detail run_with_timeout 120 python3 "$HERE/tui_wide_check.py" "$VV" "$(bg_dir tui_wide_search_detail)" "$DATA/tiny.dense.h5ad"
     bg_check tui_marks run_with_timeout 120 python3 "$HERE/tui_marks_check.py" "$VV" "$(bg_dir tui_marks)"
+    bg_check tui_view run_with_timeout 200 python3 "$HERE/tui_view_check.py" "$VV" "$(bg_dir tui_view)"
     mkdir -p "$TMP/tui_commands"
     bg_check tui_commands run_with_timeout 300 python3 "$HERE/tui_commands_check.py" "$VV" "$TMP/tui_commands"
     bg_check tui_markdown run_with_timeout 120 python3 "$HERE/tui_markdown_check.py" "$VV" "$DATA/tiny.md"
