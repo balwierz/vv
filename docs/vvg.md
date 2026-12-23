@@ -46,6 +46,7 @@ Command* goes the other way.
   | BED, bedGraph, bigWig / bigBed, 2bit, FASTA, Cooler, GenBank | Region |
   | Parquet with chromosome / start / end columns | Region |
   | HDF5 / AnnData / Loom / 10x / Zarr / R sparse matrix tabs | *Matrix* wide / long |
+  | AnnData / MuData `obsm` tabs | *Plot* |
   | NumPy arrays of 3+ axes | *Slice* ◀ ▶ (exports, statistics and the copied command are of the slice shown) |
 
   *Region* takes `chr1:1000-2000` (several, comma-separated; *Enter* or *Go*;
@@ -237,6 +238,21 @@ Command* goes the other way.
   `--samples` / `--matrix`. A long matrix of more rows than the window can
   scroll (about 70–90 million, by row height) shows the first ones and says
   so; filter and export see them all.
+- **Embedding plot** — an AnnData or MuData `obsm` tab (UMAP, t-SNE, PCA, …)
+  has a *Plot* button in the strip (also *View ▸ Plot Embedding*): the cells as
+  points in a tab of their own. *Axes* chooses two of the tab's columns.
+  *Colour* takes a column of `obs`: text, booleans and whole numbers with few
+  values give a colour per group, with a legend of names and cell counts and
+  the names on the plot; other numbers a scale. *or gene* takes a gene by its
+  identifier or, where `var` has one (`feature_name`, `gene_symbols`, …), its
+  symbol, and reads its values from `X` (or `raw.X` without one). In a sparse
+  matrix that reads the whole matrix once (100,000 cells: 3 s), in the
+  background with *Cancel*. The scale ends at the 99.5th percentile (≥), and
+  cells of high values are drawn on top. The wheel zooms, dragging moves,
+  *Fit* shows every cell. Hovering names the cell; a click shows its `obs` row
+  in the Details panel and moves the cursor there, a double click opens the
+  `obs` tab at it. Click a group in the legend to show it alone in colour. The
+  plot keeps its choices over a reload and in the session.
 - **Details** (*Ctrl+B*) — the right panel's *Row* tab lists every field of the
   current row; its *Column* tab summarises the cursor's column, and its
   *File* tab says how the file is stored (both below).
@@ -289,6 +305,8 @@ Command* goes the other way.
 
 An AnnData / HDF5 / Zarr / Loom / Cell Ranger tab pages through every row and
 column of a frame, a 1-D or 2-D array, or a matrix.
+
+![vvg: the UMAP of an AnnData file coloured by cell type](img/vvg/embedding.png)
 
 ![vvg: the Column tab summarising an AnnData obs column](img/vvg/column-stats.png)
 

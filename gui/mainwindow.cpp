@@ -79,6 +79,7 @@ MainWindow::MainWindow(std::vector<std::unique_ptr<TabularSource>> sources) {
         if (const OpenFile* f = activeFile()) reopenFile(f->id, o);
     });
     connect(contextBar_, &ContextBar::sliceStep, this, [this](int d) { stepSlice(d); });
+    connect(contextBar_, &ContextBar::plotRequested, this, [this] { plotEmbedding(); });
     connect(contextBar_, &ContextBar::reloadRequested, this, [this] {
         if (const OpenFile* f = activeFile()) reloadFile(f->id);
     });
@@ -363,6 +364,7 @@ void MainWindow::applyDataFont() {
     for (const auto& t : tabList_) {
         if (t->view) styleTable(t.get(), true);
         else if (t->json) styleTree(t.get(), true);
+        else if (t->plot) { setZoomedFont(t->plot->canvas()); t->plot->canvas()->update(); }
     }
     styleDetails();
 }
@@ -611,6 +613,10 @@ void MainWindow::buildMenus() {
         tr("Read the next rows of a large file into memory; vvg stops at a limit so that scrolling cannot fill it"),
         [this] { loadMoreRows(); });
     loadMoreAct_->setEnabled(false);
+    plotAct_ = makeAction(tr("Plot &Embedding"), {},
+        tr("Draw the cells of an AnnData obsm tab (UMAP, PCA, …), coloured by a column of obs or a gene"),
+        [this] { plotEmbedding(); });
+    plotAct_->setEnabled(false);
     settingsAct_ = makeAction(tr("&Settings…"), QKeySequence(QStringLiteral("Ctrl+,")),
         tr("The font, zoom and row spacing of the data, how numbers are grouped, column widths, "
            "changed files and the memory limits"),
@@ -728,6 +734,7 @@ void MainWindow::buildMenus() {
     view->addSeparator();
     view->addAction(reloadAct_);
     view->addAction(loadMoreAct_);
+    view->addAction(plotAct_);
     view->addSeparator();
     columnsMenu_ = view->addMenu(tr("&Columns"));
     refreshColumnsMenu();
@@ -1190,6 +1197,7 @@ void MainWindow::refreshStatus() {
                                  (cur.isValid() ? QStringLiteral("  |  ") + jt->model->path(cur) : QString()));
         return;
     }
+    if (const auto* p = activePlot()) { statusBar()->showMessage(p->summary()); return; }
     if (auto* m = activeModel())
         statusBar()->showMessage(m->footer());
 }

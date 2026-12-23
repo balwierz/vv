@@ -105,6 +105,7 @@
 #include <string>
 #include <vector>
 
+#include "embeddingview.h"
 #include "arrowtablemodel.h"
 #include "jsontreemodel.h"
 #include "vvcommand.h"
@@ -453,6 +454,7 @@ private:
     void updateJsonDetail(JsonTab* jt, const QModelIndex& cur);
 
     void updateDetail(const QModelIndex& cur);
+    void showDetailRow(ArrowTableModel* m, int row);
 
     void copySelection();
 
@@ -558,6 +560,8 @@ private:
         std::optional<StatsCache>      stats;             // the Column page's results
         // A JSON tree: its model, document and temporary copy.
         std::unique_ptr<JsonTab>       json;
+        // An embedding plot (the page).
+        EmbeddingView*                 plot = nullptr;
         // Column (-1: the default width) -> (width given, its exact value).
         QHash<int, QPair<int, double>> zoomWidths;
     };
@@ -569,6 +573,20 @@ private:
     // Put `t` at tab index `at` (-1: last) under `label`.
     void insertTab(std::unique_ptr<Tab> t, int at, const QString& label);
     bool jsonAsTable_ = false;
+
+    // ── Embedding plots ─────────────────────────────────────────────────────
+    // The plot of file `fileId`'s obsm tab state["tab"], beside it; its
+    // index, -1 when the file has no such tab. One plot per obsm tab.
+    int  addPlotTab(int fileId, const QJsonObject& state);
+    void plotEmbedding();                 // View ▸ Plot Embedding
+    // The plot's cell in the file's obs tab: its cursor there, its row in
+    // the detail dock; `go`: that tab is shown.
+    void showCell(EmbeddingView* plot, qint64 cell, bool go);
+    EmbeddingView* activePlot() const { const Tab* t = activeTab(); return t ? t->plot : nullptr; }
+    static QString plotLabel(QString tab) {       // "rna:obsm[X_umap]" → "Plot rna:X_umap"
+        tab.chop(1);
+        return tr("Plot %1").arg(tab.replace(QLatin1String("obsm["), QString()));
+    }
 
     JsonTab* activeJsonTab() const;
     static bool jsonDocumentPath(const QString& path);
@@ -608,6 +626,7 @@ private:
     // Load More (limits/loadBytes; ArrowTableModel::setLoadBudget).
     qint64                         loadBudget_ = ArrowTableModel::kDefaultLoadBudget;
     QAction*                       loadMoreAct_ = nullptr;   // View ▸ Load More Rows
+    QAction*                       plotAct_     = nullptr;   // View ▸ Plot Embedding
     // A sort, filter or find over more rows than this, or a file of more
     // bytes while its row count is unknown, asks first (confirmFullPass;
     // limits/passRows, limits/passBytes). Column statistics use the same.
@@ -754,6 +773,7 @@ public:
     QString freezeFollowForTest();
     QString menuReloadForTest(const QString& line);
     void waitIdleForTest();
+    QString plotForTest(const QString& steps);
     int  activeRowsForTest();
     int  builtTabsForTest() const;
     int  tabCountForTest() const { return tabs_->count(); }

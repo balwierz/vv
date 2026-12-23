@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `--per-transcript` gives one typed row per transcript. `--expand INFO,CSQ`
   unpacks both. vvg offers the same choice under its tab bar, and takes
   `--expand` and `--per-transcript`.
+- vvg: *Plot* on an AnnData / MuData `obsm` tab draws the cells, coloured by a
+  column of `obs` or by a gene. Zoom, pan, hover for the cell's name, click for
+  its `obs` row.
 - `--diff --key COL[,COL]`: match the rows of two tables by key instead of by
   place. Lists the keys only one of them has and the cells that differ under
   the same key; a repeated key is an error.

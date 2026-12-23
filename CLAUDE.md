@@ -96,7 +96,8 @@ src/core/            annotations (--expand CSQ / ANN, --per-transcript), common 
                      row loop of every output and report), open (format dispatch, stdin, datasets),
                      modes (markdown / text / JSON document modes),
                      summary (summarize_columns: --describe / --value-counts /
-                     vvg statistics), formats (format_table: the format
+                     vvg statistics), embedding (what vvg's plot of an obsm tab
+                     reads), formats (format_table: the format
                      registry `--formats` and vvg's Open dialog read),
                      format_fast (cell text appended per
                      column type, for the exporters), remote (URLs through
@@ -245,6 +246,7 @@ gui/mainwindow.h          MainWindow; its code is in mainwindow.cpp (menus, tool
                           mainwindow_files.cpp (tabs, files, session) and mainwindow_table.cpp
                           (sort, filter, find, statistics, copy, export); selftest.cpp holds
                           the VVG_* checks
+gui/embeddingview.{h,cpp} the plot of an AnnData obsm tab
 gui/kde/                  KF6 thumbnailer + KFileMetaData plugins, MIME/.desktop
 CMakeLists.txt            build + install rules (VV_BUILD_GUI opt-in for the GUI)
 Dockerfile.almalinux8     static binary build (glibc ≥ 2.28)

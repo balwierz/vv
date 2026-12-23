@@ -135,6 +135,7 @@ MAXL=11 cli duckdb  118 -n 6 lab.duckdb          # needs a vv linked with libduc
 
 # ── GUI ──────────────────────────────────────────────────────────────────────
 gui anndata    "VVG_DETAIL=3,0"  --tab obs pbmc.h5ad
+gui embedding  "VVG_PLOT=column=cell_type;click=40" --tab obsm[X_umap] pbmc.h5ad
 gui column-stats "VVG_COLSTATS=1" --tab obs pbmc.h5ad
 gui file-details "VVG_DETAILS=1"  atac_peaks.parquet
 gui vcf        "VVG_DETAIL=2,1"  cohort.vcf.gz

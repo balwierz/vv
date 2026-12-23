@@ -560,10 +560,87 @@ void MainWindow::waitIdleForTest() {
     auto busy = [this] {
         for (const auto& t : tabList_)
             if (const auto* m = t->model; m && (!m->isReady() || m->isComputing() || m->hasPendingReads())) return true;
+        for (const auto& t : tabList_) if (t->plot && t->plot->busy()) return true;
         return false;
     };
     do QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
     while (busy() && t.elapsed() < 30000);
+}
+
+// The active obsm tab's plot, driven by ';'-separated steps.
+QString MainWindow::plotForTest(const QString& steps) {
+    waitIdleForTest();
+    if (!activePlot()) {
+        if (!plotAct_->isEnabled()) return QStringLiteral("not offered");
+        plotAct_->trigger();
+    }
+    QStringList out;
+    for (const QString& step : steps.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+        EmbeddingView* p = activePlot();
+        const QString key = step.section(QLatin1Char('='), 0, 0), arg = step.section(QLatin1Char('='), 1);
+        if (key == QLatin1String("open")) { plotEmbedding(); p = activePlot(); }
+        if (key == QLatin1String("tab")) { tabs_->setCurrentIndex(arg.toInt()); waitIdleForTest(); continue; }
+        if (key == QLatin1String("filter")) { applyFilterAsyncForTest(arg); continue; }
+        if (key == QLatin1String("sort")) { sortActiveByName(arg, true); waitIdleForTest(); continue; }
+        if (!p) { out << QStringLiteral("no plot"); break; }
+        if (key != QLatin1String("cancel")) waitIdleForTest();
+        PointCanvas* c = p->canvas();
+        if (key == QLatin1String("show")) out << p->describeForTest();
+        else if (key == QLatin1String("column")) { if (!p->colorByColumn(arg)) out << QStringLiteral("no column"); }
+        else if (key == QLatin1String("gene")) { if (!p->colorByGene(arg)) out << QStringLiteral("no gene"); }
+        else if (key == QLatin1String("cancel")) p->cancel();
+        else if (key == QLatin1String("highlight")) p->highlightForTest(arg.toInt());
+        else if (key == QLatin1String("zoom")) c->zoomAt(QPointF(c->width() / 2.0, c->height() / 2.0), arg.toDouble());
+        else if (key == QLatin1String("fit")) c->fit();
+        else if (key == QLatin1String("label")) out << QStringLiteral("tab=%1").arg(tabs_->label(tabs_->currentIndex()));
+        else if (key == QLatin1String("reload")) { reloadFile(fileOfTab(tabs_->currentIndex())); }
+        else if (key == QLatin1String("close")) { closeTab(tabs_->currentIndex()); reopenClosedTab(); }
+        else if (key == QLatin1String("status")) out << QStringLiteral("status=%1").arg(statusBar()->currentMessage());
+        else if (key == QLatin1String("ink")) {
+            // The pixels a cell's colour covers, and the cell found at the
+            // place of every cell (the one on top there may be another).
+            const QImage im = c->imageForTest();
+            const QRgb back = c->palette().color(QPalette::Base).rgb();
+            qint64 ink = 0, found = 0;
+            for (int y = 0; y < im.height(); ++y)
+                for (int x = 0; x < im.width(); ++x) ink += im.pixel(x, y) != back;
+            const size_t n = c->xs().size();
+            for (size_t i = 0; i < n; ++i) {
+                const qint64 at = c->pointAt(c->toWidget(c->xs()[i], c->ys()[i]));
+                found += at >= 0 && std::hypot((c->xs()[(size_t)at] - c->xs()[i]) * c->scale(),
+                                               (c->ys()[(size_t)at] - c->ys()[i]) * c->scale()) <= 6;
+            }
+            out << QStringLiteral("ink=%1 found=%2").arg(ink > 0 ? QStringLiteral("yes") : QStringLiteral("no")).arg(found);
+        } else if (key == QLatin1String("click") || key == QLatin1String("go")) {
+            // A real click on the cell; `go`: a double click.
+            const size_t i = (size_t)arg.toInt();
+            c->imageForTest();
+            const QPointF at = c->toWidget(c->xs().at(i), c->ys().at(i));
+            const auto send = [&](QEvent::Type t, Qt::MouseButtons b) {
+                QMouseEvent e(t, at, c->mapToGlobal(at), Qt::LeftButton, b, Qt::NoModifier);
+                QCoreApplication::sendEvent(c, &e);
+            };
+            send(QEvent::MouseButtonPress, Qt::LeftButton);
+            send(QEvent::MouseButtonRelease, Qt::NoButton);
+            if (key == QLatin1String("go")) send(QEvent::MouseButtonDblClick, Qt::LeftButton);
+            waitIdleForTest();
+            QStringList row;
+            for (int r = 0; detail_ && r < std::min(3, detail_->rowCount()); ++r)
+                row << detail_->item(r, 0)->text() + QLatin1Char('=') + detail_->item(r, 1)->text();
+            out << QStringLiteral("cell tab=%1 %2").arg(tabs_->label(tabs_->currentIndex()), row.join(QLatin1Char(' ')));
+            if (key == QLatin1String("go")) break;       // on the obs tab now
+        } else if (key == QLatin1String("png")) {
+            waitIdleForTest();
+            grab().save(arg);
+        } else if (key == QLatin1String("ms")) {
+            std::vector<qint64> ns;
+            for (int i = 0; i < 9; ++i) ns.push_back(c->renderNsForTest());
+            std::sort(ns.begin(), ns.end());
+            out << QStringLiteral("ms=%1").arg((double)ns[4] / 1e6, 0, 'f', 1);
+        }
+    }
+    waitIdleForTest();
+    return out.join(QStringLiteral("\nplot "));
 }
 
 int MainWindow::activeRowsForTest() {
@@ -2006,6 +2083,9 @@ int runWindowSelfTest(const QStringList& paths, const MainWindow::ViewOptions& v
     // after, the tab's command, and where a reload of the file leaves it.
     if (const char* sl = std::getenv("VVG_SLICE"); sl && *sl)
         std::printf("slice %s\n", win.sliceForTest(std::atoi(sl)).toUtf8().constData());
+    // VVG_PLOT="step;…": the active obsm tab's plot (plotForTest).
+    if (const char* pl = std::getenv("VVG_PLOT"); pl && *pl)
+        std::printf("plot %s\n", win.plotForTest(QString::fromUtf8(pl)).toUtf8().constData());
     if (const char* vs = std::getenv("VVG_VIEWSTATES"); vs && *vs && *vs != '0')
         win.dumpViewStatesForTest();
     if (const char* ss = std::getenv("VVG_SESSION_SAVE"); ss && *ss && *ss != '0') {

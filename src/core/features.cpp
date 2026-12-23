@@ -150,6 +150,7 @@ TabTraits tab_traits(const TabularSource& src) {
     t.slice = src.slice();
     t.cells_in_full = src.show_cells_in_full();
     t.alphabet = src.sequence_alphabet();
+    t.embedding = is_embedding_tab(src.tab_label());
     if (auto sch = src.schema()) t.coord_columns = has_genomic_coord_columns(*sch);
     return t;
 }

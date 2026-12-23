@@ -775,6 +775,7 @@ struct TabTraits {
     bool coord_columns = false;   // chromosome / start / end columns (-r on Parquet)
     bool cells_in_full = false;   // show_cells_in_full(): a summary, no width cap
     std::string alphabet;         // sequence_alphabet(): an alignment's residues
+    bool embedding = false;       // is_embedding_tab(): coordinates to plot
 };
 TabTraits tab_traits(const TabularSource& src);
 
@@ -824,6 +825,36 @@ struct ExportProgress {
 // tab read on a worker thread while the window keeps its own copy. The output
 // modes set in cfg size an AnnData frame's preview as for the CLI.
 std::string open_view_source(Config cfg, std::unique_ptr<TabularSource>* out);
+
+// ── Embedding plots ──────────────────────────────────────────────────────────
+// A tab of coordinates per cell: AnnData / MuData obsm[KEY]. Each call opens
+// the file `cfg` names anew, so it can run on any thread.
+bool is_embedding_tab(const std::string& tab_label);
+struct EmbeddingFields {
+    std::string name;                                 // "X_umap"
+    std::vector<std::pair<int, std::string>> axes;    // the tab's numeric columns
+    std::shared_ptr<arrow::ChunkedArray> cells;       // the cells' names; null for none
+    std::string obs_tab, matrix_tab;                  // "" when the file has none
+    std::vector<std::string> obs;                     // obs_tab's columns
+    std::vector<std::string> genes, symbols;          // gene g is matrix_tab's column g + 1; symbols may be empty
+};
+std::string read_embedding_fields(const Config& cfg, const std::string& tab, EmbeddingFields* out);
+// One column, a value per row: numbers (NaN for none), or for text, booleans
+// and whole numbers with few values the level each row has.
+struct PlotColumn {
+    static constexpr uint32_t kMissing = UINT32_MAX;
+    static constexpr size_t   kMaxLevels = 1000;      // more is an error
+    std::string              name;
+    bool                     categorical = false;
+    std::vector<float>       value;
+    std::vector<uint32_t>    code;                    // into levels; kMissing
+    std::vector<std::string> levels;                  // in natural order
+    std::vector<int64_t>     counts;                  // rows per level
+    size_t size() const { return categorical ? code.size() : value.size(); }
+};
+// `coordinate`: always as numbers. "canceled" once progress->cancel is set.
+std::string read_plot_column(const Config& cfg, const std::string& tab, int column, bool coordinate,
+                             PlotColumn* out, ExportProgress* progress);
 // The export format a file name's extension names: .parquet / .pq, .arrow /
 // .feather / .ipc, .tsv / .tab / .txt, .csv, .json, .ndjson / .jsonl (any
 // case); false for any other.

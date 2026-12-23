@@ -183,6 +183,11 @@ converts it).
 
 ![vvg: AnnData obs with the row-detail dock](img/vvg/anndata.png)
 
+vvg draws an `obsm` tab (UMAP, PCA, …) as a [plot](vvg.md#what-it-does) coloured by an `obs`
+column or a gene.
+
+![vvg: a UMAP coloured by cell type](img/vvg/embedding.png)
+
 Try: `vv pbmc.h5ad` · `vv --tab obs --filter 'cell_type == "B"' pbmc.h5ad` ·
 `vv --tab X --matrix long --tsv pbmc.h5ad > counts.tsv`.
 More: [`--schema`](USAGE.md#--schema), [`--matrix`](USAGE.md#data-exploration).

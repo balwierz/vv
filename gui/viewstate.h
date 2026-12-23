@@ -22,10 +22,11 @@ struct TabViewState {
     QString                     curColumn;  // the cursor's column; empty = none
     qint64                      curRow = -1;
     qint64                      slice = 0;  // of an array of 3+ axes
+    QJsonObject                 plot;       // an embedding plot (EmbeddingView::state)
 
     bool isDefault() const {
         return filter.isEmpty() && sort.isEmpty() && hidden.isEmpty() && order.isEmpty() &&
-               frozen == 0 && curColumn.isEmpty() && curRow < 0 && slice == 0;
+               frozen == 0 && curColumn.isEmpty() && curRow < 0 && slice == 0 && plot.isEmpty();
     }
 
     QJsonObject toJson() const {
@@ -42,6 +43,7 @@ struct TabViewState {
         if (!order.isEmpty()) o[QStringLiteral("order")] = QJsonArray::fromStringList(order);
         if (frozen) o[QStringLiteral("frozen")] = frozen;
         if (slice) o[QStringLiteral("slice")] = slice;
+        if (!plot.isEmpty()) o[QStringLiteral("plot")] = plot;
         if (!curColumn.isEmpty()) {
             o[QStringLiteral("column")] = curColumn;
             o[QStringLiteral("row")] = curRow;
@@ -62,6 +64,7 @@ struct TabViewState {
         for (const auto& v : o.value(QStringLiteral("order")).toArray()) s.order << v.toString();
         s.frozen = o.value(QStringLiteral("frozen")).toInt();
         s.slice = (qint64)o.value(QStringLiteral("slice")).toDouble(0);
+        s.plot = o.value(QStringLiteral("plot")).toObject();
         s.curColumn = o.value(QStringLiteral("column")).toString();
         s.curRow = (qint64)o.value(QStringLiteral("row")).toDouble(-1);
         return s;

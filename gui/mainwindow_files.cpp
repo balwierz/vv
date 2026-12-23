@@ -100,7 +100,7 @@ void MainWindow::onCurrentTab(int i) {
     refreshStatus();
     refreshColumnsMenu();
     refreshFileTab();
-    if (activeJsonTab())
+    if (activeJsonTab() || activePlot())
         updateDetail({});
     else if (auto* v = activeView())
         updateDetail(v->selectionModel()->currentIndex());
@@ -226,6 +226,8 @@ void MainWindow::buildTab(Tab* t, std::unique_ptr<TabularSource> src) {
         refreshFileTab();
     });
     connect(model, &ArrowTableModel::chunksLoaded, this, [this, view, model] {
+        if (activePlot() && model == detailModel_)      // the row of the cell clicked in a plot
+            showDetailRow(model, std::exchange(detailRow_, -1));
         if (model != activeModel()) return;
         detailRow_ = -1;              // its "…" values may have arrived
         updateDetail(view->selectionModel()->currentIndex());
@@ -721,6 +723,7 @@ TabViewState MainWindow::captureViewState(int i) const {
     const Tab* t = tabAt(i);
     TabViewState s;
     s.label = tabs_->label(i);
+    if (t && t->plot) { s.plot = t->plot->state(); return s; }
     if (t && t->state) s = *t->state;
     if (t && t->waiting && !t->waiting->filter.isEmpty()) s.filter = t->waiting->filter;
     if (t && t->state) return s;
@@ -1017,6 +1020,11 @@ void MainWindow::giveStates(int id, const QHash<QString, TabViewState>& states) 
         if (t->fileId != id) continue;
         if (auto st = states.find(tabs_->label(i)); st != states.end()) giveState(t, *st);
     }
+    QStringList plots;
+    for (auto st = states.cbegin(); st != states.cend(); ++st)
+        if (!st->plot.isEmpty()) plots << st.key();
+    plots.sort();
+    for (const QString& p : plots) addPlotTab(id, states[p].plot);
 }
 
 // Give tab `t` a view state: now, or once it is shown and read.
@@ -1043,6 +1051,21 @@ bool MainWindow::reopenClosedTab() {
     const ClosedTab c = closedTabs_.takeLast();
     if (reopenClosedAct_) reopenClosedAct_->setEnabled(!closedTabs_.isEmpty());
     if (c.jsonTree) { openPaths({c.path}); return true; }
+    if (!c.state.plot.isEmpty()) {
+        const auto open = [&] {
+            for (const OpenFile& f : files_) if (f.path == c.path && f.opts == c.opts) return f.id;
+            return 0;
+        };
+        if (!open()) {
+            const FileOptions keep = newFileOptions_;
+            newFileOptions_ = c.opts;
+            openPaths({c.path});
+            newFileOptions_ = keep;
+        }
+        const int id = open(), at = id ? addPlotTab(id, c.state.plot) : -1;
+        if (at >= 0) tabs_->setCurrentIndex(at);
+        return at >= 0;
+    }
     LoadResult r = loadFile(c.path, c.opts);
     int k = -1;
     for (size_t i = 0; i < r.sources.size() && k < 0; ++i)
@@ -1123,6 +1146,9 @@ bool MainWindow::reopenFile(int id, const FileOptions& opts,
     for (int i = 0; curInFile && i < tabs_->currentIndex(); ++i)
         curOffset += fileOfTab(i) == id;
     int at = -1, target = -1;
+    QList<QJsonObject> plots;      // open again beside the new tabs
+    for (int i = 0; i < tabs_->count(); ++i)
+        if (const Tab* t = tabAt(i); t->fileId == id && t->plot) plots << t->plot->state();
     {
         QSignalBlocker quiet(tabs_);   // don't build each next tab as the current one closes
         for (int i = tabs_->count() - 1; i >= 0; --i)
@@ -1134,8 +1160,10 @@ bool MainWindow::reopenFile(int id, const FileOptions& opts,
                          r.owners[i], id, /*now=*/false, idx);
             if (auto st = states.find(tabs_->label(idx)); st != states.end())
                 tabAt(idx)->state = *st;
-            if (curInFile && target < 0 && tabs_->label(idx) == curLabel) target = idx;
         }
+        for (const QJsonObject& p : plots) addPlotTab(id, p);
+        for (int i = 0; curInFile && target < 0 && i < tabs_->count(); ++i)
+            if (fileOfTab(i) == id && tabs_->label(i) == curLabel) target = i;
         if (curInFile && target < 0) target = at + std::min(curOffset, (int)r.sources.size() - 1);
         if (!curInFile) target = tabs_->indexOf(cur);
         tabs_->setCurrentIndex(target);
@@ -1383,6 +1411,7 @@ void MainWindow::syncFileControls() {
     auto* am = activeModel();
     contextBar_->setPartial(am && am->budgetReached() ? partialText(am) : QString());
     if (loadMoreAct_) loadMoreAct_->setEnabled(am && am->budgetReached());
+    if (plotAct_) plotAct_->setEnabled(am && am->tabTraits().embedding && activeTab()->reopen);
     if (!f || f->jsonTree) { contextBar_->clearState(); return; }
     auto* m = activeModel();
     FileFeatures feat = f->feat;
@@ -1594,6 +1623,72 @@ QString MainWindow::decompressTo(const QString& path, QTemporaryFile* out) {
     }
     out->flush();
     return {};
+}
+
+int MainWindow::addPlotTab(int fileId, const QJsonObject& state) {
+    const OpenFile* f = fileById(fileId);
+    const QString tab = state.value(QStringLiteral("tab")).toString();
+    int at = -1;
+    for (int i = 0; f && i < tabs_->count(); ++i) {
+        if (fileOfTab(i) != fileId) continue;
+        if (const Tab* t = tabAt(i); t->plot && t->plot->tab() == tab) return i;
+        if (tabs_->label(i) == tab) at = i + 1;
+    }
+    if (at < 0) return -1;
+    Config cfg = f->opts.config();
+    cfg.path = f->path.toStdString();
+    auto t = std::make_unique<Tab>();
+    t->fileId = fileId;
+    t->path = f->path;
+    t->primary = false;
+    auto* plot = new EmbeddingView(cfg, tab, state, tabs_);
+    t->page = t->plot = plot;
+    setZoomedFont(plot->canvas());
+    connect(plot, &EmbeddingView::statusChanged, this, [this, plot] { if (activePlot() == plot) refreshStatus(); });
+    connect(plot, &EmbeddingView::cellClicked, this, [this, plot](qint64 c) { showCell(plot, c, false); });
+    connect(plot, &EmbeddingView::cellActivated, this, [this, plot](qint64 c) { showCell(plot, c, true); });
+    insertTab(std::move(t), at, plotLabel(tab));
+    relabelTabs();
+    return at;
+}
+
+void MainWindow::plotEmbedding() {
+    const Tab* t = activeTab();
+    if (!t || !t->model || !t->reopen || !t->model->tabTraits().embedding) return;
+    const int at = addPlotTab(t->fileId, {{QStringLiteral("tab"), QString::fromStdString(t->model->tabLabel())}});
+    if (at >= 0) tabs_->setCurrentIndex(at);
+}
+
+void MainWindow::showCell(EmbeddingView* plot, qint64 cell, bool go) {
+    const Tab* of = tabOf(plot);
+    int at = -1;
+    for (int i = 0; of && i < tabs_->count(); ++i)
+        if (fileOfTab(i) == of->fileId && !plot->obsTab().isEmpty() && tabs_->label(i) == plot->obsTab()) at = i;
+    if (at < 0) return;                       // no obs, or its tab was closed
+    materializeTab(at, /*makeCurrent=*/false);
+    Tab* t = tabAt(at);
+    ArrowTableModel* m = t->model;
+    const auto place = [this, t, m, cell]() -> bool {
+        // Its row in the view: the table may be sorted or filtered.
+        int row = -1;
+        const int n = m->rowCount();
+        if (cell < n && m->sourceRowOf((int)cell) == cell) row = (int)cell;
+        for (int r = 0; row < 0 && r < n; ++r) if (m->sourceRowOf(r) == cell) row = r;
+        if (row < 0) {
+            if (activePlot()) updateDetail({});       // not the cell clicked before
+            return false;
+        }
+        t->cursor = qMakePair((qint64)row, std::max(0, t->view->currentIndex().column()));
+        placePendingCursor(t);
+        if (activePlot()) showDetailRow(m, row);
+        return true;
+    };
+    if (go) tabs_->setCurrentIndex(at);
+    if (m->isReady() && !m->isComputing()) {
+        if (!place()) statusBar()->showMessage(tr("The filter of %1 hides this cell").arg(plot->obsTab()), 5000);
+    } else {
+        connect(m, &ArrowTableModel::ready, plot, place, Qt::SingleShotConnection);
+    }
 }
 
 // Open `path` as a JSON tree tab; "" or an error.

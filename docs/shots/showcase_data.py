@@ -232,14 +232,19 @@ try:
     }, index=gene_names)
     a = ad.AnnData(X=X, obs=obs, var=var)
     a.layers["counts"] = X.copy()
-    a.obsm["X_umap"] = rng.normal(size=(n_cells, 2)).astype(np.float32)
+    noise = rng.normal(size=(n_cells, 2)).astype(np.float32)
+    # A group of cells per type, so that the embedding plot shows some.
+    k = np.array([CELL_TYPES.index(x) for x in ct])
+    ring = 2 * np.pi * k / len(CELL_TYPES)
+    a.obsm["X_umap"] = (noise * (0.6 + 0.08 * k)[:, None] +
+                        np.stack([6 * np.cos(ring), 4.5 * np.sin(ring)], axis=1)).astype(np.float32)
     a.obsm["X_pca"] = rng.normal(size=(n_cells, 50)).astype(np.float32)
     a.uns["leiden"] = {"params": {"resolution": 1.0}}
     a.write_h5ad(os.path.join(out, "pbmc.h5ad"))
     shutil.rmtree(os.path.join(out, "pbmc.zarr"), ignore_errors=True)
     a.write_zarr(os.path.join(out, "pbmc.zarr"))       # the same AnnData as a Zarr store
     scipy.io.mmwrite(os.path.join(out, "matrix.mtx"), X[:500].T.tocoo())
-    np.savez(os.path.join(out, "embedding.npz"), umap=a.obsm["X_umap"][:1000],
+    np.savez(os.path.join(out, "embedding.npz"), umap=noise[:1000],
              cluster=np.array([CELL_TYPES.index(x) for x in ct[:1000]], dtype=np.int32))
 except ImportError as e:
     note("single-cell modules missing (%s): no AnnData / MatrixMarket / NumPy" % e)

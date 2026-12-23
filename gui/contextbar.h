@@ -53,6 +53,7 @@ public:
 signals:
     void optionsChanged(const FileOptions& opts);
     void sliceStep(int delta);
+    void plotRequested();
     void reloadRequested();
     void ignoreChangeRequested();
     void loadMoreRequested();
@@ -100,6 +101,7 @@ private:
     QWidget*      matrixGroup_;
     QButtonGroup* matrix_;
     QWidget*      sliceGroup_;
+    QToolButton*  plot_;
     QLabel*       hint_;
     QLabel*       error_;
 };

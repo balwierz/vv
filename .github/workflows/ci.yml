@@ -472,6 +472,19 @@ jobs:
             | grep -qxF 'slice sum=10 then=210 cmd=[vv --tab cube_f --slice 1] reloaded=210'
           VVG_WINTEST=1 VVG_SLICE=-1 ./build-gui/gui/vvg --tab cube_c --slice 1 tests/data/tiny.slices.npz \
             | grep -qxF 'slice sum=210 then=10 cmd=[vv --tab cube_c] reloaded=10'
+          # An embedding's plot: colours by group, by number and by gene (its
+          # symbol), a click finds the cell's obs row, also in a sorted obs;
+          # the plot comes back after a reload; none on another tab.
+          plot() { VVG_WINTEST=1 VVG_PLOT="$1" ./build-gui/gui/vvg --tab "${2:-obsm[X_umap]}" tests/data/tiny.h5ad 2>/dev/null | grep '^plot '; }
+          out=$(plot 'column=cluster;show;gene=G1;show;ink;click=2;reload;label;show;tab=2;sort=n_counts;tab=5;click=3;go=1')
+          grep -qxF 'plot cells=5 axes=X_umap1,X_umap2 columns=3 genes=4 colour=cluster levels=A:3,B:2' <<<"$out"
+          [ "$(grep -cxF 'plot cells=5 axes=X_umap1,X_umap2 columns=3 genes=4 colour=G1 (gene0) values=0,0,45,45,0' <<<"$out")" = 2 ]
+          grep -qxF 'plot ink=yes found=5' <<<"$out"
+          grep -qxF 'plot cell tab=Plot X_umap _index=cell2 cluster=A n_counts=19' <<<"$out"
+          grep -qxF 'plot tab=Plot X_umap' <<<"$out"
+          grep -qxF 'plot cell tab=Plot X_umap _index=cell3 cluster=B n_counts=4' <<<"$out"
+          grep -qxF 'plot cell tab=obs _index=cell1 cluster=B n_counts=7' <<<"$out"
+          [ "$(plot show obs)" = "plot not offered" ]
           # A table taller than Qt's int pixel range (rows x row height) is
           # capped below it; at 2e9 rows the vertical header repainted forever.
           /tmp/vvpy/bin/python -c 'import pyarrow as pa, pyarrow.parquet as pq; t = pa.table({"x": pa.repeat(pa.scalar(0, pa.int8()), 10_000_000)}); w = pq.ParquetWriter("/tmp/rows120M.parquet", t.schema); [w.write_table(t) for _ in range(12)]; w.close()'
@@ -1333,6 +1346,19 @@ jobs:
             | grep -q 'rows=1'
           VVG_WINTEST=1 VVG_REGION=chr1:0-3000 ./build/gui/vvg tests/data/tiny.parquet \
             | grep -q 'rows=3'
+          # An embedding's plot: colours by group, by number and by gene (its
+          # symbol), a click finds the cell's obs row, also in a sorted obs;
+          # the plot comes back after a reload; none on another tab.
+          plot() { VVG_WINTEST=1 VVG_PLOT="$1" ./build/gui/vvg --tab "${2:-obsm[X_umap]}" tests/data/tiny.h5ad 2>/dev/null | grep '^plot '; }
+          out=$(plot 'column=cluster;show;gene=G1;show;ink;click=2;reload;label;show;tab=2;sort=n_counts;tab=5;click=3;go=1')
+          grep -qxF 'plot cells=5 axes=X_umap1,X_umap2 columns=3 genes=4 colour=cluster levels=A:3,B:2' <<<"$out"
+          [ "$(grep -cxF 'plot cells=5 axes=X_umap1,X_umap2 columns=3 genes=4 colour=G1 (gene0) values=0,0,45,45,0' <<<"$out")" = 2 ]
+          grep -qxF 'plot ink=yes found=5' <<<"$out"
+          grep -qxF 'plot cell tab=Plot X_umap _index=cell2 cluster=A n_counts=19' <<<"$out"
+          grep -qxF 'plot tab=Plot X_umap' <<<"$out"
+          grep -qxF 'plot cell tab=Plot X_umap _index=cell3 cluster=B n_counts=4' <<<"$out"
+          grep -qxF 'plot cell tab=obs _index=cell1 cluster=B n_counts=7' <<<"$out"
+          [ "$(plot show obs)" = "plot not offered" ]
           # Format options are per file: the region re-opens the active tab's
           # file only; the other file keeps its rows, and a closed file stays
           # closed; the copied command carries each tab's own options.

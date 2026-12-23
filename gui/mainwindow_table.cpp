@@ -378,7 +378,7 @@ void MainWindow::refreshFileTab(bool force) {
         return;
     auto* m = activeModel();
     if (!m) {
-        filePanel_->showMessage(activeJsonTab() ? tr("A JSON document") : tr("No file"));
+        filePanel_->showMessage(activeJsonTab() ? tr("A JSON document") : activePlot() ? tr("A plot") : tr("No file"));
         return;
     }
     if (const auto d = m->fileDetails()) filePanel_->setDetails(*d);
@@ -1036,6 +1036,12 @@ void MainWindow::updateDetail(const QModelIndex& cur) {
         detailModel_ = nullptr; detailRow_ = -1;
         return;
     }
+    showDetailRow(m, cur.row());
+}
+
+// The Row page lists view row `row` of `m`.
+void MainWindow::showDetailRow(ArrowTableModel* m, int row) {
+    if (!detail_) return;
     // A windowed tab lists the window's columns (the ones near the view)
     // and a last line for the rest: one item per column of a 62,710-gene
     // row would be rebuilt on every cursor move.
@@ -1045,7 +1051,7 @@ void MainWindow::updateDetail(const QModelIndex& cur) {
     const int more = m->displayColumnCount() - (int)show.size();
     const int rows = (int)show.size() + (more > 0 ? 1 : 0);
     const bool relabel = m != detailModel_ || detail_->rowCount() != rows || show != detailCols_;
-    if (!relabel && cur.row() == detailRow_) return;
+    if (!relabel && row == detailRow_) return;
     detail_->setRowCount(rows);
     auto put = [&](int r, int c, const QString& text) {
         if (QTableWidgetItem* it = detail_->item(r, c)) it->setText(text);
@@ -1053,14 +1059,14 @@ void MainWindow::updateDetail(const QModelIndex& cur) {
     };
     for (int k = 0; k < (int)show.size(); ++k) {
         if (relabel) put(k, 0, m->columnName(show[(size_t)k]));
-        put(k, 1, m->data(m->index(cur.row(), show[(size_t)k]), Qt::DisplayRole).toString());
+        put(k, 1, m->data(m->index(row, show[(size_t)k]), Qt::DisplayRole).toString());
     }
     if (more > 0) {
         put(rows - 1, 0, QStringLiteral("\u2026"));
         put(rows - 1, 1, tr("%L1 more columns: scroll the table to them").arg(more));
     }
     if (relabel) detail_->resizeColumnToContents(0);
-    detailModel_ = m; detailRow_ = cur.row(); detailCols_ = std::move(show);
+    detailModel_ = m; detailRow_ = row; detailCols_ = std::move(show);
 }
 
 void MainWindow::copySelection() {

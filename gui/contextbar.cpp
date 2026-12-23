@@ -337,6 +337,12 @@ ContextBar::ContextBar(QWidget* parent) : QWidget(parent) {
     }
     lay->addWidget(sliceGroup_);
 
+    plot_ = new QToolButton(this);
+    plot_->setText(tr("Plot"));
+    plot_->setToolTip(tr("Draw these coordinates, coloured by a column of obs or a gene"));
+    connect(plot_, &QToolButton::clicked, this, &ContextBar::plotRequested);
+    lay->addWidget(plot_);
+
     hint_ = new QLabel(this);
     hint_->setForegroundRole(QPalette::PlaceholderText);
     hint_->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -434,6 +440,7 @@ void ContextBar::setState(const FileFeatures& file, const TabTraits& tab, const 
     for (int i = 0; i < 2; ++i)
         if (opts.matrix == kMatrixLayouts[i]) matrix_->button(i)->setChecked(true);
     sliceGroup_->setVisible(tab.slices);
+    plot_->setVisible(tab.embedding);
 
     // Options that do not combine are off rather than errors on apply.
     const QString byContigs = tr("Off while Contigs lists the header's reference sequences");
@@ -473,7 +480,7 @@ void ContextBar::clearState() {
     hint_->hide();
     for (QWidget* w : std::initializer_list<QWidget*>{regionGroup_, alignGroup_, tagsGroup_,
                                                       samplesGroup_, gtStats_, expand_, annotation_, contigs_,
-                                                      matrixGroup_, sliceGroup_})
+                                                      matrixGroup_, sliceGroup_, static_cast<QWidget*>(plot_)})
         w->hide();
     updateVisibility();
 }
@@ -530,7 +537,7 @@ void ContextBar::updateVisibility() {
                      gtStats_->isVisibleTo(this) || expand_->isVisibleTo(this) ||
                      annotation_->isVisibleTo(this) ||
                      contigs_->isVisibleTo(this) || matrixGroup_->isVisibleTo(this) ||
-                     sliceGroup_->isVisibleTo(this);
+                     sliceGroup_->isVisibleTo(this) || plot_->isVisibleTo(this);
     setVisible(any);
 }
 
@@ -571,5 +578,6 @@ QString ContextBar::describeForTest() const {
     if (contigs_->isVisibleTo(this)) parts << QStringLiteral("contigs");
     if (matrixGroup_->isVisibleTo(this)) parts << QStringLiteral("matrix");
     if (sliceGroup_->isVisibleTo(this)) parts << QStringLiteral("slices");
+    if (plot_->isVisibleTo(this)) parts << QStringLiteral("plot");
     return parts.isEmpty() ? QStringLiteral("none") : parts.join(QLatin1Char(' '));
 }
