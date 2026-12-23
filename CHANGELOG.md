@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   back, not 64: `--tsv` of a 3.2 M-record BAM needs 210 MB instead of 990 MB.
 
 ### Fixed
+- Windows: the Markdown viewer finds the pictures next to a file named by a
+  path with backslashes, and `--diff` names such files without the directory.
 - vvg: the tint of the cursor's column was missing on shaded rows in some
   styles and stayed on frozen columns after the cursor had left them; the
   status bar stayed empty after a short message; a long column name left the

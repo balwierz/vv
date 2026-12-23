@@ -84,7 +84,7 @@ std::string display_path(const std::string& path) {
 std::string display_basename(const std::string& path) {
     const std::string p = display_path(path);
     if (is_remote_url(p)) return url_display_name(p);
-    const size_t s = p.find_last_of('/');
+    const size_t s = last_separator(p);
     return s == std::string::npos ? p : p.substr(s + 1);
 }
 

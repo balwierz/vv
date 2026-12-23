@@ -138,6 +138,10 @@ for f in files:
 # ── bcftools +split-vep ─────────────────────────────────────────────────────
 plugin = bcftools and subprocess.run([bcftools, "+split-vep", "-l", vcf], capture_output=True, text=True)
 if plugin and plugin.returncode == 0:
+    # Every subfield as text: by default bcftools reads some as numbers, which
+    # ones depends on its version (1.19: cDNA_position 12-14 is 12).
+    types = OUT / "types.txt"
+    types.write_text("NO_SUCH_FIELD Integer\n")
     for key, fields in (("CSQ", VEP), ("BCSQ", CSQ_TOOL)):
         listed = subprocess.run([bcftools, "+split-vep", "-a", key, "-l", vcf], capture_output=True, text=True).stdout
         check(f"{key} names as split-vep", [x.split("\t")[1] for x in listed.splitlines()] == fields, listed)
@@ -145,7 +149,7 @@ if plugin and plugin.returncode == 0:
         sel = ",".join(["POS"] + [f"{key}.{c}" for c in fields])
         ren = [f"--types={','.join(f'{key}.{c}:string' for c in fields)}"]
         for extra, mine in (([], []), (["-d"], ["--per-transcript"])):
-            theirs = subprocess.run([bcftools, "+split-vep", "-a", key, *extra, "-f", fmt, vcf],
+            theirs = subprocess.run([bcftools, "+split-vep", "-a", key, "--columns-types", str(types), *extra, "-f", fmt, vcf],
                                     capture_output=True, text=True).stdout.splitlines()
             ours = rows("--expand", key, *mine, "--types", ren[0][8:], "--select", sel, vcf)
             has = {str(r["pos"]) for r in recs if r[key]}      # it drops records without the key

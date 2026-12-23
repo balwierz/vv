@@ -1,7 +1,8 @@
 // platform.cpp — the system calls whose POSIX and Windows forms differ:
-// terminal size, globbing, temporary files, the environment, pipe detection,
-// file mapping (vvjson::map_file) and the Windows console's modes. Everything
-// else in vv uses the C / C++ standard library or the readers' libraries.
+// terminal size, path separators, globbing, temporary files, the environment,
+// pipe detection, file mapping (vvjson::map_file) and the Windows console's
+// modes. Everything else in vv uses the C / C++ standard library or the
+// readers' libraries.
 #include "internal.hpp"
 
 #ifdef _WIN32
@@ -18,6 +19,14 @@
 #include <fnmatch.h>
 #include <sys/ioctl.h>
 #endif
+
+size_t last_separator(const std::string& path) {
+#ifdef _WIN32
+    return path.find_last_of("/\\");
+#else
+    return path.find_last_of('/');         // a backslash is part of a name
+#endif
+}
 
 bool term_size(int fd, int* cols, int* rows) {
 #ifdef _WIN32

@@ -251,7 +251,7 @@ bool text_ext(const std::string& p) {
 // `CHANGELOG`). Such files get no "sniffed as text" note — a note on every
 // README would be nagging. A dotfile (`.bashrc`) counts as extension-less.
 bool has_no_extension(const std::string& path) {
-    size_t slash = path.find_last_of('/');
+    size_t slash = last_separator(path);
     std::string base = (slash == std::string::npos) ? path
                                                     : path.substr(slash + 1);
     size_t dot = base.find_last_of('.');

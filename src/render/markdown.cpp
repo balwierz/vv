@@ -1435,7 +1435,7 @@ std::string parse_markdown_file(const std::string& path,
 
     out->source_path = path;
     // Derive source_dir for relative image resolution.
-    auto slash = path.find_last_of('/');
+    auto slash = last_separator(path);
     out->source_dir = (slash == std::string::npos) ? "."
                                                     : path.substr(0, slash);
 

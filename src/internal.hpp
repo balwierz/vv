@@ -1897,6 +1897,8 @@ bool run_table_viewer(std::vector<std::unique_ptr<TabularSource>> srcs, const Co
 #endif
 
 // ── Platform (src/core/platform.cpp) ─────────────────────────────────────────
+// The last character that separates directories in a path; npos without one.
+size_t last_separator(const std::string& path);
 // The system calls whose POSIX and Windows forms differ.
 
 // The terminal's size in cells; false when `fd` is not a terminal.
