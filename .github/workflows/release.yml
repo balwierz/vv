@@ -399,7 +399,9 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [static-linux, gui-linux, gui-debian, rpm-linux, macos-arm64, windows]
+    # Not macos-arm64: GitHub cancels a job that no hosted macOS machine takes
+    # within 15 minutes. macos-release adds that tarball to the release.
+    needs: [static-linux, gui-linux, gui-debian, rpm-linux, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -420,7 +422,6 @@ jobs:
         run: |
           mkdir -p release
           find dist-all -name 'vv-*-linux-*.tar.gz' -exec cp {} release/ \;
-          find dist-all -name 'vv-*-macos-*.tar.gz' -exec cp {} release/ \;
           find dist-all -name 'vv_*_*.deb'          -exec cp {} release/ \;
           find dist-all -name 'vv-gui_*.deb'        -exec cp {} release/ \;
           find dist-all -name 'vv-[0-9]*.rpm'       -exec cp {} release/ \;
@@ -430,6 +431,7 @@ jobs:
           # Merge per-arch SHA256SUMS into one file so the user can verify
           # any tarball or .deb with `sha256sum -c SHA256SUMS`.
           (cd release && find ../dist-all -name 'SHA256SUMS-*' \
+              ! -name 'SHA256SUMS-macos-*' \
               -exec cat {} \;) | sort -u > release/SHA256SUMS
           ls -lh release/
 
@@ -454,7 +456,6 @@ jobs:
           body_path: release-notes.md
           files: |
             release/vv-*-linux-*.tar.gz
-            release/vv-*-macos-*.tar.gz
             release/vv_*_*.deb
             release/vv-gui_*.deb
             release/vv-[0-9]*.rpm
@@ -462,3 +463,31 @@ jobs:
             release/vv-*-windows-*.msi
             release/vv-*-windows-*.zip
             release/SHA256SUMS
+
+  # Adds the macOS tarball and its checksum to the published release. When the
+  # macOS build was cancelled for want of a machine, "Re-run failed jobs" runs
+  # that build and this job alone.
+  macos-release:
+    name: Add the macOS tarball to the release
+    needs: [release, macos-arm64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: macos-arm64
+          path: macos
+
+      - name: Upload
+        run: |
+          (cd macos && sha256sum --check SHA256SUMS-macos-arm64)
+          tarball="$(cd macos && ls vv-*-macos-arm64.tar.gz)"
+          gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS --output SHA256SUMS.old
+          # A repeated run replaces its own line.
+          { grep -vF "  $tarball" SHA256SUMS.old; cat macos/SHA256SUMS-macos-arm64; } \
+            | sort -u > SHA256SUMS
+          gh release upload "$GITHUB_REF_NAME" "macos/$tarball" SHA256SUMS --clobber
