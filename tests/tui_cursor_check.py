@@ -23,6 +23,30 @@ Exit 0 on success, 1 on failure.
 import os, select, time, fcntl, termios, struct, sys, re, base64, signal
 
 
+class Mouse:
+    """A press at (x, y), 0-based; a left button's release follows.
+
+    Encoded when it is sent, the way a terminal does it: in the form the
+    program has turned on, and not at all when it has turned on neither. The
+    terminfo entry Python's curses reads says nothing about that: Homebrew's
+    Python is linked to the ncurses of macOS, vv to Homebrew's.
+    """
+
+    def __init__(self, button, x, y):
+        self.button, self.x, self.y = button, x, y
+
+    def encode(self, out):
+        """The bytes to send, given what the program has written so far."""
+        b, x, y = self.button, self.x + 1, self.y + 1
+        if re.search(rb"\x1b\[\?(?:\d+;)*1006(?:;\d+)*h", out):
+            press = b"\x1b[<%d;%d;%dM" % (b, x, y)
+            return press + (b"\x1b[<%d;%d;%dm" % (b, x, y) if b < 64 else b"")
+        if re.search(rb"\x1b\[\?(?:\d+;)*1000(?:;\d+)*h", out):
+            press = b"\x1b[M" + bytes([32 + b, 32 + x, 32 + y])
+            return press + (b"\x1b[M" + bytes([35, 32 + x, 32 + y]) if b < 64 else b"")
+        return b""
+
+
 def run(vv, args, keys, cols=100, rows=24, budget=8.0):
     """Drive the TUI under a pty; return (screen_text, raw_bytes, hung)."""
     m, s = os.openpty()
@@ -53,7 +77,7 @@ def run(vv, args, keys, cols=100, rows=24, budget=8.0):
             if callable(k):       # an action between keys (e.g. change the file)
                 k()
             else:
-                os.write(m, k)
+                os.write(m, k.encode(out) if isinstance(k, Mouse) else k)
             nxt = time.time() + 0.3
         elif not pending and phase == "keys" and time.time() >= nxt:
             # Force a full repaint so the status bar is re-emitted whole.

@@ -24,8 +24,7 @@ Exit 0 on success, 1 on failure.
 import os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from tui_cursor_check import run  # noqa: E402
-from tui_view_check import mouse  # noqa: E402
+from tui_cursor_check import Mouse, run  # noqa: E402
 
 
 def final_frame(txt):
@@ -94,10 +93,10 @@ def main():
     if not a <= 45 <= b or "GENE44_9]" not in f:
         bad.append("wrap, search: rows %d-%d, GENE44_9]: %r" % (a, b, "GENE44_9]" in f))
 
-    f = frame([b"w"] + [mouse(65, 10, 10)] * 2)
+    f = frame([b"w"] + [Mouse(65, 10, 10)] * 2)
     if row_range(f)[0] != 7:
         bad.append("wrap, wheel: rows %r, want them from 7" % (row_range(f),))
-    f = frame([b"w", b"50G"] + [mouse(65, 10, 10)] * 6)
+    f = frame([b"w", b"50G"] + [Mouse(65, 10, 10)] * 6)
     if row_range(f)[1] != 60 or "GENE59_22]" not in f:
         bad.append("wrap, wheel to the end: rows %r" % (row_range(f),))
 

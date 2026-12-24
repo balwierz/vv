@@ -16,22 +16,10 @@ Checks:
 Usage: tui_view_check.py <vv-binary> <scratch-dir>
 Exit 0 on success, 1 on failure.
 """
-import base64, curses, os, re, sys
+import base64, os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from tui_cursor_check import run  # noqa: E402
-
-curses.setupterm("xterm-256color")
-SGR_MOUSE = (curses.tigetstr("kmous") or b"").endswith(b"[<")
-
-
-def mouse(button, x, y):
-    """A press at (x, y), 0-based; a left button's release follows."""
-    if SGR_MOUSE:
-        s = b"\x1b[<%d;%d;%dM" % (button, x + 1, y + 1)
-        return s + (b"\x1b[<%d;%d;%dm" % (button, x + 1, y + 1) if button < 64 else b"")
-    s = b"\x1b[M" + bytes([32 + button, 33 + x, 33 + y])
-    return s + (b"\x1b[M" + bytes([35, 33 + x, 33 + y]) if button < 64 else b"")
+from tui_cursor_check import Mouse, run  # noqa: E402
 
 
 def keys(s):
@@ -73,13 +61,13 @@ def main():
             return
         rc = 1
 
-    down, up = mouse(65, 10, 10), mouse(64, 10, 10)
+    down, up = Mouse(65, 10, 10), Mouse(64, 10, 10)
     check("width of a later column", ["wide.tsv"], keys("l" * 11), None,
           "cell_11_of_row_03_ends_here")
     check("wheel down", ["rows.tsv"], [down] * 3 + [b"y"], "r12")
     check("wheel up", ["rows.tsv"], [down] * 3 + [up] * 3 + [b"g", b"y"], "r0")
     check("wheel up again", ["rows.tsv"], keys("G") + [up] + [b"y"], "r293")
-    check("header click", ["rows.tsv"], [mouse(0, 20, 0), b"y"], "n0")
+    check("header click", ["rows.tsv"], [Mouse(0, 20, 0), b"y"], "n0")
     check("filter", ["rows.tsv"], [b"150G", b"&", b"score > 20\r", b"y"], "r21")
     check("row number", ["rows.tsv"], keys("llss") + [b"\r"], None, "Row 299 ")
     check("copied integer", ["rows.tsv"], keys("llly"), "1234567")
