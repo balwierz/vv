@@ -2672,6 +2672,7 @@ with open(sys.argv[2], "w", newline="\n") as f:
 PYEOF
     assert_eq_file_inline "distinct_streamed_exact" \
         "$("$VV" --distinct --ndjson "$TMP/dis.arrow" | python3 -c 'import json,sys
+sys.stdout.reconfigure(newline="\n")
 for l in sys.stdin: print(json.dumps(json.loads(l), separators=(",", ":")))')" "$(cat "$TMP/dis.want")"
     assert_eq_file_inline "distinct_streamed_count" "$("$VV" --distinct --count "$TMP/dis.arrow")" \
         "$(wc -l < "$TMP/dis.want" | tr -d ' ')"
