@@ -1987,6 +1987,29 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         hints.columns = csv_column_need(cfg);
     else
         hints.col_types.clear();     // named by position after the open: refused below
+    // Chromosomes, IDs and alleles are text whatever the first 16 MiB hold (a
+    // .bim of chromosomes 1 ... 22, then X); cM and phenotypes are reals.
+    if (plink != PlinkTable::None) {
+        const bool variants = plink == PlinkTable::Bim || plink == PlinkTable::Pvar;
+        std::vector<std::string> text, reals;
+        if (plink_names.empty()) {            // a # header names them
+            text = variants ? std::vector<std::string>{"CHROM", "ID", "REF", "ALT", "FILTER", "INFO"}
+                            : std::vector<std::string>{"FID", "IID", "SID", "PAT", "MAT"};
+            reals = {"CM", "PHENO1"};
+        } else {
+            for (size_t i = 0; i < plink_names.size(); ++i) {
+                const std::string& n = plink_names[i];
+                const std::string f = "f" + std::to_string(i);
+                if (n == "CM" || n == "PHENO1") reals.push_back(f);
+                else if (n != "POS" && n != "SEX") text.push_back(f);
+            }
+        }
+        for (auto& n : text) {
+            hints.pinned.push_back({"#" + n, arrow::utf8()});
+            hints.pinned.push_back({std::move(n), arrow::utf8()});
+        }
+        hints.late_double = std::move(reals);
+    }
     std::string err = open_delimited_source(path, dk, cfg.windows, &src, delim_override,
                                             headerless ? HeaderMode::Off : cfg.header, dialect,
                                             paf_tags, hints);

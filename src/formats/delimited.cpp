@@ -1498,6 +1498,9 @@ class DelimitedSource : public TabularSource {
     // Text that was not UTF-8 was read as Windows-1252.
     std::shared_ptr<Utf8State> utf8_ = std::make_shared<Utf8State>();
     bool reread_headerless_ = false;
+    // Column types the format fixes, by the reader's names (PLINK tables).
+    std::vector<std::pair<std::string, std::shared_ptr<arrow::DataType>>> pinned_;
+    std::vector<std::string> late_double_;
     bool no_header_ = false;       // known before the read: the first line of a pipe is data
     mutable arrow::Status                 read_status_;   // sticky stream error
     // --types (plain CSV / TSV): the named columns' types, keyed by the
@@ -2153,6 +2156,8 @@ public:
             if (!err.empty()) return err;
         }
         self->dialect_   = dialect;
+        self->pinned_ = std::move(hints.pinned);
+        self->late_double_ = std::move(hints.late_double);
         if (auto e = self->set_user_types(hints.col_types, kind); !e.empty()) return e;
         self->paf_tags_  = paf_tags;
         if (!paf_tags.empty()) self->paf_tag_types_ = paf_tag_types(path, paf_tags);
@@ -2727,6 +2732,7 @@ private:
         // happens to hold only whole numbers ("259" before "45.8").
         if (self->dialect_ == TsvDialect::Blast)
             for (const char* f : {"f2", "f10", "f11"}) col_types.push_back({f, arrow::float64()});
+        for (const auto& p : self->pinned_) col_types.push_back(p);
         // The other formats' names and sequences are text too, as CHROM and
         // seqname above: typed from the first 16 MiB, a file whose chromosomes
         // there are 1 ... 22 failed at the first X (and --types does not
@@ -2777,11 +2783,12 @@ private:
         // Reals by their format's definition: whole numbers for the first
         // 16 MiB say nothing about the rest ("." is a missing one).
         if (kind == DelimKind::GFF) ro.late_double = {"score"};
+        if (!self->late_double_.empty()) ro.late_double = self->late_double_;
         if (kind == DelimKind::BED) {
             const std::string plain = strip_compression_suffix(path);
             if (fends_ci(plain, ".narrowPeak") || fends_ci(plain, ".broadPeak"))
                 ro.late_double = {"f4", "f6", "f7", "f8"};
-            else if (fends_ci(plain, ".bedGraph") || fends_ci(plain, ".bg"))
+            else if (fends_ci(plain, ".bedGraph") || fends_ci(plain, ".bg") || fends_ci(plain, ".wig"))
                 ro.late_double = {"f3"};
             else if (fends_ci(plain, ".gappedPeak"))
                 ro.late_double = {"f4", "f12", "f13", "f14"};

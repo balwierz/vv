@@ -1219,6 +1219,10 @@ struct DelimitedHints {
     std::string bad_rows_path;
     // --types: (column, string|int|float); plain CSV / TSV only.
     std::vector<std::pair<std::string, std::string>> col_types;
+    // Types the format gives its columns, by the names the reader sees, and
+    // columns that are reals even if the first 16 MiB hold whole numbers.
+    std::vector<std::pair<std::string, std::shared_ptr<arrow::DataType>>> pinned;
+    std::vector<std::string> late_double;
 };
 std::string open_delimited_source(const std::string& path, DelimKind kind, const std::vector<Region>& region,
                                   std::unique_ptr<TabularSource>* out, char delim_override = 0,

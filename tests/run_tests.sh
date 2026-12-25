@@ -982,6 +982,19 @@ for f in p.narrowPeak p.narrowPeak.bgz p.narrowPeak.bz2; do
     assert_contains "narrowpeak_names [$f]" "$("$VV" --list-columns "$RS/$f" 2>&1)" "signalValue"
 done
 
+# Column types that the first 16 MiB do not show: a chromosome X after 1 ... 22
+# in a .bim, a real number after whole ones in a .wig (not int64), and a BED
+# score, which prints as it is written (300000 came out as 3e+05).
+awk 'BEGIN { for (i = 0; i < 700000; i++) printf "%d\trs%d\t0\t%d\tA\tG\n", i / 32000 + 1, i, i + 1
+             printf "X\trsX\t0.5\t9\tA\tG\n" }' > "$RS/late.bim"
+assert_eq_file_inline "plink_late_x" "$("$VV" --csv --no-header --filter 'CHROM == "X"' "$RS/late.bim" 2>&1)" "X,rsX,0.5,9,A,G"
+awk 'BEGIN { print "fixedStep chrom=chr1 start=1 step=1"
+             for (i = 0; i < 900000; i++) print 12
+             print 1.5 }' > "$RS/late.wig"
+assert_eq_file_inline "wig_late_real" "$("$VV" --count --filter 'value == 1.5' "$RS/late.wig" 2>&1)" "1"
+awk 'BEGIN { for (i = 0; i < 700000; i++) printf "chr1\t%d\t%d\tn%d\t300000\t+\n", i, i + 1, i }' > "$RS/late.bed"
+assert_eq_file_inline "bed_large_score_text" "$("$VV" --tsv --no-header -n 1 "$RS/late.bed" 2>&1 | cut -f5)" "300000"
+rm -f "$RS"/late.*
 
 # bigBed / bigWig — autoSql expansion + range queries.
 if [ -f "$DATA/tiny.bb" ]; then

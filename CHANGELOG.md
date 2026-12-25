@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A compressed text file is told by its first bytes: a bgzipped GFF or VCF
   without `.gz` in its name gave wrong rows or a parse error. ENCODE peak
   columns keep their names under `.bgz`, `.zst`, `.xz` and `.bz2`.
+- PLINK `.bim` / `.pvar` / `.fam` / `.psam`: chromosomes, IDs and alleles are
+  text (a file over 16 MiB failed at the first `X`), so a filter on them needs
+  quotes: `CHROM == "1"`.
+- A `.wig` of whole numbers with a later decimal failed with `not int64`.
+- Whole real numbers below 1e15 are printed in digits: `300000`, not `3e+05`.
+  This applies to every format; BED and GTF scores of files over 16 MiB were
+  the case that showed it.
 - UTF-16 tables with a byte-order mark are read, from files and pipes.
 - A file of number pairs with an unknown extension could open as a PHYLIP
   alignment.

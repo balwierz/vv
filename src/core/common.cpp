@@ -1040,6 +1040,10 @@ size_t exact_float_chars(double v, bool single, char* buf) {
         if (v < 0) { std::memcpy(buf, "-inf", 4); return 4; }
         std::memcpy(buf, "inf", 3); return 3;
     }
+    // Whole numbers in digits: the shortest form of 300000 is 3e+05, so a BED
+    // score changed its text where the column became real.
+    if (std::fabs(v) < 1e15 && std::fabs(v) >= 1e5 && v == std::trunc(v))
+        return (size_t)std::snprintf(buf, 40, "%.0f", v);
 #if defined(__cpp_lib_to_chars) || (defined(_GLIBCXX_RELEASE) && _GLIBCXX_RELEASE >= 11)
     // Shortest round-trip form (Ryu): 2.5x faster than the search below on a
     // column of random doubles, which need all 17 digits.
