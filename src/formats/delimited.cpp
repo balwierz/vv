@@ -154,6 +154,22 @@ private:
         }
         return len > 0 ? len : 1;
     }
+    // The longest SVLEN of the ALT alleles that cover reference bases after POS
+    // (one value per allele); 0 without one.
+    static int64_t sv_ref_len(std::string_view alt, std::string_view svlen) {
+        int64_t longest = 0;
+        while (!alt.empty() && !svlen.empty()) {
+            const size_t a = std::min(alt.find(','), alt.size()), v = std::min(svlen.find(','), svlen.size());
+            const std::string_view kind = alt.substr(0, std::min<size_t>(a, 4));
+            int64_t n;
+            if ((kind == "<DEL" || kind == "<DUP" || kind == "<INV" || kind == "<CNV") &&
+                to_int(svlen.substr(0, v), &n) && n != INT64_MIN)
+                longest = std::max(longest, std::min<int64_t>(std::abs(n), INT32_MAX));
+            alt.remove_prefix(std::min(a + 1, alt.size()));
+            svlen.remove_prefix(std::min(v + 1, svlen.size()));
+        }
+        return longest;
+    }
     // The line's span; false when its coordinates do not parse.
     bool span(std::string_view line, std::string_view* chrom,
               int64_t* beg, int64_t* end) const {
@@ -182,18 +198,22 @@ private:
                 *beg -= 1;
                 return true;
             case Kind::VCF: {
+                // The furthest of REF, INFO END= (1-based inclusive; one
+                // before POS is ignored) and the SVLEN of each <DEL>, <DUP>,
+                // <INV> and <CNV> allele, as htslib computes it for an index.
                 *chrom = f[0];
                 if (!to_int(f[1], beg)) return false;
                 *beg -= 1;
                 *end = *beg + (int64_t)std::max<size_t>(f[3].size(), 1);
-                // INFO END= (a symbolic allele's extent), 1-based inclusive.
                 std::string_view info = f[7];
                 for (size_t p = 0; p < info.size();) {
                     size_t sc = info.find(';', p);
                     std::string_view kv = info.substr(p, sc == std::string_view::npos ? sc : sc - p);
                     int64_t e;
                     if (kv.size() > 4 && kv.substr(0, 4) == "END=" && to_int(kv.substr(4), &e))
-                        *end = e;
+                        *end = std::max(*end, e);
+                    else if (kv.size() > 6 && kv.substr(0, 6) == "SVLEN=")
+                        *end = std::max(*end, *beg + 1 + sv_ref_len(f[4], kv.substr(6)));
                     if (sc == std::string_view::npos) break;
                     p = sc + 1;
                 }

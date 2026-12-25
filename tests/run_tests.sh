@@ -939,6 +939,34 @@ done
 assert_exit_code "region_scan_tsv_exit1" 1 "$VV" --count -r chr1:0-10 "$DATA/tiny.tsv"
 assert_contains "region_scan_tsv_hint" "$("$VV" --count -r chr1:0-10 "$DATA/tiny.tsv" 2>&1)" "--filter"
 
+# A structural variant without END covers its SVLEN, for <DEL>, <DUP>, <INV>
+# and <CNV>; END before POS is ignored. The names are those tabix returns from
+# an index of the same file.
+{
+    printf '##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n'
+    while read -r pos id ref alt info; do
+        printf 'chr1\t%s\t%s\t%s\t%s\t.\t.\t%s\n' "$pos" "$id" "$ref" "$alt" "$info"
+    done <<'SV'
+100 del A <DEL> SVLEN=-500
+101 dup A <DUP:TANDEM> SVTYPE=DUP;SVLEN=500
+102 ins A <INS> SVLEN=500
+103 inv A <INV> SVLEN=500
+104 cnv A <CNV> SVLEN=500
+105 seq A AT SVLEN=500
+107 both A <DEL> END=200;SVLEN=-500
+108 neg ACGT A END=50
+109 multi A <DEL>,<DEL:ME> SVLEN=-5,-500
+110 mix A <INS>,<DEL> SVLEN=500,-3
+SV
+} > "$RS/sv.vcf"
+for c in "550-560|del dup inv cnv both multi" "108-110|del dup inv cnv both neg multi mix" \
+         "599-600|del dup inv cnv both multi" "600-601|dup inv cnv both multi" "112-113|del dup inv cnv both multi mix"; do
+    IFS='|' read -r w want <<<"$c"
+    assert_eq_file_inline "region_scan_svlen [$w]" \
+        "$("$VV" --tsv --no-header -r "chr1:$w" "$RS/sv.vcf" 2>/dev/null | cut -f3 | tr '\n' ' ' | sed 's/ $//')" "$want"
+done
+
+
 # bigBed / bigWig — autoSql expansion + range queries.
 if [ -f "$DATA/tiny.bb" ]; then
     BB_TSV=$("$VV" --tsv --no-header "$DATA/tiny.bb" | wc -l | tr -d ' ')

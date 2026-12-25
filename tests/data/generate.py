@@ -457,6 +457,7 @@ if have("bgzip") and have("tabix"):
         subprocess.run(["bgzip", "-c"], stdin=fin, stdout=fout, check=True)
     subprocess.run(["tabix", "-f", "-p", "vcf", str(vcf_gz)], check=True)
 
+
 # ── FASTA ────────────────────────────────────────────────────────────────────
 fa = """>seq1 chromosome 1
 ACGTACGTACGTACGT
