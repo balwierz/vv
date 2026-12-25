@@ -56,7 +56,8 @@ columns
 (\fBchrom\fR, \fBstart\fR, \fBend\fR, \fBvalue\fR)
 .IP \(bu 2
 \fB.sqlite\fR, \fB.sqlite3\fR, \fB.db\fR \(en SQLite databases. Each
-user table becomes a TUI tab (\fBTab\fR / \fBShift+Tab\fR cycle).
+user table becomes a TUI tab (\fBTab\fR / \fBShift+Tab\fR cycle), then
+each view, whose query runs when its tab is read.
 A column takes the type of the values its first 100,000 rows hold:
 integers \(-> int64, integers and reals \(-> double, any text \(->
 string, any blob \(-> binary; a later value that does not fit is an

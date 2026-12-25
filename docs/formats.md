@@ -389,8 +389,8 @@ Try: `vv samples.tsv` · `vv --filter 'age > 40' --select sample,age samples.tsv
 
 ## Excel / ODS / SQLite
 
-`.xlsx` `.xlsm` `.ods` `.fods` `.sqlite` `.sqlite3` `.db` — one tab per sheet or
-table; `--tab NAME` picks one from the command line.
+`.xlsx` `.xlsm` `.ods` `.fods` `.sqlite` `.sqlite3` `.db` — one tab per sheet,
+table or view; `--tab NAME` picks one from the command line.
 
 ![vv: an Excel workbook](img/vv/xlsx.svg)
 ![vv: an SQLite database](img/vv/sqlite.svg)

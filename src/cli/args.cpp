@@ -90,7 +90,7 @@ static void print_usage(const char* prog) {
         "  .bw  .bigWig                UCSC bigWig (libBigWig)\n"
         "  .wig                        UCSC wiggle (fixedStep / variableStep → intervals)\n"
         "  .2bit                       UCSC 2bit (sequence index: name/length/blocks)\n"
-        "  .sqlite  .sqlite3  .db      SQLite database (each table → one TUI tab)\n"
+        "  .sqlite  .sqlite3  .db      SQLite database (each table or view → one tab)\n"
         "  .duckdb  .ddb               DuckDB database, read-only (each table / view → one\n"
         "                              tab; a .db with DuckDB's header too; needs libduckdb)\n"
         "  .xlsx  .xlsm                Excel spreadsheet (each sheet → one TUI tab)\n"

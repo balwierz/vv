@@ -4928,6 +4928,30 @@ if [ -f "$DATA/tiny.types.sqlite" ]; then
     assert_contains "sqlite_bigint_distinct"     "$TYPES_OUT" "9007199254740995"
 fi
 
+# SQLite views are tabs after the tables. One that cannot run is passed over,
+# and the look at a slow one's values ends early.
+if command -v python3 >/dev/null 2>&1; then
+    SQV="$TMP/views.sqlite"
+    python3 - "$SQV" <<'PYEOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.executescript("""
+create table t(a integer, b text); insert into t values (1, 'x'), (2, 'y'), (3, null);
+create table gone(x); create view broken as select * from gone; drop table gone;
+create view "a view" as select b, a * 2 as twice, a + 0.5 as half from t;
+create view slow as with recursive r(n) as (select 1 union all select n + 1 from r where n < 3000000)
+  select count(*) as n, 'z' as k from r;""")
+c.commit()
+PYEOF
+    assert_eq_file_inline "sqlite_views_tabs" "$("$VV" --list-tabs "$SQV" 2>/dev/null | tr '\n' ';')" "t;a view;slow;"
+    assert_eq_file_inline "sqlite_view_rows" "$("$VV" --tab 'a view' --csv "$SQV" 2>/dev/null | tr '\n' ';')" \
+        "b,twice,half;x,2,1.5;y,4,2.5;,6,3.5;"
+    assert_eq_file_inline "sqlite_view_count" "$("$VV" --tab 'a view' --count --filter 'twice > 2' "$SQV" 2>/dev/null)" "2"
+    assert_eq_file_inline "sqlite_view_slow" "$("$VV" --tab slow --csv --no-header "$SQV" 2>/dev/null)" "3000000,z"
+    assert_contains "sqlite_view_footer" "$("$VV" --tab 'a view' --schema "$SQV" 2>/dev/null)" "View: a view"
+    assert_contains "sqlite_view_broken_note" "$("$VV" --list-tabs "$SQV" 2>&1 >/dev/null)" "SQLite view 'broken'"
+fi
+
 # SQLite identifier quoting: a table named a"b (embedded double quote) must be
 # read, not produce the malformed/injectable SQL `"a"b"`. Exercises the PRAGMA,
 # the SELECT * and the lazy COUNT(*) — all of which quote the table name.

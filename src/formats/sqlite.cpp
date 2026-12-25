@@ -103,7 +103,9 @@ class SqliteSource : public TabularSource {
     std::vector<arrow::Type::type>           col_types_;
     mutable int64_t                          total_rows_     = -1;  // lazy COUNT(*)
     mutable bool                             total_counted_  = false;
-    std::vector<std::string>                 sibling_tables_;  // others in same DB
+    struct Relation { std::string name; bool view; };
+    bool                                     view_ = false;
+    std::vector<Relation>                    sibling_tables_;  // others in same DB
 
     mutable BatchWindow batches_;
     mutable bool                             all_read_   = false;
@@ -112,6 +114,7 @@ class SqliteSource : public TabularSource {
 
     static constexpr int BATCH_SIZE = 4096;
     static constexpr int64_t kSampleRows = 100000;
+    int64_t                  sampled_ = 0;      // the rows the types come from
 
     // The value in column `i` of the current row cannot be held by the type
     // the first rows gave the column.
@@ -122,9 +125,9 @@ class SqliteSource : public TabularSource {
         if (v.size() > 60) v = v.substr(0, 56) + "...'";
         all_read_ = true;
         return read_status_ = arrow::Status::Invalid(
-            "SQLite table '", table_, "', row ", row, ", column '", schema_->field(i)->name(),
+            view_ ? "SQLite view '" : "SQLite table '", table_, "', row ", row, ", column '", schema_->field(i)->name(),
             "': ", v, " does not fit ", schema_->field(i)->type()->ToString(),
-            ", the type of the column's first ", kSampleRows, " rows");
+            ", the type of the column's first ", sampled_, " rows");
     }
 
     static std::shared_ptr<arrow::ArrayBuilder> make_builder(arrow::Type::type t) {
@@ -211,11 +214,14 @@ class SqliteSource : public TabularSource {
 
     static std::string build_one(const std::string& path,
                                   std::shared_ptr<sqlite3> db,
-                                  const std::string& table,
-                                  const std::vector<std::string>& siblings,
+                                  const Relation& relation,
+                                  const std::vector<Relation>& siblings,
                                   std::unique_ptr<SqliteSource>* out) {
+        const std::string& table = relation.name;
+        const std::string  what  = (relation.view ? "SQLite view '" : "SQLite table '") + table + "'";
         auto self = std::make_unique<SqliteSource>();
         self->path_  = path;
+        self->view_  = relation.view;
         self->table_ = table;
         self->db_    = db;
         self->sibling_tables_ = siblings;
@@ -223,13 +229,24 @@ class SqliteSource : public TabularSource {
         // The types the first rows hold.
         const std::string sq = "SELECT * FROM " + sqlite_quote_ident(table);
         std::vector<ValueKinds> kinds;
+        int64_t sampled = 0;
+        bool    unseen = false;            // the view has rows past the sampled ones
         {
             sqlite3_stmt* st = nullptr;
             const std::string head = sq + " LIMIT " + std::to_string(kSampleRows);
             if (sqlite3_prepare_v2(db.get(), head.c_str(), -1, &st, nullptr) != SQLITE_OK)
                 return std::string("SQLite prepare failed: ") + sqlite3_errmsg(db.get());
             kinds.resize((size_t)sqlite3_column_count(st));
-            while (sqlite3_step(st) == SQLITE_ROW)
+            // A view is a query, and may take minutes to its first row: the
+            // look at its values ends after so many steps of SQLite's machine
+            // (a count, not a time, so a file has the same types on any
+            // computer; about 0.2 s).
+            int ticks = 0;
+            if (relation.view)
+                sqlite3_progress_handler(db.get(), 1000000, [](void* n) { return (int)(++*(int*)n >= 20); }, &ticks);
+            int rc;
+            while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+                ++sampled;
                 for (size_t i = 0; i < kinds.size(); ++i)
                     switch (sqlite3_column_type(st, (int)i)) {
                         case SQLITE_INTEGER: {
@@ -243,6 +260,9 @@ class SqliteSource : public TabularSource {
                         case SQLITE_BLOB:  kinds[i].blob = true; break;
                         default: break;
                     }
+            }
+            sqlite3_progress_handler(db.get(), 0, nullptr, nullptr);
+            unseen = rc == SQLITE_INTERRUPT;
             sqlite3_finalize(st);
         }
 
@@ -262,18 +282,22 @@ class SqliteSource : public TabularSource {
             int notnull      = sqlite3_column_int(st, 3);
             if (sqlite3_column_int(st, 6) == 1) continue;     // a virtual table's hidden column
             const size_t at_col = fields.size();
-            auto at = sqlite_column_type(at_col < kinds.size() ? kinds[at_col] : ValueKinds{},
-                                         type ? type : "");
+            const ValueKinds held = at_col < kinds.size() ? kinds[at_col] : ValueKinds{};
+            auto at = sqlite_column_type(held, type ? type : "");
+            // No value seen, no type declared (an expression), rows unread:
+            // text holds whatever comes.
+            if (unseen && !held.integer && !held.real && !(type && *type)) at = held.blob ? arrow::Type::BINARY : arrow::Type::STRING;
             fields.push_back(arrow::field(name ? name : "",
                                           arrow_type_for_id(at), notnull == 0));
             self->col_types_.push_back(at);
         }
         sqlite3_finalize(st);
         if (fields.empty())
-            return "SQLite table '" + table + "' has no columns (or doesn't exist)";
+            return what + " has no columns (or doesn't exist)";
         if (fields.size() != kinds.size())
-            return "SQLite table '" + table + "': its column list does not match its rows";
+            return what + ": its column list does not match its rows";
         self->schema_ = arrow::schema(fields);
+        self->sampled_ = sampled;
 
         // Total row count is computed lazily (see total_rows()) — a COUNT(*) is
         // a full table scan, wasteful for an `-n` preview or a thumbnail that
@@ -307,23 +331,29 @@ public:
             return "Cannot open '" + path + "' as SQLite: " + err;
         }
         std::shared_ptr<sqlite3> db(raw, [](sqlite3* p){ sqlite3_close(p); });
+        // The views are the file's own code: no function or virtual table with
+        // side effects for them.
+        sqlite3_db_config(raw, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr);
 
-        // List user tables (skip the sqlite_* internal tables).
+        // The user's tables, then the views (skip the sqlite_* internal ones).
         sqlite3_stmt* lst = nullptr;
         if (sqlite3_prepare_v2(db.get(),
-                "SELECT name FROM sqlite_master "
-                "WHERE type='table' AND name NOT LIKE 'sqlite_%' "
-                "ORDER BY name", -1, &lst, nullptr) != SQLITE_OK) {
+                "SELECT name, type = 'view' FROM sqlite_master "
+                "WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' "
+                "ORDER BY type, name", -1, &lst, nullptr) != SQLITE_OK) {
             return std::string("SQLite list-tables failed: ") + sqlite3_errmsg(db.get());
         }
-        std::vector<std::string> tables;
+        std::vector<Relation> tables;
         while (sqlite3_step(lst) == SQLITE_ROW)
-            tables.emplace_back((const char*)sqlite3_column_text(lst, 0));
+            tables.push_back({(const char*)sqlite3_column_text(lst, 0), sqlite3_column_int(lst, 1) != 0});
         sqlite3_finalize(lst);
         if (tables.empty())
             return "'" + path + "': SQLite database has no user tables";
+        // A view that cannot be read (its table is gone) is passed over.
+        while (tables.size() > 1 && tables.front().view && !build_one(path, db, tables.front(), {}, out).empty())
+            tables.erase(tables.begin());
 
-        std::vector<std::string> siblings(tables.begin() + 1, tables.end());
+        std::vector<Relation> siblings(tables.begin() + 1, tables.end());
         return build_one(path, db, tables.front(), siblings, out);
     }
 
@@ -335,8 +365,8 @@ public:
             std::unique_ptr<SqliteSource> s;
             std::string err = build_one(path_, db_, t, {}, &s);
             if (!err.empty()) {
-                std::fprintf(stderr, "vv: SQLite table '%s': %s\n",
-                             t.c_str(), err.c_str());
+                std::fprintf(stderr, "vv: SQLite %s '%s': %s\n",
+                             t.view ? "view" : "table", t.name.c_str(), err.c_str());
                 continue;
             }
             out.push_back(std::move(s));
@@ -353,7 +383,9 @@ public:
         if (all_read_) return batches_.rows();
         // Otherwise run COUNT(*) once, on first ask — so a preview / thumbnail
         // that never needs the total doesn't trigger a full table scan.
-        if (!total_counted_) {
+        // A view's COUNT(*) is its whole query, often of minutes: its rows are
+        // counted as they are read.
+        if (!total_counted_ && !view_) {
             total_counted_ = true;
             std::string cq = "SELECT COUNT(*) FROM " + sqlite_quote_ident(table_);
             sqlite3_stmt* st = nullptr;
@@ -446,7 +478,7 @@ public:
         }
     }
     std::string footer() const override {
-        std::string s = "Format: SQLite  |  Table: " + table_;
+        std::string s = std::string("Format: SQLite  |  ") + (view_ ? "View: " : "Table: ") + table_;
         // total_rows() runs the lazy COUNT(*); the footer is a "real" view
         // (table / TUI) where the count is wanted, unlike a thumbnail.
         int64_t tr = total_rows();

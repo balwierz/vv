@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Unicode text). `--text` and vvg's *As text* show the lines. `.log` stays text.
 - `--describe --tsv` / `--csv` print a row per column with every digit, and
   `--describe --md` a Markdown table. The three printed the aligned table.
+- SQLite views open as tabs after the tables.
 - `Y` in the viewer (copy as a vv command) includes `-d`, `--header` and
   `--text`.
 
