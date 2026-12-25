@@ -565,7 +565,8 @@ and coming back null.
 .IP
 GFF/GTF declares nothing, so the keys are taken from the first chunk in
 first-seen order, capped at 256. A repeated key (gencode repeats \fBtag\fR)
-yields one column, from its first occurrence. Consequently a
+yields one column, its values joined with commas (\fBbasic,CCDS\fR), as GFF3
+writes them. Consequently a
 .B \-n
 preview and a full scan can legitimately report different column sets for the
 same GTF.

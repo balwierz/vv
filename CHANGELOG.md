@@ -55,6 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `--compute` reads `uint64` values above the `int64` range (they were null); a
   result that a `uint64` column takes part in and that cannot be negative is
   `uint64`. `min` and `max` give `nan` when any operand is `nan`, in any order.
+- `--expand attributes` on a GTF joins the values of a repeated key
+  (`tag "basic"; tag "CCDS"` gives `basic,CCDS`); only the first was shown.
 
 ## [1.40.0] - 2026-12-24
 

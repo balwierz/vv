@@ -6292,6 +6292,13 @@ assert_contains "md_plain_header" "$("$VV" --md "$TMP/md.tsv")" "| gene_id | v |
 assert_eq_file_inline "gt_stats_half_calls" "$("$VV" --tsv --no-header --gt-stats \
     --select n_called,n_het,n_hom_ref,n_hom_alt,n_missing,AC,AN "$TMP/half.vcf" | tr '\t' ,)" "2,1,0,1,2,4,6"
 
+# GTF: the values of a key a record repeats are joined, as GFF3 writes them.
+printf 'chr1\ts\texon\t1\t9\t.\t+\t.\tgene_id "g"; tag "basic"; tag "CCDS"; tag "MANE";\nchr1\ts\texon\t1\t9\t.\t+\t.\tgene_id "g"; tag "a";\n' > "$TMP/rep.gtf"
+assert_eq_file_inline "expand_gtf_repeated_key_joined" \
+    "$("$VV" --tsv --no-header --expand attributes --select tag "$TMP/rep.gtf" 2>&1 | paste -sd'|' -)" "basic,CCDS,MANE|a"
+assert_eq_file_inline "expand_gtf_repeated_key_filter" \
+    "$("$VV" --count --expand attributes --filter 'tag ~ CCDS' "$TMP/rep.gtf" 2>&1)" "1"
+
 # Errors: no genotypes present, and a non-variant file.
 assert_exit_code "gt_stats_sites_only_exits_1" 1 "$VV" --gt-stats "$DATA/tiny.vcf"
 assert_exit_code "gt_stats_non_vcf_exits_1"    1 "$VV" --gt-stats "$DATA/tiny.parquet"

@@ -127,6 +127,7 @@ bool parse_float_text(const std::string& s, double* out) {
 // auto-detection that worked before keeps working.
 class ExpandedSource : public ForwardingSource {
     int                             src_col_ = -1;   // the packed column
+    bool                            declared_ = false;   // keys from ##INFO, not from the cells
     std::vector<std::string>        keys_;           // appended, in order
     std::vector<arrow::Type::type>  types_;
 
@@ -144,6 +145,7 @@ class ExpandedSource : public ForwardingSource {
             slot.emplace(keys_[(size_t)ks[k]], k);
         }
         std::vector<const std::string*> val(n);          // this cell's values; null: absent
+        std::vector<std::string> joined(n);              // of a key the cell repeats
         for (const auto& chunk : packed.chunks()) {
             for (int64_t r = 0; r < chunk->length(); ++r) {
                 std::fill(val.begin(), val.end(), nullptr);
@@ -152,9 +154,18 @@ class ExpandedSource : public ForwardingSource {
                     const std::string raw = cell_to_string(*chunk, r);
                     if (raw != NULL_SYMBOL) kvs = parse_kv_list(raw);
                 }
-                for (const auto& kv : kvs)               // a repeated key: its first value
-                    if (const auto it = slot.find(kv.first); it != slot.end() && !val[it->second])
-                        val[it->second] = &kv.second;
+                for (const auto& kv : kvs) {
+                    const auto it = slot.find(kv.first);
+                    if (it == slot.end()) continue;
+                    const size_t k = it->second;
+                    if (!val[k]) {
+                        val[k] = &kv.second;
+                    } else if (!declared_) {             // GTF: tag "a"; tag "b" gives a,b (GFF3's form)
+                        if (val[k] != &joined[k]) joined[k] = *val[k];
+                        joined[k] += "," + kv.second;
+                        val[k] = &joined[k];
+                    }
+                }
                 for (size_t k = 0; k < n; ++k)
                     ARROW_RETURN_NOT_OK(append_kv(b[k].get(), types_[(size_t)ks[k]], val[k]));
             }
@@ -223,6 +234,7 @@ public:
             (col_name[0]=='I'||col_name[0]=='i') && (col_name[1]=='N'||col_name[1]=='n') &&
             (col_name[2]=='F'||col_name[2]=='f') && (col_name[3]=='O'||col_name[3]=='o');
 
+        self->declared_ = decl_applies;
         if (decl_applies) {
             for (auto& [k, ty] : decl) { self->keys_.push_back(k); self->types_.push_back(ty); }
         } else {
@@ -259,8 +271,8 @@ public:
                         const std::string raw = cell_to_string(*chunk, r);
                         if (raw == NULL_SYMBOL) continue;
                         for (auto& kv : parse_kv_list(raw)) {
-                            // parse_kv_list returns duplicates (gencode repeats
-                            // `tag=`); first occurrence wins, order is stable.
+                            // A cell may repeat a key (GTF: tag "a"; tag "b"):
+                            // one column, its values joined.
                             if (seen.insert(kv.first).second &&
                                 (int)self->keys_.size() < kMaxExpandKeys) {
                                 self->keys_.push_back(kv.first);

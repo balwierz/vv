@@ -1594,7 +1594,8 @@ $ vv gencode.gtf  --expand attributes --select feature,gene_name,gene_type
 ```
 
 Unpacks a packed `key=value` column into one column per key, so the keys
-work everywhere a column works (filter, select, sort, export). VCF keys are
+work everywhere a column works (filter, select, sort, export). A key that a GTF
+record repeats (`tag "basic"; tag "CCDS";`) gives `basic,CCDS`. VCF keys are
 typed from the `##INFO` declarations (`Number=A/R/G/.` keys such as `AD` and
 `PL` stay text: one value per allele). GFF / GTF declares nothing, so the keys
 come from the first chunk — a `-n` preview and a full scan can differ in the
