@@ -296,6 +296,9 @@ struct DecimalLiteral {
 };
 struct FilterAtom {
     int      col_idx = -1;
+    int      col2_idx = -1;       // Eq..Ge against this column's cell, not a literal
+    bool     list   = false;      // a list on either side: any of its values may match
+    bool     negate = false;      // the test is false; a null cell matches neither way
     // Eq..Ge are the ordering comparisons. The rest are string / set / null
     // predicates: Match/NotMatch take an ECMAScript regex, Contains/StartsWith/
     // EndsWith a substring, In/NotIn a set, IsNull/NotNull no literal at all.
@@ -328,7 +331,8 @@ struct FilterAtom {
     std::shared_ptr<const std::vector<arrow::Decimal256>>  set_dec;
 };
 struct FilterExpr {
-    // OR of AND clauses; row matches iff some clause's atoms all match.
+    // OR of AND clauses; row matches iff some clause's atoms all match. The
+    // parser brings parentheses and `not` into this form.
     std::vector<std::vector<FilterAtom>> groups;
 };
 

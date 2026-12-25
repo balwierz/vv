@@ -900,7 +900,6 @@ private:
     std::unique_ptr<Impl> p_;
 };
 
-std::vector<std::string> filter_split_or(const std::string& s);
 // The filter that keeps a row when both `a` and `b` do ("" keeps every row).
 std::string filter_both(const std::string& a, const std::string& b);
 

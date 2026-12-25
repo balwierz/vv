@@ -13,14 +13,16 @@
 // ── Simple value-predicate filter (--filter) ─────────────────────────────────
 //
 // Grammar:
-//   filter   := and-clause ( OR  and-clause )*
-//   clause   := atom       ( AND atom       )*
-//   atom     := IDENT OP LITERAL
+//   filter   := clause ( OR  clause )*
+//   clause   := term   ( AND term   )*
+//   term     := NOT term | ( filter ) | atom
+//   atom     := IDENT OP ( LITERAL | IDENT ) | IDENT in (…) | IDENT is null | …
 //   OP       := == | != | < | <= | > | >=
 //   LITERAL  := int | float | "double-quoted" | 'single-quoted'
 //
-// Case-insensitive AND/OR. Whitespace-separated tokens. Strings may
-// contain anything but the surrounding quote (no escapes — keep simple).
+// Case-insensitive AND / OR / NOT. Strings may contain anything but the
+// surrounding quote (no escapes). The parser returns an OR of ANDs whatever
+// the grouping (Dnf below).
 //
 // The expression is evaluated per row over a Table whose column order
 // matches the source's full schema, so atoms reference columns by their
@@ -29,6 +31,8 @@
 
 // Token for a backtick-quoted name with no closing backtick.
 static constexpr const char kFilterBadBacktick[] = "\x01`";
+// Likewise for a string literal with no closing quote.
+static constexpr const char kFilterBadQuote[] = "\x01'";
 
 // A column-name token: a bare word, or `name` with its backticks removed.
 static bool filter_is_backticked(const std::string& t) {
@@ -47,7 +51,8 @@ static std::vector<std::string> filter_tokenize(const std::string& s) {
             char q = s[i++];
             std::string lit = std::string(1, q);
             while (i < s.size() && s[i] != q) lit += s[i++];
-            if (i < s.size()) lit += s[i++];  // closing quote
+            if (i >= s.size()) { toks.push_back(kFilterBadQuote); break; }
+            lit += s[i++];                    // closing quote
             toks.push_back(lit);
             continue;
         }
@@ -112,17 +117,14 @@ std::string filter_quote_name(const std::string& name) {
     return q + "`";
 }
 
-// Split a filter expression at its top-level OR words, keeping each branch's
-// text as written (quoted strings, `names` and in-lists are not split). The
-// grammar has no grouping, so ANDing a condition into a filter means adding
-// it to every branch.
-std::vector<std::string> filter_split_or(const std::string& s) {
-    std::vector<std::string> out;
+// Whether the filter has an OR outside parentheses, quoted strings and
+// `names`: it needs parentheses before a condition is ANDed to it.
+static bool filter_has_or(const std::string& s) {
     auto boundary = [](char c) {
         return std::isspace((unsigned char)c) || c == '"' || c == '\'' || c == '`' ||
                c == '(' || c == ')';
     };
-    size_t start = 0, i = 0;
+    size_t i = 0;
     int depth = 0;
     while (i < s.size()) {
         char c = s[i];
@@ -144,20 +146,17 @@ std::vector<std::string> filter_split_or(const std::string& s) {
         if (depth == 0 && i + 2 <= s.size() && (i == 0 || boundary(s[i - 1])) &&
             std::tolower((unsigned char)s[i]) == 'o' &&
             std::tolower((unsigned char)s[i + 1]) == 'r' &&
-            (i + 2 == s.size() || boundary(s[i + 2]))) {
-            out.push_back(s.substr(start, i - start));
-            start = i + 2;
-            i += 2;
-            continue;
-        }
+            (i + 2 == s.size() || boundary(s[i + 2])))
+            return true;
         ++i;
     }
-    out.push_back(s.substr(start));
-    for (auto& b : out) {
-        while (!b.empty() && std::isspace((unsigned char)b.front())) b.erase(0, 1);
-        while (!b.empty() && std::isspace((unsigned char)b.back()))  b.pop_back();
-    }
-    return out;
+    return false;
+}
+
+std::string filter_both(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty()) return a + b;
+    const auto side = [](const std::string& f) { return filter_has_or(f) ? "(" + f + ")" : f; };
+    return side(a) + " AND " + side(b);
 }
 
 static bool filter_parse_op(const std::string& t, FilterAtom::Op* op) {
@@ -335,8 +334,22 @@ enum class FilterCol {
     Time,       // time of day, duration: the stored count
     Bool,
     Null,       // no cell has a value: any test is allowed, none matches
-    Other,      // lists, structs, maps, …: only `is null`
+    Other,      // structs, maps, lists of those, …: only `is null`
 };
+
+// A list column's values as a field of the column's name; `f` itself for
+// another type. A test of a list is a test of its values.
+static std::shared_ptr<arrow::Field> filter_element_field(const std::shared_ptr<arrow::Field>& f) {
+    switch (f->type()->id()) {
+        case arrow::Type::LIST:
+        case arrow::Type::LARGE_LIST:
+        case arrow::Type::FIXED_SIZE_LIST:
+        case arrow::Type::LIST_VIEW:
+        case arrow::Type::LARGE_LIST_VIEW: return f->type()->field(0)->WithName(f->name());
+        default:                           return f;
+    }
+}
+
 static FilterCol filter_column_kind(const arrow::Field& f) {
     const auto id = display_type(f);
     if (is_text_type(id)) return FilterCol::Text;
@@ -540,27 +553,159 @@ static void set_number(FilterAtom* a, const NumberLiteral& v) {
     a->f_lit = v.d;
 }
 
-// Parse the user's `--filter` expression. Returns true on success and
-// populates `out`. On failure, writes a human-readable reason to `err`.
-bool parse_filter_expr(const std::string& expr,
-                              const arrow::Schema& schema,
-                              FilterExpr* out, std::string* err) {
-    out->groups.clear();
-    auto toks = filter_tokenize(expr);
-    if (toks.empty()) { *err = "empty filter expression"; return false; }
-    for (const auto& t : toks)
-        if (t == kFilterBadBacktick) {
-            *err = "unterminated `name` (a column name opened with ` needs a closing `)";
+// A parsed filter: an OR of ANDs. Parentheses and `not` are worked out while
+// parsing: `not` moves inwards to the conditions (not (a and b) = not a or
+// not b), and an AND of ORs becomes the OR of their combinations.
+using Dnf = std::vector<std::vector<FilterAtom>>;
+
+namespace {
+
+class FilterParser {
+public:
+    FilterParser(const std::vector<std::string>& t, const arrow::Schema& s, std::string* e)
+        : toks(t), schema(s), err(e) {}
+
+    bool parse(Dnf* out) {
+        if (!parse_or(false, out)) return false;
+        if (i_ == toks.size()) return true;
+        *err = toks[i_] == ")" ? "a ')' without its '('" : "expected AND / OR, got '" + toks[i_] + "'";
+        return false;
+    }
+
+private:
+    const std::vector<std::string>& toks;
+    const arrow::Schema&            schema;
+    std::string*                    err;
+    size_t                          i_ = 0;
+    int                             depth_ = 0;
+
+    bool at_word(const char* w) const { return i_ < toks.size() && filter_tok_is(toks[i_], w); }
+
+    // Both, as an OR of ANDs. `l` and `r` with one clause each stay one.
+    bool combine_and(Dnf* l, Dnf r) {
+        constexpr size_t kMaxClauses = 1000;
+        if (l->size() > 1 && r.size() > 1 && l->size() * r.size() > kMaxClauses) {
+            *err = "the filter expands to more than 1000 combinations of its OR conditions "
+                   "(`col in (a, b, c)` counts as one condition)";
             return false;
         }
-    out->groups.emplace_back();
-    size_t i = 0;
-    while (i < toks.size()) {
+        Dnf out;
+        for (const auto& a : *l)
+            for (const auto& b : r) {
+                out.push_back(a);
+                out.back().insert(out.back().end(), b.begin(), b.end());
+            }
+        *l = std::move(out);
+        return true;
+    }
+
+    // `word`-separated parts, each read by `part`. Negated, an OR is an AND
+    // of the negated parts and the other way round.
+    template <typename Part>
+    bool parse_list(const char* word, bool as_or, Part part, Dnf* out) {
+        if (!part(out)) return false;
+        while (at_word(word)) {
+            if (++i_ >= toks.size()) {
+                *err = "expected a condition after '" + toks[i_ - 1] + "'";
+                return false;
+            }
+            Dnf more;
+            if (!part(&more)) return false;
+            if (as_or) for (auto& c : more) out->push_back(std::move(c));
+            else if (!combine_and(out, std::move(more))) return false;
+        }
+        return true;
+    }
+    bool parse_or(bool neg, Dnf* out) {
+        return parse_list("or", !neg, [&](Dnf* o) { return parse_and(neg, o); }, out);
+    }
+    bool parse_and(bool neg, Dnf* out) {
+        return parse_list("and", neg, [&](Dnf* o) { return parse_term(neg, o); }, out);
+    }
+
+    // `not` starts a negated term, unless it is a column that is being tested.
+    bool at_not() const {
+        if (!at_word("not")) return false;
+        if (schema.GetFieldIndex(toks[i_]) < 0 || i_ + 1 >= toks.size()) return true;
+        FilterAtom::Op op;
+        if (filter_parse_op(toks[i_ + 1], &op)) return false;
+        for (const char* w : {"is", "in", "not", "contains", "startswith", "endswith", "has", "lacks"})
+            if (filter_tok_is(toks[i_ + 1], w)) return false;
+        return true;
+    }
+
+    bool parse_term(bool neg, Dnf* out) {
+        const auto nested = [&](auto inner) {
+            if (++depth_ > 200) { *err = "the filter is nested too deeply"; return false; }
+            const std::string opener = toks[i_];
+            if (++i_ >= toks.size()) { *err = "expected a condition after '" + opener + "'"; return false; }
+            const bool ok = inner();
+            --depth_;
+            return ok;
+        };
+        if (at_not()) return nested([&] { return parse_term(!neg, out); });
+        if (toks[i_] == "(")
+            return nested([&] {
+                if (!parse_or(neg, out)) return false;
+                if (i_ < toks.size() && toks[i_] == ")") { ++i_; return true; }
+                *err = i_ < toks.size() ? "expected AND, OR or ')', got '" + toks[i_] + "'"
+                                        : std::string("a '(' without its ')'");
+                return false;
+            });
+        FilterAtom a;
+        if (!parse_atom(i_, &a, &i_)) return false;
+        if (neg) negate(&a);
+        out->clear();
+        out->emplace_back().push_back(std::move(a));
+        return true;
+    }
+
+    // The opposite test. Where one operator is the other's opposite it is
+    // used: chunks are skipped by some of them. For a list, "a value equals"
+    // and "a value differs" are no opposites.
+    static void negate(FilterAtom* a) {
+        static constexpr std::pair<FilterAtom::Op, FilterAtom::Op> kPairs[] = {
+            {FilterAtom::IsNull, FilterAtom::NotNull},    {FilterAtom::Eq, FilterAtom::Ne},
+            {FilterAtom::In, FilterAtom::NotIn},          {FilterAtom::Match, FilterAtom::NotMatch},
+            {FilterAtom::Contains, FilterAtom::NotContains}};
+        for (auto [x, y] : kPairs) {
+            if (a->op != x && a->op != y) continue;
+            if (x != FilterAtom::IsNull && (a->list || a->col2_idx >= 0)) break;
+            a->op = a->op == x ? y : x;
+            return;
+        }
+        a->negate = !a->negate;
+    }
+
+    // Make `a` compare with the column `name`, whose values must be of the
+    // same kind.
+    bool compare_with_column(const std::string& name, FilterCol kind, FilterAtom* a) {
+        a->col2_idx = schema.GetFieldIndex(name);
+        if (a->col2_idx < 0) { *err = "unknown column '" + name + "' in filter"; return false; }
+        const auto left  = filter_element_field(schema.field(a->col_idx));
+        const auto right = filter_element_field(schema.field(a->col2_idx));
+        a->list = a->list || right != schema.field(a->col2_idx);
+        a->kind = FilterAtom::K_None;
+        const FilterCol other = filter_column_kind(*right);
+        const auto number = [](FilterCol k) { return k == FilterCol::Int || k == FilterCol::Real; };
+        const auto lasts  = [](const arrow::Field& f) { return filter_value_type(f).id() == arrow::Type::DURATION; };
+        if (other != FilterCol::Other &&
+            (kind == FilterCol::Null || other == FilterCol::Null || (number(kind) && number(other)) ||
+             (kind == other && (kind != FilterCol::Time || lasts(*left) == lasts(*right)))))
+            return true;
+        *err = "columns " + filter_quote_name(schema.field(a->col_idx)->name()) + " (" +
+               type_label(*schema.field(a->col_idx)->type()) + ") and " + filter_quote_name(name) + " (" +
+               type_label(*schema.field(a->col2_idx)->type()) + ") do not compare";
+        return false;
+    }
+
+    // One condition, at token `i`; `*next_out` is the token after it.
+    bool parse_atom(size_t i, FilterAtom* out, size_t* next_out) {
         if (i + 2 > toks.size()) {
             *err = "expected '<column> <op> <value>' near token '" + toks[i] + "'";
             return false;
         }
-        FilterAtom a;
+            FilterAtom a;
         const std::string col = filter_column_name(toks[i]);
         a.col_idx = schema.GetFieldIndex(col);
         if (a.col_idx < 0) {
@@ -581,23 +726,25 @@ bool parse_filter_expr(const std::string& expr,
         // genuinely named `in`, `is` or `contains` stays filterable.
         const std::string& opt = toks[i + 1];
         size_t next = 0;                       // index just past this atom
-        const arrow::Field& field = *schema.field(a.col_idx);
+        const std::shared_ptr<arrow::Field> element = filter_element_field(schema.field(a.col_idx));
+        const arrow::Field& field = *element;          // of a list: its values
         const FilterCol kind = filter_column_kind(field);
-
+        a.list = element != schema.field(a.col_idx);
+    
         // An operator the column's type has no answer for is an error; it
         // used to match no row.
         auto text_only = [&] {
             if (kind == FilterCol::Text || kind == FilterCol::Null) return true;
-            *err = "'" + opt + "' tests text; column '" + col + "' is " + type_label(*field.type());
+            *err = "'" + opt + "' tests text; column '" + col + "' is " + type_label(*schema.field(a.col_idx)->type());
             return false;
         };
         auto comparable = [&] {
             if (kind != FilterCol::Other) return true;
-            *err = "column '" + col + "' is " + type_label(*field.type()) +
+            *err = "column '" + col + "' is " + type_label(*schema.field(a.col_idx)->type()) +
                    ": only 'is null' and 'is not null' test it";
             return false;
         };
-
+    
         auto need_literal = [&](size_t at, std::string* dst) {
             if (at >= toks.size()) {
                 *err = "expected a value after '" + opt + "'";
@@ -611,14 +758,14 @@ bool parse_filter_expr(const std::string& expr,
             *dst = filter_unquote(toks[at]);
             return true;
         };
-
+    
         if (filter_tok_is(opt, "has") || filter_tok_is(opt, "lacks")) {
             // has / lacks NAME[,NAME…] — bits of an integer column (SAM FLAG):
             // has = every listed bit set, lacks = none set. A member is a
             // flag name or a number (4, 0x904).
             a.op = filter_tok_is(opt, "has") ? FilterAtom::Has : FilterAtom::Lacks;
             a.kind = FilterAtom::K_Int;
-            if (!is_integer_type(schema.field(a.col_idx)->type()->id())) {
+            if (!is_integer_type(field.type()->id())) {
                 *err = "'" + opt + "' tests bits of an integer column; '" + col +
                        "' is " + type_label(*schema.field(a.col_idx)->type());
                 return false;
@@ -722,11 +869,11 @@ bool parse_filter_expr(const std::string& expr,
                 return false;
             }
             const std::string& lit = toks[i+2];
-            if (filter_is_backticked(lit)) {
-                *err = lit + " names a column; a value is a number or a quoted string";
-                return false;
-            }
             if (a.op == FilterAtom::Match || a.op == FilterAtom::NotMatch) {
+                if (filter_is_backticked(lit)) {
+                    *err = lit + " names a column; '" + opt + "' takes a quoted pattern";
+                    return false;
+                }
                 if (!text_only()) return false;
                 // The pattern is always text, never a number.
                 a.kind  = FilterAtom::K_String;
@@ -741,6 +888,20 @@ bool parse_filter_expr(const std::string& expr,
                 const bool quoted = lit.size() >= 2 && (lit.front() == '"' || lit.front() == '\'') &&
                                     lit.front() == lit.back();
                 const std::string value = filter_unquote(lit);
+                // The other side: a column when it is in backticks, or a bare
+                // word that is no value of this column but names another one.
+                bool is_column = filter_is_backticked(lit);
+                if (!is_column && !quoted && kind != FilterCol::Null && schema.GetFieldIndex(lit) >= 0) {
+                    NumberLiteral probe;
+                    is_column = kind == FilterCol::Text ? !parse_number(lit, &probe)
+                                                        : !filter_value(lit, false, field, &probe).empty();
+                }
+                if (is_column) {
+                    if (!compare_with_column(filter_column_name(lit), kind, &a)) return false;
+                    *next_out = i + 3;
+                    *out = std::move(a);
+                    return true;
+                }
                 if (kind == FilterCol::Text && !quoted) {
                     // A bare number against text (`CHROM == 1` against "1"):
                     // == / != compare the text written; an ordering would
@@ -781,23 +942,33 @@ bool parse_filter_expr(const std::string& expr,
                    "startswith endswith in 'is null' has lacks), got '" + opt + "'";
             return false;
         }
-
-        out->groups.back().push_back(std::move(a));
-        i = next;
-        if (i >= toks.size()) break;
-        const bool and_ = filter_eq_ci(toks[i], "and");
-        if (and_ || filter_eq_ci(toks[i], "or")) {
-            if (++i >= toks.size()) {
-                *err = "expected a condition after '" + toks[i - 1] + "'";
-                return false;
-            }
-            if (!and_) out->groups.emplace_back();
-            continue;
-        }
-        *err = "expected AND / OR, got '" + toks[i] + "'";
-        return false;
+        *next_out = next;
+        *out = std::move(a);
+        return true;
     }
-    return true;
+};
+
+}  // namespace
+
+// Parse the user's `--filter` expression. Returns true on success and
+// populates `out`. On failure, writes a human-readable reason to `err`.
+bool parse_filter_expr(const std::string& expr,
+                              const arrow::Schema& schema,
+                              FilterExpr* out, std::string* err) {
+    out->groups.clear();
+    const auto toks = filter_tokenize(expr);
+    if (toks.empty()) { *err = "empty filter expression"; return false; }
+    for (const auto& t : toks) {
+        if (t == kFilterBadBacktick) {
+            *err = "unterminated `name` (a column name opened with ` needs a closing `)";
+            return false;
+        }
+        if (t == kFilterBadQuote) {
+            *err = "unterminated string (a value opened with a quote needs a closing one)";
+            return false;
+        }
+    }
+    return FilterParser(toks, schema, err).parse(&out->groups);
 }
 
 // Walk a ChunkedArray to the array holding `row`, returning it plus the
@@ -940,13 +1111,12 @@ bool value_as_view(const arrow::Array& ch, int64_t r, std::string_view* out) {
     }
 }
 
-// Translate `a.col_idx` (a schema-level source-column index) into the
+// Translate `col` (a schema-level source-column index) into the
 // position of that column inside the projected `tbl` passed to the
 // filter. Returns -1 if absent (treated as "no match").
-static int filter_col_in_table(const FilterAtom& a,
-                                const std::vector<int>& read_indices) {
+static int filter_col_in_table(int col, const std::vector<int>& read_indices) {
     for (size_t k = 0; k < read_indices.size(); ++k)
-        if (read_indices[k] == a.col_idx) return (int)k;
+        if (read_indices[k] == col) return (int)k;
     return -1;
 }
 
@@ -1017,10 +1187,9 @@ static bool op_holds(FilterAtom::Op op, int c) {
     }
 }
 
-// Atom `a` on row `r` of array `ch` (one chunk of the column). `re`: the
-// compiled pattern of a Match / NotMatch atom.
-static bool eval_cell(const FilterAtom& a, const arrow::Array& ch, int64_t r,
-                      const TextRegex* re) {
+// Atom `a` on the single value at row `r` of array `ch`, `negate` aside.
+static bool eval_value(const FilterAtom& a, const arrow::Array& ch, int64_t r,
+                       const TextRegex* re) {
     // Null predicates come first: every other branch treats a null as "no
     // match", which is right for them and wrong here.
     if (a.op == FilterAtom::IsNull)  return  ch.IsNull(r);
@@ -1097,6 +1266,130 @@ static bool eval_cell(const FilterAtom& a, const arrow::Array& ch, int64_t r,
     return a.op == FilterAtom::Ne && array_value_as_double(ch, r, &d);
 }
 
+// The values of cell `r` of `ch` as [*first, *first + *n) of *values: a
+// list's, or the cell itself. None for a null list.
+static void cell_values(const arrow::Array& ch, int64_t r, const arrow::Array** values,
+                        int64_t* first, int64_t* n) {
+    const auto of = [&](const auto& l) {
+        *values = l.values().get();
+        *first  = l.value_offset(r);
+        *n      = l.IsNull(r) ? 0 : l.value_length(r);
+    };
+    switch (ch.type_id()) {
+        case arrow::Type::LIST:            return of(static_cast<const arrow::ListArray&>(ch));
+        case arrow::Type::LARGE_LIST:      return of(static_cast<const arrow::LargeListArray&>(ch));
+        case arrow::Type::FIXED_SIZE_LIST: return of(static_cast<const arrow::FixedSizeListArray&>(ch));
+        case arrow::Type::LIST_VIEW:       return of(static_cast<const arrow::ListViewArray&>(ch));
+        case arrow::Type::LARGE_LIST_VIEW: return of(static_cast<const arrow::LargeListViewArray&>(ch));
+        default: *values = &ch; *first = r; *n = 1;
+    }
+}
+
+// Nanoseconds in one count of a date, time, timestamp or duration type; 0 for
+// another type.
+static int64_t temporal_unit_ns(const arrow::DataType& t) {
+    const auto unit = [](arrow::TimeUnit::type u) -> int64_t {
+        return u == arrow::TimeUnit::SECOND ? 1000000000 : u == arrow::TimeUnit::MILLI ? 1000000
+             : u == arrow::TimeUnit::MICRO  ? 1000 : 1;
+    };
+    switch (t.id()) {
+        case arrow::Type::DATE32:    return 86400000000000;
+        case arrow::Type::DATE64:    return 1000000;
+        case arrow::Type::TIME32:
+        case arrow::Type::TIME64:    return unit(static_cast<const arrow::TimeType&>(t).unit());
+        case arrow::Type::TIMESTAMP: return unit(static_cast<const arrow::TimestampType&>(t).unit());
+        case arrow::Type::DURATION:  return unit(static_cast<const arrow::DurationType&>(t).unit());
+        default:                     return 0;
+    }
+}
+
+// How two single values of the same kind compare: -1, 0 or 1; 2 when one is
+// NaN, 3 when one is null. Integers and decimals compare exactly, with each
+// other and with floats; dates and times whatever their units.
+static int compare_values(const arrow::Array& xa, int64_t xr, const arrow::Array& ya, int64_t yr) {
+    const arrow::Array *x, *y;
+    int64_t i, j;
+    if (!resolve_dict_cell(xa, xr, &x, &i) || !resolve_dict_cell(ya, yr, &y, &j)) return 3;
+    const auto sign = [](const auto& l, const auto& r) { return l < r ? -1 : r < l ? 1 : 0; };
+    std::string_view s, t;
+    if (value_as_view(*x, i, &s)) return value_as_view(*y, j, &t) ? sign(s, t) : 3;
+    int64_t a, b;
+    const bool xi = array_value_as_int64(*x, i, &a), yi = array_value_as_int64(*y, j, &b);
+    if (xi && yi) {
+        const int64_t xu = temporal_unit_ns(*x->type()), yu = temporal_unit_ns(*y->type());
+        if (xu == yu) return sign(a, b);
+        return sign((__int128)a * xu, (__int128)b * yu);
+    }
+    const auto past_int64 = [](const arrow::Array& v, int64_t r, uint64_t* u) {
+        if (v.type_id() != arrow::Type::UINT64) return false;
+        *u = static_cast<const arrow::UInt64Array&>(v).Value(r);
+        return true;
+    };
+    uint64_t u = 0, w = 0;
+    const bool xp = !xi && past_int64(*x, i, &u), yp = !yi && past_int64(*y, j, &w);
+    if (xp && yp) return sign(u, w);
+    if (xp && yi) return 1;
+    if (xi && yp) return -1;
+    // Decimals and integers, at the larger scale.
+    arrow::Decimal256 dx, dy;
+    int sx = 0, sy = 0;
+    const bool xd = decimal_scale(*x->type(), &sx) && decimal_cell(*x, i, &dx);
+    const bool yd = decimal_scale(*y->type(), &sy) && decimal_cell(*y, j, &dy);
+    if ((xd || xi || xp) && (yd || yi || yp)) {
+        if (!xd) dx = xi ? arrow::Decimal256(a) : arrow::Decimal256(u);
+        if (!yd) dy = yi ? arrow::Decimal256(b) : arrow::Decimal256(w);
+        if (sx == sy) return sign(dx, dy);
+        auto scaled = sx < sy ? dx.Rescale(sx, sy) : dy.Rescale(sy, sx);
+        if (scaled.ok()) return sx < sy ? sign(*scaled, dy) : sign(dx, *scaled);
+        // Too large at that scale, so of the larger magnitude.
+        const bool x_larger = sx < sy;
+        const bool negative = (x_larger ? dx : dy).IsNegative();
+        return x_larger == negative ? -1 : 1;
+    }
+    double d, e;
+    if (!array_value_as_double(*x, i, &d) || !array_value_as_double(*y, j, &e)) return 3;
+    if (std::isnan(d) || std::isnan(e)) return 2;
+    if (xi) return compare_int_double(a, e);
+    if (xp) return compare_int_double(u, e);
+    if (yi) return -compare_int_double(b, d);
+    if (yp) return -compare_int_double(w, d);
+    return sign(d, e);
+}
+
+// Atom `a` on row `r` of array `ch` (one chunk of the column). `re`: the
+// compiled pattern of a Match / NotMatch atom. `ch2`, `r2`: the cell of a
+// column it is compared with. A list matches when one of its values does, and
+// a negated test when none does; a cell without any value matches neither.
+static bool eval_cell(const FilterAtom& a, const arrow::Array& ch, int64_t r,
+                      const TextRegex* re, const arrow::Array* ch2 = nullptr, int64_t r2 = 0) {
+    if (!a.list && !a.negate && a.col2_idx < 0) return eval_value(a, ch, r, re);
+    if (a.op == FilterAtom::IsNull)  return  ch.IsNull(r);
+    if (a.op == FilterAtom::NotNull) return !ch.IsNull(r);
+    const arrow::Array* v; int64_t first, n;
+    cell_values(ch, r, &v, &first, &n);
+    bool some = false;                          // a value (a pair of them) was there to test
+    if (a.col2_idx >= 0) {
+        if (!ch2) return false;
+        const arrow::Array* v2; int64_t first2, n2;
+        cell_values(*ch2, r2, &v2, &first2, &n2);
+        for (int64_t k = 0; k < n; ++k)
+            for (int64_t k2 = 0; k2 < n2; ++k2) {
+                const int c = compare_values(*v, first + k, *v2, first2 + k2);
+                if (c == 3) continue;
+                some = true;
+                if (c == 2 ? a.op == FilterAtom::Ne : op_holds(a.op, c)) return !a.negate;
+            }
+    } else {
+        for (int64_t k = first; k < first + n; ++k) {
+            const arrow::Array* cell; int64_t at;
+            if (!resolve_dict_cell(*v, k, &cell, &at)) continue;
+            some = true;
+            if (eval_value(a, *cell, at, re)) return !a.negate;
+        }
+    }
+    return a.negate && some;
+}
+
 static const TextRegex* regex_of(const FilterAtom& a) {
     return a.op == FilterAtom::Match || a.op == FilterAtom::NotMatch
         ? filter_regex_for(a.s_lit) : nullptr;
@@ -1150,6 +1443,7 @@ bool atom_excludes(const FilterAtom& a, const arrow::Field& field, const ChunkBo
     if (a.op == FilterAtom::IsNull) return b.null_count == 0;
     if (a.op == FilterAtom::NotNull)
         return b.num_rows >= 0 && b.null_count == b.num_rows;
+    if (a.list || a.negate || a.col2_idx >= 0) return false;
     const bool ordering = a.op == FilterAtom::Eq || a.op == FilterAtom::Lt ||
                           a.op == FilterAtom::Le || a.op == FilterAtom::Gt ||
                           a.op == FilterAtom::Ge || a.op == FilterAtom::In;
@@ -1247,21 +1541,25 @@ bool chunk_may_match(TabularSource& src, int chunk, const FilterExpr& fx) {
 
 bool eval_atom(const arrow::Table& tbl, int64_t row, const FilterAtom& a,
                 const std::vector<int>& read_indices) {
-    int tcol = filter_col_in_table(a, read_indices);
+    int tcol = filter_col_in_table(a.col_idx, read_indices);
     if (tcol < 0) return false;
     int64_t off = 0;
     const arrow::Array* ch = locate_cell(tbl, tcol, row, &off);
     if (!ch) return false;
-    return eval_cell(a, *ch, off, regex_of(a));
+    int64_t off2 = 0;
+    const int tcol2 = a.col2_idx < 0 ? -1 : filter_col_in_table(a.col2_idx, read_indices);
+    return eval_cell(a, *ch, off, regex_of(a),
+                     tcol2 < 0 ? nullptr : locate_cell(tbl, tcol2, row, &off2), off2);
 }
 
 namespace {
 
-// An atom bound to its column in one table: the column's position and the
-// compiled pattern of a Match / NotMatch atom.
+// An atom bound to its columns in one table: their positions (tcol2: of the
+// column it is compared with, or -1) and the compiled pattern of a Match /
+// NotMatch atom.
 struct BoundAtom {
     const FilterAtom* a;
-    int tcol;
+    int tcol, tcol2;
     const TextRegex* re;
 };
 
@@ -1271,8 +1569,9 @@ std::vector<std::vector<BoundAtom>> bind_filter(const arrow::Table& tbl, const F
     for (const auto& clause : expr.groups) {
         groups.emplace_back();
         for (const auto& a : clause) {
-            const int tcol = filter_col_in_table(a, read_indices);
-            groups.back().push_back({&a, tcol, regex_of(a)});
+            const int tcol = filter_col_in_table(a.col_idx, read_indices);
+            const int tcol2 = a.col2_idx < 0 ? -1 : filter_col_in_table(a.col2_idx, read_indices);
+            groups.back().push_back({&a, tcol, tcol2, regex_of(a)});
         }
     }
     return groups;
@@ -1292,7 +1591,8 @@ void for_each_match(const arrow::Table& tbl, const FilterExpr& expr,
     while (rdr.ReadNext(&batch).ok() && batch) {
         for (const auto& g : groups)
             for (const auto& b : g)
-                if (b.tcol >= 0) cols[(size_t)b.tcol] = batch->column(b.tcol);
+                for (int c : {b.tcol, b.tcol2})
+                    if (c >= 0) cols[(size_t)c] = batch->column(c);
         const int64_t n = batch->num_rows();
         for (int64_t r = 0; r < n; ++r) {
             bool any = false;
@@ -1300,7 +1600,8 @@ void for_each_match(const arrow::Table& tbl, const FilterExpr& expr,
                 bool all = true;
                 for (const auto& b : g) {
                     if (b.tcol < 0 ||
-                        !eval_cell(*b.a, *cols[(size_t)b.tcol], r, b.re)) {
+                        !eval_cell(*b.a, *cols[(size_t)b.tcol], r, b.re,
+                                   b.tcol2 < 0 ? nullptr : cols[(size_t)b.tcol2].get(), r)) {
                         all = false;
                         break;
                     }
@@ -1492,7 +1793,11 @@ int64_t count_filter_matches(const arrow::Table& tbl, const FilterExpr& expr,
 std::vector<int> union_with_filter(
  const std::vector<int>& base, const FilterExpr& expr) {
     std::set<int> s(base.begin(), base.end());
-    for (auto& g : expr.groups) for (auto& a : g) s.insert(a.col_idx);
+    for (auto& g : expr.groups)
+        for (auto& a : g) {
+            s.insert(a.col_idx);
+            if (a.col2_idx >= 0) s.insert(a.col2_idx);
+        }
     return std::vector<int>(s.begin(), s.end());
 }
 
@@ -1507,12 +1812,7 @@ std::vector<int64_t> filter_rows(TabularSource& src, const FilterExpr& expr,
     auto cancelled = [&] { return cancel && cancel->load(); };
     std::vector<int64_t> keep;
     const int nf = src.schema()->num_fields();
-    std::vector<int> all;
-    for (const auto& g : expr.groups)
-        for (const auto& a : g)
-            if (a.col_idx >= 0 && a.col_idx < nf) all.push_back(a.col_idx);
-    std::sort(all.begin(), all.end());
-    all.erase(std::unique(all.begin(), all.end()), all.end());
+    std::vector<int> all = union_with_filter({}, expr);
     if (all.empty() && nf > 0) all.push_back(0);   // still walk the rows
     src.set_retain_all(true);            // re-reads every chunk after draining
     while (true) {                       // drain streaming sources
@@ -1609,14 +1909,6 @@ std::string apply_region_modifiers(Config& cfg) {
     return "";
 }
 
-std::string filter_both(const std::string& a, const std::string& b) {
-    if (a.empty() || b.empty()) return a + b;
-    std::string out;
-    for (const auto& l : filter_split_or(a))
-        for (const auto& r : filter_split_or(b)) out += (out.empty() ? "" : " OR ") + l + " AND " + r;
-    return out;
-}
-
 bool narrow_filter_to_value(const std::string& current, const arrow::Schema& schema,
                             int col, const ValueCount& v, std::string* out,
                             std::string* why) {
@@ -1671,34 +1963,12 @@ bool narrow_filter_by_values(const std::string& current, const arrow::Schema& sc
     }
     if (has_null) atoms.push_back(ident + (exclude ? " is not null" : " is null"));
 
-    FilterExpr before;
-    const bool had = !current.empty();
-    if (had && !parse_filter_expr(current, schema, &before, why)) return false;
-    std::vector<std::string> branches = had ? filter_split_or(current) : std::vector<std::string>{""};
-    auto both = [](const std::string& l, const std::string& r) {
-        return l.empty() ? r : l + " AND " + r;
-    };
-    std::string expr;
-    for (const auto& branch : branches) {
-        if (exclude) {
-            std::string b = branch;
-            for (const auto& a : atoms) b = both(b, a);
-            expr += (expr.empty() ? "" : " OR ") + b;
-        } else {
-            for (const auto& a : atoms) expr += (expr.empty() ? "" : " OR ") + both(branch, a);
-        }
-    }
+    std::string added;
+    for (const auto& a : atoms) added += (added.empty() ? "" : exclude ? " AND " : " OR ") + a;
     FilterExpr fx;
+    if (!current.empty() && !parse_filter_expr(current, schema, &fx, why)) return false;
+    const std::string expr = filter_both(current, added);
     if (!parse_filter_expr(expr, schema, &fx, why)) return false;
-    // Each OR branch must have gained exactly the new conditions.
-    const size_t before_groups = had ? before.groups.size() : 1;
-    const size_t per_branch = exclude ? 1 : atoms.size();
-    bool shape_ok = fx.groups.size() == before_groups * per_branch;
-    for (size_t g = 0; shape_ok && g < fx.groups.size(); ++g) {
-        const size_t base = had ? before.groups[g / per_branch].size() : 0;
-        shape_ok = fx.groups[g].size() == base + (exclude ? atoms.size() : 1);
-    }
-    if (!shape_ok) { *why = "could not combine with the current filter"; return false; }
     *out = expr;
     return true;
 }

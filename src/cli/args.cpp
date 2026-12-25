@@ -222,8 +222,10 @@ static void print_usage(const char* prog) {
         "                      e.g. --select 'chr*,!*_pct'  (quote it — the\n"
         "                      shell would otherwise expand * itself)\n"
         "  --filter <expr>     keep rows matching: <col> <op> <value>, joined by\n"
-        "                      AND / OR. Operators:\n"
-        "                        == != < <= > >=   compare\n"
+        "                      AND / OR, with NOT and ( ). Repeat --filter for\n"
+        "                      several that must all hold. Operators:\n"
+        "                        == != < <= > >=   compare with a value or another\n"
+        "                                          column (end > start)\n"
         "                        ~  !~             regex (ECMAScript), unanchored\n"
         "                        contains startswith endswith\n"
         "                        in (a, b, c)      set membership; `not in` too\n"
@@ -238,6 +240,7 @@ static void print_usage(const char* prog) {
         "                        day > \"2024-01-01\", ts < \"2024-06-15 12:30Z\"\n"
         "                      a boolean column takes true / false; a float32\n"
         "                      column compares at float32 precision\n"
+        "                      a list column matches when any of its values does\n"
         "                      a column name with spaces or symbols goes in\n"
         "                      backticks: `Sample ID` == \"S1\"  (`` for a `)\n"
         "                      e.g. --filter 'Score > 0.5'\n"
@@ -821,7 +824,7 @@ Config parse_args(int argc, char** argv) {
         } else if (!std::strcmp(argv[i], "--sample") && i + 1 < argc) {
             cfg.sample_n = (int)number_arg("--sample", argv[i + 1], 0); ++i;
         } else if (!std::strcmp(argv[i], "--filter") && i + 1 < argc) {
-            cfg.filter_expr = argv[++i];
+            cfg.filter_expr = filter_both(cfg.filter_expr, argv[++i]);   // several: all must hold
         } else if ((!std::strcmp(argv[i], "--select") ||
                     !std::strcmp(argv[i], "--cols")) && i + 1 < argc) {
             cfg.select_cols = argv[++i];

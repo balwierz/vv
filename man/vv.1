@@ -593,10 +593,13 @@ typed; \fB\-\-types CSQ.AF:string\fR chooses another type.
 .TP
 .BI \-\-filter " expr"
 Keep only rows matching \fIexpr\fR. Grammar:
-\fB<column> <op> <value>\fR joined by \fBAND\fR / \fBOR\fR. Operators:
+\fB<column> <op> <value>\fR joined by \fBAND\fR / \fBOR\fR, negated by
+\fBNOT\fR and grouped by parentheses. Several \fB\-\-filter\fR options must
+all hold. Operators:
 .RS
 .IP \(bu 2
-\fB==\fR, \fB!=\fR, \fB<\fR, \fB<=\fR, \fB>\fR, \fB>=\fR \(en compare;
+\fB==\fR, \fB!=\fR, \fB<\fR, \fB<=\fR, \fB>\fR, \fB>=\fR \(en compare with a
+value or with another column of the same kind (\fBend > start\fR);
 .IP \(bu 2
 \fB~\fR, \fB!~\fR \(en ECMAScript regular expression, unanchored (use
 \fB^\fR / \fB$\fR to anchor). A malformed pattern is a parse error, not a
@@ -622,6 +625,9 @@ column: every listed bit set / none set. Members are numbers (\fB4\fR,
 is \fBsamtools view \-F 0x504\fR. An unknown name is an error.
 .RE
 .IP
+A null cell matches neither a condition nor its \fBNOT\fR. A test of a list
+column holds when any of its values matches (\fBAF > 0.05\fR on
+\fB[0.01, 0.2]\fR), as in bcftools, and \fBnot AF > 0.05\fR when none does.
 The word operators are operators only in operator position, so a column
 genuinely named \fBin\fR, \fBis\fR or \fBcontains\fR stays filterable.
 A column name that is not a bare word \(en it has a space or operator
@@ -644,7 +650,7 @@ written (\fBCHROM == 1\fR), and an ordering needs quotes
 and other quoted text is an error. Integers compare exactly over the int64
 and uint64 ranges. A test the column's type has no answer for is an error: a
 text operator on a column that is not text, anything but \fBis null\fR on a
-list, struct or map, a value or \fBin\fR member that is not wholly a number
+struct, a map or a list of those, a value or \fBin\fR member that is not wholly a number
 or a date. Example:
 \fB\-\-filter 'Chromosome == "chr1" AND Score > 0.5'\fR. Evaluated
 per row after the source's own pruning (tabix region, LociSSD
@@ -1225,8 +1231,8 @@ status bar. Any key dismisses the popup.
 Value counts of the column under the cursor over the rows the live
 filter keeps, most frequent first, with each value's share. j / k,
 PgUp / PgDn and g / G move; Enter narrows the filter to the value under
-the cursor (\fBcol == value\fR, or \fBis null\fR), added to every OR
-branch of the current filter; Esc, q or F closes. A list, struct, map,
+the cursor (\fBcol == value\fR, or \fBis null\fR), added to the current
+filter; Esc, q or F closes. A list, struct, map,
 binary or extension column is counted but not filtered. Past 200,000
 distinct values, rows holding a new value are counted only in the total.
 .TP

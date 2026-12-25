@@ -1656,8 +1656,7 @@ class DelimitedSource : public TabularSource {
             FilterExpr fx;
             std::string err;
             if (!parse_filter_expr(need.filter, typed, &fx, &err)) return {};
-            for (const auto& g : fx.groups)
-                for (const auto& a : g) keep.insert(a.col_idx);
+            for (int c : union_with_filter({}, fx)) keep.insert(c);
         }
         if (keep.empty() && need.any_one) keep.insert(0);
         if (keep.empty() || (int)keep.size() == typed.num_fields()) return {};

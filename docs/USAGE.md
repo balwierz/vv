@@ -62,7 +62,7 @@ tables that would need horizontal scrolling.
 | `-w W` / `-c N` | maximum cell width (default 32; an AnnData / Loom summary tab shows its cells whole unless `-w` is given) / maximum columns |
 | `--no-index` | no row-index column |
 | `--select COLS` | columns by name, glob, range or type class |
-| `--filter EXPR` | row predicate (`<col> <op> <value>`, `AND` / `OR`) |
+| `--filter EXPR` | row predicate (`<col> <op> <value>`, `AND` / `OR` / `NOT`, parentheses) |
 | `--sort COL[:desc]` | order the rows (repeat for more keys) |
 | `-r REGION` / `--coords UCSC\|NCBI` | range query / its coordinate convention |
 | `--tab NAME` | a sheet, table or component of a multi-table file |
@@ -267,8 +267,8 @@ column always stays visible.
 
 **`&` (live filter).** Opens a `&<expression>` input bar at the bottom
 of the screen. The grammar is the same as the `--filter` CLI flag —
-`<col> <op> <literal>` joined with `AND` / `OR`, ops
-`== != < <= > >=`, string literals quoted with `'` or `"`. Examples:
+`<col> <op> <value>` joined with `AND` / `OR`, `NOT`, parentheses, text
+quoted with `'` or `"`. Examples:
 
 ```
 & Score > 0.5
@@ -529,7 +529,14 @@ before vv sees it.
 Value-predicate filter. Grammar:
 
 ```
-<column> <op> <literal>  joined by AND / OR
+<column> <op> <value>    joined by AND / OR, negated by NOT, grouped by ( )
+<column> <op> <column>
+```
+
+```sh
+$ vv variants.vcf --filter 'QUAL > 30 and (FILTER == "PASS" or FILTER is null)'
+$ vv genes.csv    --filter 'not (type in ("exon", "CDS") or name startswith "ENS")'
+$ vv calls.csv    --filter 'end > start and `ref count` >= alt_count'
 ```
 
 | Operator | Meaning |
@@ -553,12 +560,24 @@ Value-predicate filter. Grammar:
   ordering compares text and needs quotes (`CHROM > "1"`). Against a number
   column a quoted number is the number (`POS == "100"`), and other quoted
   text is an error.
+* `NOT` binds closest, then `AND`, then `OR`. A null cell matches neither a
+  condition nor its `NOT`: `not Score > 0.5` leaves out the rows without a
+  score, as `Score <= 0.5` does.
+* Several `--filter` options must all hold.
+* `== != < <= > >=` also take another column: a bare word that is no value of
+  the first column but names one, or a name in backticks. Both must hold
+  numbers, both text, both dates / timestamps, … (integers, decimals and
+  floats compare by value, dates and timestamps across units).
+* A test of a **list** column holds when any of its values matches, as in
+  bcftools: `AF > 0.05` on `[0.01, 0.2]`, `AD == 0`. So `AC != 1` means "some
+  value differs from 1", and `not AC == 1` "no value is 1". A list without a
+  value (null, empty, only nulls) matches neither.
 * A column name with spaces or operator characters goes in backticks:
   `` `Sample ID` == "S1" ``, `` `End)` > 100 ``.
 * `AND` / `OR` case-insensitive. One with no condition after it is an error.
 * A test the column's type has no answer for is an error, not an empty
   result: `~`, `contains`, `startswith` and `endswith` on a column that is
-  not text, anything but `is null` on a list, struct or map, a value that is
+  not text, anything but `is null` on a struct, a map or a list of those, a value that is
   not wholly a number (`1.5abc`, `0x10`) or a date, and such a member of
   `in (…)`. In `in @file` such lines are skipped (a header line, say) unless
   no line fits the column.

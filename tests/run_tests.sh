@@ -3939,6 +3939,26 @@ assert_eq_file_inline "filter_col_named_in"       "$(fcount 'in == 5'          "
 assert_eq_file_inline "filter_col_named_in_cmp"   "$(fcount 'in > 6'           "$KW")" "1"
 assert_eq_file_inline "filter_col_named_is"       "$(fcount 'is contains "x"'  "$KW")" "1"
 assert_eq_file_inline "filter_col_named_contains" "$(fcount 'contains == "y"'  "$KW")" "1"
+# NOT, parentheses, columns against columns, several --filter options, list
+# columns (any value matches; NOT: none does) and null cells, which match
+# neither way. tests/oracle_check.py compares random ones with Python.
+FL2="$TMP/logic.ndjson"
+printf '%s\n' '{"id":1,"a":1,"b":2,"s":"x","t":"x","l":[1,5]}' '{"id":2,"a":3,"b":2.5,"s":"x","t":"y","l":[2]}' \
+    '{"id":3,"a":null,"b":1,"s":"y","t":"y","l":[]}' '{"id":4,"a":4,"b":4,"s":"z","t":null,"l":null}' > "$FL2"
+for lc in 'a > b|2 ' 'a >= b or s == t|1 2 3 4 ' 'not a > b|1 4 ' 'not (a > b or s == "z")|1 ' \
+          '(a == 1 or a == 3) and s == t|1 ' 'a == 1 or a == 3 and s == t|1 ' 's != `t`|2 ' \
+          'NOT NOT id < 3|1 2 ' 'l > 4|1 ' 'l != 2|1 ' 'not l == 2|1 ' 'l in (2, 9)|2 ' 'not (l is null)|1 2 3 ' \
+          'l == a|1 ' '((id > 1)) and not (id in (2, 3))|4 '; do
+    le=${lc%|*}; lw=${lc##*|}
+    assert_eq_file_inline "filter_logic: $le" "$("$VV" --tsv --no-header --select id --filter "$le" "$FL2" 2>&1 | tr '\n' ' ')" "$lw"
+done
+assert_eq_file_inline "filter_repeated" \
+    "$("$VV" --count --filter 'id == 1 or id == 2' --filter 'a > 2 or id == 4' "$FL2")" "1"
+assert_contains "filter_paren_open" "$("$VV" --count --filter '(id == 1' "$FL2" 2>&1)" "a '(' without its ')'"
+assert_contains "filter_paren_close" "$("$VV" --count --filter 'id == 1)' "$FL2" 2>&1)" "a ')' without its '('"
+assert_contains "filter_columns_of_two_kinds" "$("$VV" --count --filter 'id == s' "$FL2" 2>&1)" "do not compare"
+assert_contains "filter_quote_unterminated" "$("$VV" --count --filter 's == "x' "$FL2" 2>&1)" "unterminated string"
+
 rm -f "$KW"
 
 # Malformed expressions are parse errors with a specific message — never a
@@ -6265,7 +6285,7 @@ for bc in '`Sample ID` == "S2"|S2 ' '`End)` > 10 and `Sample ID` != "S3"|S2 ' \
 done
 assert_exit_code "filter_backtick_unterminated" 1 "$VV" --count --filter '`Sample ID == "S2"' "$BT"
 assert_contains "filter_backtick_value_position" \
-    "$("$VV" --count --filter 'v == `Sample ID`' "$BT" 2>&1)" "names a column"
+    "$("$VV" --count --filter 'v == `Sample ID`' "$BT" 2>&1)" "(double) and \`Sample ID\` (string) do not compare"
 assert_contains "filter_backtick_hint" \
     "$("$VV" --count --filter 'Sample ID == "S2"' "$BT" 2>&1)" "write \`Sample ID\`"
 
@@ -6934,7 +6954,7 @@ if [ -x "$FC" ]; then
     assert_eq_file_inline "narrow_keep_set" "$("$FC" --narrow "$NP" Chr keep "Score > 0.5" chr1 chr2)" \
         'Score > 0.5 AND Chr in ("chr1", "chr2")'
     assert_eq_file_inline "narrow_keep_null_or" "$("$FC" --narrow "$NP" Chr keep "Score > 0.5 OR Start < 300" chr1 '\N')" \
-        'Score > 0.5 AND Chr == "chr1" OR Score > 0.5 AND Chr is null OR Start < 300 AND Chr == "chr1" OR Start < 300 AND Chr is null'
+        '(Score > 0.5 OR Start < 300) AND (Chr == "chr1" OR Chr is null)'
     assert_eq_file_inline "narrow_drop_set_null" "$("$FC" --narrow "$NP" Chr drop "" chr1 chr2 '\N')" \
         'Chr not in ("chr1", "chr2") AND Chr is not null'
     assert_eq_file_inline "narrow_number" "$("$FC" --narrow "$NP" Start keep "" 100)" 'Start == 100'

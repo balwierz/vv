@@ -79,7 +79,7 @@ VIEWS = [
     ("two sorts, sorted again", TWO, keys("l") + keys("s"), ["--sort", "k", *TWO]),
     ("distinct, two filters", ["--distinct", "--select", "g,k", "--filter", "k < 2 or k > 3"],
      keys('&g != "g1"\r'),
-     ["--distinct", "--select", "g,k", "--filter", 'k < 2 AND g != "g1" OR k > 3 AND g != "g1"']),
+     ["--distinct", "--select", "g,k", "--filter", '(k < 2 OR k > 3) AND g != "g1"']),
 ]
 CHECKS = [("%s, :w" % v[0], w_check, v[1:]) for v in VIEWS] + [("%s, Y" % v[0], y_check, v[1:]) for v in VIEWS] + [
     ("--tail and a filter, :w", w_check, (["--tail", "8"], keys("&v > 35\r"), ["--filter", "v > 35"])),

@@ -200,6 +200,97 @@ def filters_as_python(rng):
 
 
 @case(needs=("pyarrow",))
+def nested_filters_as_python(rng):
+    """AND, OR, NOT and parentheses at random over plain, list, decimal and
+    date columns, values and other columns: SQL's three-valued logic, where a
+    null matches neither a condition nor its `not`."""
+    import datetime
+    import decimal
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    n = 1500
+    maybe = lambda v: None if rng.random() < 0.08 else v
+    day = lambda: datetime.date(2024, 1, 1) + datetime.timedelta(days=rng.randint(0, 40))
+    ints = lambda: [maybe(rng.randint(-5, 5)) for _ in range(rng.randint(0, 3))]
+    t = pa.table({
+        "i": pa.array([maybe(rng.randint(-5, 5)) for _ in range(n)], pa.int32()),
+        "u": pa.array([maybe(rng.choice([0, 1, 3, 2**63, 2**64 - 1])) for _ in range(n)], pa.uint64()),
+        "f": pa.array([maybe(rng.choice([0.5, 1.0, -3.0, 2.25, float("nan")])) for _ in range(n)], pa.float64()),
+        "s": pa.array([maybe(rng.choice(["a", "b", "", "or", ") and ("])) for _ in range(n)]),
+        "My s": pa.array([maybe(rng.choice(["a", "b", "c"])) for _ in range(n)]).dictionary_encode(),
+        "d2": pa.array([maybe(decimal.Decimal(rng.randint(-20, 20)) / 4) for _ in range(n)], pa.decimal128(9, 2)),
+        "d4": pa.array([maybe(decimal.Decimal(rng.randint(-20, 20)) / 8) for _ in range(n)], pa.decimal128(20, 4)),
+        "day": pa.array([maybe(day()) for _ in range(n)], pa.date32()),
+        "ts": pa.array([maybe(datetime.datetime.combine(day(), datetime.time())) for _ in range(n)], pa.timestamp("us")),
+        "li": pa.array([maybe(ints()) for _ in range(n)], pa.list_(pa.int64())),
+        "lf": pa.array([maybe([None if v is None else v / 2 for v in ints()]) for _ in range(n)], pa.large_list(pa.float32())),
+        "row": pa.array(range(n), pa.int64()),
+    })
+    pq.write_table(t, path("n.parquet"), row_group_size=200)
+    ok("--arrow", path("n.arrow"), path("n.parquet"))
+    rows = t.to_pylist()
+    for r in rows:
+        r["day"] = r["day"] and datetime.datetime.combine(r["day"], datetime.time())
+        for c in ("d2", "d4"):                         # quarters and eighths: exact
+            r[c] = None if r[c] is None else float(r[c])
+    kinds = [["i", "u", "f", "d2", "d4", "li", "lf"], ["s", "My s"], ["day", "ts"]]
+    name = lambda c: "`%s`" % c if " " in c else c
+    values = lambda r, c: [v for v in (r[c] if isinstance(r[c], list) else [r[c]]) if v is not None]
+
+    def atom():
+        cols = rng.choice(kinds)
+        c, what = rng.choice(cols), rng.random()
+        if what < 0.1:
+            null = rng.random() < 0.5
+            return "%s is %snull" % (name(c), "" if null else "not "), lambda r: (r[c] is None) == null
+        if what < 0.45:
+            other, op = rng.choice(cols), rng.choice(list(OPS))
+            def pairs(r):
+                hits = [OPS[op](a, b) for a in values(r, c) for b in values(r, other)]
+                return any(hits) if hits else None
+            return "%s %s %s" % (name(c), op, name(other)), pairs
+        def pick():
+            while True:
+                v = values(rng.choice(rows), c)
+                if v and v[0] == v[0]:
+                    return v[0]
+        text = lambda v: '"%s"' % v if isinstance(v, (str, datetime.datetime)) else str(v)
+        if what < 0.6:
+            members, no = [pick() for _ in range(3)], rng.random() < 0.5
+            def member(r):
+                hits = [(v in members) != no for v in values(r, c)]
+                return any(hits) if hits else None
+            return "%s %sin (%s)" % (name(c), "not " if no else "", ", ".join(map(text, members))), member
+        op, lit = rng.choice(list(OPS)), pick()
+        def one(r):
+            hits = [OPS[op](v, lit) for v in values(r, c)]
+            return any(hits) if hits else None
+        return "%s %s %s" % (name(c), op, text(lit)), one
+
+    def tree(depth):
+        what = rng.random()
+        if depth == 0 or what < 0.25:
+            return atom()
+        if what < 0.45:
+            x, f = tree(depth - 1)
+            return "not (%s)" % x, lambda r: None if f(r) is None else not f(r)
+        word = "and" if what < 0.72 else "or"
+        parts = [tree(depth - 1) for _ in range(rng.randint(2, 3))]
+        def joined(r):
+            got = [f(r) for _, f in parts]
+            if (word == "or") in got:                  # one decides
+                return word == "or"
+            return None if None in got else word == "and"
+        return (" %s " % rng.choice([word, word.upper()])).join("(%s)" % x for x, _ in parts), joined
+
+    for _ in range(120):
+        expr, f = tree(rng.randint(1, 3))
+        want = [str(r["row"]) for r in rows if f(r) is True]
+        file = path(rng.choice(["n.parquet", "n.arrow"]))
+        same(ok("--tsv", "--no-header", "--select", "row", "--filter", expr, file).split(), want, expr)
+
+
+@case(needs=("pyarrow",))
 def filters_exact_numbers(rng):
     """Integers past 2^53 and past int64, float16 / float32, subnormals, and a
     fraction against an integer column compare exactly, with and without
@@ -264,13 +355,17 @@ def filters_refuse_what_cannot_match(rng):
             'd > "2024-01-01"': 1, "d in (2024-05-01)": 1, "d > 19700": 1,  "b == true": 1, "b in (false, true)": 2,
             "l is not null": 2, "none is null": 2, "none > 5": 0, 'none contains "x"': 0, "f < 1": 1,
             'bin == "chr1"': 1, 'bin startswith "chr"': 1, "t > 1": 1, "i in @" + path("ids.txt"): 1,
-            "i == 1 OR s ~ chr": 2, "f > 1e-400": 2}
+            "i == 1 OR s ~ chr": 2, "f > 1e-400": 2,
+            "l == 1": 1, "l in (1, 2)": 2, "i > f": 1, "f < `i` and not (i == 1)": 1, "s == s": 2, "none == i": 0}
     for e, n in good.items():
         assert ok("--count", "--filter", e, path("r.parquet")).strip() == str(n), e
     bad = ["i == 1x", "i > 2024-01-01", "i == 0x10", "f > 1.5abc", "f > 1.2.3", "f == nan", "i == 1 OR",
            "i == 1 AND", 'i contains "1"', 'f ~ "1"', "d > 2024.5", 'd > "2024"', 'd > "yesterday"', "b == 1", "b > maybe",
-           "l == 1", 'st == "x"', "l in (1)", 'l contains "x"', "i in (1, two)", "d in (x)", "b in (1)",
-           "s == chr1", "s > 5", 't > "noon"', "f > 1e400"]
+           "l == x", 'st == "x"', "l in (y)", 'l contains "x"', "i in (1, two)", "d in (x)", "b in (1)",
+           "s == chr1", "s > 5", 't > "noon"', "f > 1e400",
+           "s == i", "d == t", "st == st", "i == `no`", "(i == 1", "i == 1)", "not", "()", "i == 1 and not", 's == "chr1',
+           "(" * 5000 + "i == 1" + ")" * 5000,
+           " and ".join("(i == %d or f > %d)" % (k, k) for k in range(12))]
     for e in bad:
         rc, out, err = run("--count", "--filter", e, path("r.parquet"))
         assert rc == 1 and not out and "--filter" in err, "%s: exit %d %r %r" % (e, rc, out, err)

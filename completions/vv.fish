@@ -154,7 +154,7 @@ complete -c vv -c vh -s f -l fasta -r -F   -d 'reference FASTA (.fai): --pileup 
 complete -c vv -c vh -l index -r -F         -d 'the BAM / CRAM / BCF index when it is not beside the file'
 complete -c vv -c vh -l select -x -a '(__vv_columns_csv)' -d 'Project columns: names, globs, N-M ranges, @types, !exclusions'
 complete -c vv -c vh -l cols -x -a '(__vv_columns_csv)' -d 'Alias of --select'
-complete -c vv -c vh -l filter -x -a '(__vv_columns)' -d 'Row predicate: <col> <op> <value> [AND/OR ...]'
+complete -c vv -c vh -l filter -x -a '(__vv_columns)' -d 'Row predicate: <col> <op> <value> [AND/OR/NOT ...]'
 complete -c vv -c vh -l schema             -d 'Print schema + metadata and exit'
 complete -c vv -c vh -l tab -x -a '(__vv_tabs)' -d 'View a named component tab (AnnData obs/var/X, sheet)'
 complete -c vv -c vh -l describe           -d 'Per-column statistics incl. std and percentiles (add --json/--ndjson for machine-readable)'

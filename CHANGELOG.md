@@ -6,7 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `--filter` (and `&`, vvg's Filter box) takes parentheses and `not`, and
+  compares two columns: `QUAL > 30 and not (end < start or FILTER == "q10")`.
+  Several `--filter` options must all hold; the last one used to win.
+- A filter on a list column holds when any of its values matches, as in
+  bcftools: `AF > 0.05`, `AD == 0`. It was refused.
+
 ### Changed
+- A filter with an unclosed quote is an error.
 - `--filter` patterns (`~`, `!~`) run with RE2: a search of GENCODE's
   attributes, 2.2 M rows, takes 0.6 s instead of 14 s, and one of a 300 kb
   sequence 0.01 s instead of minutes. The language is unchanged: lookahead,
