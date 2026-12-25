@@ -61,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   qualities, as samtools does; `--decode-pileup` counts the `#` that
   `samtools mpileup --reverse-del` writes for a deletion on the reverse strand.
 - `--pileup` works on a SAM file; it was ignored.
+- `--contigs` finds BAM, CRAM, SAM, VCF and BCF by content, whatever the name.
 
 ## [1.40.0] - 2026-12-24
 

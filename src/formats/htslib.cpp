@@ -2165,12 +2165,19 @@ void header_details(const std::string& path, FileDetails& d) {
 }
 
 std::string read_genomic_header(const std::string& path, const std::string& reference,
-                                GenomicHeader* out) {
+                                GenomicHeader* out, bool by_content) {
     *out = GenomicHeader{};
     bool is_aln = fends_ci(path, ".bam") || fends_ci(path, ".cram") ||
                   fends_ci(path, ".sam") || fends_ci(path, ".sam.gz");
     bool is_var = fends_ci(path, ".vcf")   || fends_ci(path, ".vcf.gz") ||
                   fends_ci(path, ".bcf");
+    if (!is_aln && !is_var && by_content)
+        if (htsFile* fp = hts_open(path.c_str(), "r")) {
+            const auto f = hts_get_format(fp)->format;
+            is_aln = f == bam || f == cram || f == sam;
+            is_var = f == vcf || f == bcf;
+            hts_close(fp);
+        }
     if (!is_aln && !is_var)
         return "'" + path + "': --contigs applies to BAM/CRAM/SAM and VCF/BCF "
                "(the reference sequences named in the header)";

@@ -6308,6 +6308,13 @@ assert_eq_file_inline "decode_pileup_reverse_deletion" \
     "$("$VV" --tsv --no-header --decode-pileup --select A,del_placeholder,mean_qual "$TMP/revdel.mpileup" 2>&1)" \
     "$(printf '2\t2\t35')"
 
+# --contigs by content.
+cp "$DATA/tiny.bam" "$TMP/reads_no_ext"
+assert_eq_file_inline "contigs_by_content" \
+    "$("$VV" --contigs --tsv --no-header --select name,length "$TMP/reads_no_ext" 2>&1)" \
+    "$("$VV" --contigs --tsv --no-header --select name,length "$DATA/tiny.bam" 2>&1)"
+assert_contains "contigs_not_genomic" "$("$VV" --contigs "$TMP/mix.paf" 2>&1)" "--contigs applies to"
+
 # Errors: no genotypes present, and a non-variant file.
 assert_exit_code "gt_stats_sites_only_exits_1" 1 "$VV" --gt-stats "$DATA/tiny.vcf"
 assert_exit_code "gt_stats_non_vcf_exits_1"    1 "$VV" --gt-stats "$DATA/tiny.parquet"

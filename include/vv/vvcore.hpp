@@ -925,7 +925,7 @@ struct GenomicHeader {
 // (may be empty). Returns "" on success or a human-readable error, including
 // for files that are not BAM / CRAM / SAM / VCF / BCF.
 std::string read_genomic_header(const std::string& path, const std::string& reference,
-                                GenomicHeader* out);
+                                GenomicHeader* out, bool by_content = false);
 
 // The header summary as ordered (label, value) pairs, omitting what the header
 // does not state: "Reference sequences", "Assembly", "Sorted", "Read groups",
