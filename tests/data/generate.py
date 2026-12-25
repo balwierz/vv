@@ -2933,6 +2933,19 @@ if bb_tool and bw_tool:
         ')\n')
     subprocess.run([bb_tool, "-type=bed6+3", "-as=" + str(bb_as),
                     str(bb_bed), str(sizes), str(HERE / "tiny.bb")], check=True)
+    # tiny.color.bb: a UCSC BED9 declaration (`uint reserved` holds the colour
+    # as "255,0,0") with a float and a double field; the second row's values
+    # are below the smallest float / double.
+    cbed, cas = HERE / "_color.bed", HERE / "_color.as"
+    cbed.write_text("chr1\t10\t20\ta\t5\t+\t10\t20\t255,0,0\t0.5\t0.1\n"
+                    "chr1\t50\t60\tb\t6\t-\t50\t60\t0,0,255\t1e-50\t1e-400\n"
+                    "chr1\t70\t80\tc\t7\t.\t70\t80\t0\tinf\tnan\n")
+    cas.write_text('table color\n"BED9 + 2"\n(\nstring chrom; "c"\nuint chromStart; "s"\nuint chromEnd; "e"\n'
+                   'string name; "n"\nuint score; "s"\nchar[1] strand; "s"\nuint thickStart; "t"\n'
+                   'uint thickEnd; "t"\nuint reserved; "colour"\nfloat pValue; "p"\ndouble qValue; "q"\n)\n')
+    subprocess.run([bb_tool, "-tab", "-type=bed9+2", "-as=" + str(cas),
+                    str(cbed), str(sizes), str(HERE / "tiny.color.bb")], check=True)
+    cbed.unlink(); cas.unlink()
     # bigWig from a bedGraph.
     bg = HERE / "_signal.bedGraph"
     bg.write_text(

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 - `--diff --key` on tables with categorical (dictionary) columns could crash:
   several threads built a column's dictionary at the same time.
+- bigBed: a `float` or `double` value below the smallest one the type holds
+  (a p-value of `1e-50`) crashed vv; it reads as 0. The colour of a BED9 file,
+  declared `uint reserved`, is text: `255,0,0` was shown as `255`. A number
+  that does not fit its declared type is null.
 
 ## [1.40.0] - 2026-12-24
 

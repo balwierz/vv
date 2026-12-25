@@ -998,6 +998,13 @@ PY
         "$(VV_BIG_BLOCKS=1 "$VV" --tsv "$BW_BIG" | md5sum)" "$("$VV" --tsv "$BW_BIG" | md5sum)"
 fi
 # The same records whatever the number of blocks per iterator step.
+# A value below the smallest float is 0 (it used to crash), and UCSC's
+# `uint reserved` colour is text.
+if [ -f "$DATA/tiny.color.bb" ]; then
+    assert_eq_file_inline "bigbed_underflow_and_colour" \
+        "$("$VV" --tsv --no-header --select reserved,pValue,qValue "$DATA/tiny.color.bb" | tr '\t\n' '|;')" \
+        "255,0,0|0.5|0.1;0,0,255|0|0;0|inf|nan;"
+fi
 for F in tiny.bw tiny.bb; do
     [ -f "$DATA/$F" ] || continue
     for R in "" "-r chr1:300-1100"; do

@@ -101,8 +101,7 @@ parse_vcf_info_headers(const std::vector<std::string>& preamble) {
     }
     return out;
 }
-// A VCF Float: a number, or inf / infinity / nan in any case.
-static bool vcf_float(const std::string& s, double* out) {
+bool parse_float_text(const std::string& s, double* out) {
     NumberLiteral v;
     if (parse_number(s, &v)) { *out = v.as_double(); return true; }
     std::string t;
@@ -175,7 +174,7 @@ class ExpandedSource : public ForwardingSource {
             }
             case arrow::Type::DOUBLE: {
                 double d;
-                if (!val || !vcf_float(*val, &d)) return b->AppendNull();
+                if (!val || !parse_float_text(*val, &d)) return b->AppendNull();
                 return static_cast<arrow::DoubleBuilder*>(b)->Append(d);
             }
             default:                     // a flag-like key without a value is ""

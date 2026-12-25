@@ -385,6 +385,10 @@ struct NumberLiteral {
     double as_double() const { return kind == Int ? (double)i : kind == UInt ? (double)u : d; }
 };
 bool parse_number(std::string_view s, NumberLiteral* out);
+// A floating-point field of a text format (VCF Float, bigBed float / double):
+// a number, or inf / infinity / nan in any case. Below the smallest
+// subnormal it is 0.
+bool parse_float_text(const std::string& s, double* out);
 double half_to_double(uint16_t h);
 double round_to_half(double v);
 // Strings and binary of every layout: the types value_as_view reads.

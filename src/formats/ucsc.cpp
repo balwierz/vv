@@ -98,22 +98,32 @@ class BigSource : public TabularSource {
         auto append_typed = [&](arrow::ArrayBuilder* b,
                                 arrow::Type::type t,
                                 const std::string& tok) -> arrow::Status {
-            auto bad = [&]() -> arrow::Status { return static_cast<arrow::StringBuilder*>(b)->AppendNull(); };
-            try {
-                switch (t) {
-                    case arrow::Type::INT8:   return static_cast<arrow::Int8Builder*>(b)->Append((int8_t)std::stoi(tok));
-                    case arrow::Type::UINT8:  return static_cast<arrow::UInt8Builder*>(b)->Append((uint8_t)std::stoul(tok));
-                    case arrow::Type::INT16:  return static_cast<arrow::Int16Builder*>(b)->Append((int16_t)std::stoi(tok));
-                    case arrow::Type::UINT16: return static_cast<arrow::UInt16Builder*>(b)->Append((uint16_t)std::stoul(tok));
-                    case arrow::Type::INT32:  return static_cast<arrow::Int32Builder*>(b)->Append((int32_t)std::stol(tok));
-                    case arrow::Type::UINT32: return static_cast<arrow::UInt32Builder*>(b)->Append((uint32_t)std::stoul(tok));
-                    case arrow::Type::INT64:  return static_cast<arrow::Int64Builder*>(b)->Append((int64_t)std::stoll(tok));
-                    case arrow::Type::FLOAT:  return static_cast<arrow::FloatBuilder*>(b)->Append(std::stof(tok));
-                    case arrow::Type::DOUBLE: return static_cast<arrow::DoubleBuilder*>(b)->Append(std::stod(tok));
-                    case arrow::Type::STRING:
-                    default:                  return static_cast<arrow::StringBuilder*>(b)->Append(tok);
+            // A token that is not a number of the declared type and range is null.
+            NumberLiteral v;
+            auto put = [&]<typename T, typename B>(B* nb, T) -> arrow::Status {
+                if (parse_number(tok, &v)) {
+                    if (v.kind == NumberLiteral::Int && std::in_range<T>(v.i)) return nb->Append((T)v.i);
+                    if (v.kind == NumberLiteral::UInt && std::in_range<T>(v.u)) return nb->Append((T)v.u);
                 }
-            } catch (...) { return bad(); }
+                return nb->AppendNull();
+            };
+            switch (t) {
+                case arrow::Type::INT8:   return put(static_cast<arrow::Int8Builder*>(b), int8_t{});
+                case arrow::Type::UINT8:  return put(static_cast<arrow::UInt8Builder*>(b), uint8_t{});
+                case arrow::Type::INT16:  return put(static_cast<arrow::Int16Builder*>(b), int16_t{});
+                case arrow::Type::UINT16: return put(static_cast<arrow::UInt16Builder*>(b), uint16_t{});
+                case arrow::Type::INT32:  return put(static_cast<arrow::Int32Builder*>(b), int32_t{});
+                case arrow::Type::UINT32: return put(static_cast<arrow::UInt32Builder*>(b), uint32_t{});
+                case arrow::Type::INT64:  return put(static_cast<arrow::Int64Builder*>(b), int64_t{});
+                case arrow::Type::FLOAT:
+                case arrow::Type::DOUBLE: {
+                    double d;
+                    if (!parse_float_text(tok, &d)) return b->AppendNull();
+                    return t == arrow::Type::FLOAT ? static_cast<arrow::FloatBuilder*>(b)->Append((float)d)
+                                                   : static_cast<arrow::DoubleBuilder*>(b)->Append(d);
+                }
+                default:                  return static_cast<arrow::StringBuilder*>(b)->Append(tok);
+            }
         };
 
         while (count < BATCH_SIZE) {
@@ -276,6 +286,10 @@ public:
             // — we already added them above.
             int skip = std::min<int>((int)all_fields.size(), 3);
             for (int i = skip; i < (int)all_fields.size(); ++i) {
+                // The colour of BED9 and wider: declared `uint reserved` by
+                // UCSC's autoSql, stored as "255,0,0" or as one number.
+                if (i == 8 && (all_fields[i].name == "reserved" || all_fields[i].name == "itemRgb"))
+                    all_fields[i].arrow_type = arrow::utf8();
                 fields.push_back(arrow::field(
                     all_fields[i].name, all_fields[i].arrow_type));
                 self->autosql_.push_back(all_fields[i]);
