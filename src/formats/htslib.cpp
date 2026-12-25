@@ -38,6 +38,23 @@ static BamTagKind bam_tag_kind_from_code(char c) {
 static bool bam_tag_is_int_code(char c) {
     return c=='c'||c=='C'||c=='s'||c=='S'||c=='i'||c=='I';
 }
+// The column that holds a tag stored as `a` in one record and as `b` in
+// another: integers and floats together are doubles.
+static BamTagKind wider_tag_kind(BamTagKind a, BamTagKind b) {
+    if (a == b) return a;
+    return a == BamTagKind::Str || b == BamTagKind::Str ? BamTagKind::Str : BamTagKind::Double;
+}
+// The double that prints as `f` does (0.1, not 0.10000000149011612).
+static double double_of_float(float f) {
+    if (!std::isfinite(f)) return f;
+    char b[32];
+    for (int digits = 6; digits <= 9; ++digits) {
+        std::snprintf(b, sizeof(b), "%.*g", digits, (double)f);
+        if (std::strtof(b, nullptr) == f) return std::strtod(b, nullptr);
+    }
+    return f;
+}
+static bool float_holds(int64_t v) { return (int64_t)(float)v == v; }
 
 // Render one aux value as text — for a string tag column, and for any tag whose
 // type doesn't match the column kind resolved at open().
@@ -146,6 +163,7 @@ class BamSource : public TabularSource {
     mutable arrow::Status                 read_status_;      // sticky stream error
 
     static constexpr int BATCH_SIZE = 32768;
+    static constexpr int kTagScan = 4096;   // records a tag's type is taken from
 
     static constexpr const char NT16[] = "=ACMGRSVTWYHKDBN";
 
@@ -258,41 +276,45 @@ class BamSource : public TabularSource {
             }
 
             // Aux tags (--tags): one typed column each, null where the read has
-            // no such tag (or its stored type doesn't fit the resolved column).
+            // no such tag. A value the column's type cannot hold is an error.
             for (size_t k = 0; k < tag_names_.size(); ++k) {
                 const uint8_t* aux = bam_aux_get(rec_, tag_names_[k].c_str());
                 arrow::ArrayBuilder* bld = tag_b[k].get();
                 if (!aux) { ARROW_RETURN_NOT_OK(bld->AppendNull()); continue; }
                 char t = (char)*aux;
+                bool fits = true;
                 switch (tag_kinds_[k]) {
                     case BamTagKind::Int:
-                        if (bam_tag_is_int_code(t))
+                        if ((fits = bam_tag_is_int_code(t)))
                             ARROW_RETURN_NOT_OK(static_cast<arrow::Int64Builder*>(bld)
                                                     ->Append(bam_aux2i(aux)));
-                        else ARROW_RETURN_NOT_OK(bld->AppendNull());
                         break;
                     case BamTagKind::Float:
-                        if (t == 'f' || t == 'd')
+                        if (t == 'f')
                             ARROW_RETURN_NOT_OK(static_cast<arrow::FloatBuilder*>(bld)
                                                     ->Append((float)bam_aux2f(aux)));
-                        else if (bam_tag_is_int_code(t))
+                        else if ((fits = bam_tag_is_int_code(t) && float_holds(bam_aux2i(aux))))
                             ARROW_RETURN_NOT_OK(static_cast<arrow::FloatBuilder*>(bld)
                                                     ->Append((float)bam_aux2i(aux)));
-                        else ARROW_RETURN_NOT_OK(bld->AppendNull());
                         break;
                     case BamTagKind::Double:
                         if (t == 'f' || t == 'd')
                             ARROW_RETURN_NOT_OK(static_cast<arrow::DoubleBuilder*>(bld)
-                                                    ->Append(bam_aux2f(aux)));
-                        else if (bam_tag_is_int_code(t))
+                                                    ->Append(t == 'f' ? double_of_float((float)bam_aux2f(aux))
+                                                                      : bam_aux2f(aux)));
+                        else if ((fits = bam_tag_is_int_code(t)))
                             ARROW_RETURN_NOT_OK(static_cast<arrow::DoubleBuilder*>(bld)
                                                     ->Append((double)bam_aux2i(aux)));
-                        else ARROW_RETURN_NOT_OK(bld->AppendNull());
                         break;
                     case BamTagKind::Str:
                         ARROW_RETURN_NOT_OK(static_cast<arrow::StringBuilder*>(bld)
                                                 ->Append(bam_aux_to_string(aux)));
                         break;
+                }
+                if (!fits) {
+                    all_read_ = true;
+                    if (read_status_.ok()) read_status_ = tag_misfit(k, aux);
+                    return read_status_;
                 }
             }
 
@@ -341,8 +363,7 @@ class BamSource : public TabularSource {
             const std::vector<std::string>& tags) {
         std::vector<BamTagKind> kinds(tags.size(), BamTagKind::Str);
         std::vector<bool>       found(tags.size(), false);
-        int remaining = (int)tags.size();
-        if (remaining == 0) return kinds;
+        if (tags.empty()) return kinds;
 
         htsFile* fp = hts_open(path.c_str(), "r");
         if (!fp) return kinds;
@@ -352,22 +373,49 @@ class BamSource : public TabularSource {
         if (!h) { hts_close(fp); return kinds; }
         bam1_t* b = bam_init1();
 
-        const int kScan = 4096;
-        for (int r = 0; r < kScan && remaining > 0; ++r) {
+        for (int r = 0; r < kTagScan; ++r) {
             if (sam_read1(fp, h, b) < 0) break;
             for (size_t k = 0; k < tags.size(); ++k) {
-                if (found[k]) continue;
+                if (found[k] && kinds[k] == BamTagKind::Str) continue;
                 const uint8_t* aux = bam_aux_get(b, tags[k].c_str());
                 if (!aux) continue;
-                kinds[k] = bam_tag_kind_from_code((char)*aux);
+                const BamTagKind kind = bam_tag_kind_from_code((char)*aux);
+                kinds[k] = found[k] ? wider_tag_kind(kinds[k], kind) : kind;
                 found[k] = true;
-                --remaining;
             }
         }
         bam_destroy1(b);
         sam_hdr_destroy(h);
         hts_close(fp);
         return kinds;
+    }
+
+    // --types: a tag column's type instead of the scanned one.
+    std::string take_tag_types(const std::vector<std::pair<std::string, std::string>>& types) {
+        for (const auto& [name, type] : types) {
+            bool known = name == "*";
+            for (size_t k = 0; k < tag_names_.size(); ++k)
+                if (name == "*" || name == tag_names_[k]) {
+                    tag_kinds_[k] = type == "int"   ? BamTagKind::Int
+                                  : type == "float" ? BamTagKind::Double : BamTagKind::Str;
+                    known = true;
+                }
+            if (!known) return "--types: '" + name + "' is not one of the --tags columns; the others have fixed types";
+        }
+        return "";
+    }
+
+    // The read whose tag its column cannot hold, with the --types that reads it
+    // (parse_widen_hint).
+    arrow::Status tag_misfit(size_t k, const uint8_t* aux) const {
+        const char t = (char)*aux;
+        const BamTagKind kind = tag_kinds_[k];
+        const char* type = kind == BamTagKind::Int ? "int64" : kind == BamTagKind::Float ? "float32" : "float64";
+        return arrow::Status::Invalid(
+            "read ", bam_get_qname(rec_), ": column '", tag_names_[k], "' holds '", bam_aux_to_string(aux),
+            "', which is not ", type, "; the tag types come from the first ", kTagScan,
+            " records, and --types ", tag_names_[k], ":",
+            t == 'f' || t == 'd' || bam_tag_is_int_code(t) ? "float" : "string", " reads it");
     }
 
 public:
@@ -466,6 +514,7 @@ public:
             self->tag_names_ = parse_bam_tag_list(cfg.bam_tags, &terr);
             if (!terr.empty()) return "'" + path + "': " + terr;
             self->tag_kinds_ = scan_tag_types(path, cfg, self->tag_names_);
+            if (auto e = self->take_tag_types(cfg.col_types); !e.empty()) return e;
             for (size_t k = 0; k < self->tag_names_.size(); ++k) {
                 std::shared_ptr<arrow::DataType> dt =
                     self->tag_kinds_[k] == BamTagKind::Int    ? arrow::int64()
@@ -503,6 +552,7 @@ public:
         return "";
     }
 
+    bool has_tags() const { return !tag_names_.empty(); }
     std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
     int64_t total_rows() const override { return all_read_ ? batches_.rows() : -1; }
     int     num_chunks() const override { return batches_.size(); }
@@ -571,13 +621,31 @@ static Config with_reference(const std::string& path, const Config& cfg);
 static std::string missing_reference_error(const std::string& path, const Config& cfg);
 
 std::string open_bam_source(const std::string& path, const Config& cfg_in, std::unique_ptr<TabularSource>* out) {
-    const Config cfg = with_reference(path, cfg_in);
+    Config cfg = with_reference(path, cfg_in);
     std::unique_ptr<BamSource> s;
     std::string e = BamSource::open(path, cfg, &s);
+    // A tag of the first batch that its column, typed from fewer records, cannot
+    // hold: open again with the wider type (int to float to text at most).
+    for (size_t k = 0; k < cfg_in.bam_tags.size() && !e.empty(); ++k) {
+        std::string col, type;
+        if (!parse_widen_hint(e, &col, &type)) break;
+        const auto& given = cfg_in.col_types;
+        if (std::any_of(given.begin(), given.end(), [&](const auto& t) { return t.first == col || t.first == "*"; }))
+            break;
+        cfg.col_types.emplace_back(col, type);
+        s.reset();
+        e = BamSource::open(path, cfg, &s);
+    }
     if (!e.empty() && e.rfind("Error reading", 0) == 0)
         if (std::string m = missing_reference_error(path, cfg); !m.empty()) e = m;
     if (e.empty()) *out = std::move(s);
     return e;
+}
+
+// The input took --types: they are its --tags columns' (BamSource::open).
+bool bam_took_types(const TabularSource& src) {
+    const auto* b = dynamic_cast<const BamSource*>(&src);
+    return b && b->has_tags();
 }
 
 // ── BAM/CRAM pileup source (`vv x.bam --pileup`) ─────────────────────────────
@@ -2523,7 +2591,7 @@ std::string build_contigs(const Config& cfg,
 
     const std::string& path = cfg.path;
     GenomicHeader gh;
-    if (auto err = read_genomic_header(path, cfg.pileup_ref, &gh); !err.empty())
+    if (auto err = read_genomic_header(path, cfg.pileup_ref, &gh, true); !err.empty())
         return err;
     const std::vector<std::string>& names   = gh.contig_names;
     const std::vector<int64_t>&     lengths = gh.contig_lengths;

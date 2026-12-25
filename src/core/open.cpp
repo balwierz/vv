@@ -1302,11 +1302,11 @@ std::string open_source_dispatch(const std::string& path, const Config& cfg,
     }
     // --types sets CSV / TSV column types; any other input would ignore it.
     // A directory's parts are checked as each opens.
-    if (err.empty() && *out && !cfg.col_types.empty() && !delimited_took_types(**out)) {
+    if (err.empty() && *out && !cfg.col_types.empty() && !delimited_took_types(**out) && !bam_took_types(**out)) {
         std::error_code ec;
         if (!std::filesystem::is_directory(path, ec)) {
             out->reset();
-            return "--types sets CSV / TSV column types; this input is not read as "
+            return "--types sets CSV / TSV column types, or those of a BAM's --tags; this input is not read as "
                    "CSV / TSV (BED, VCF, GFF, SAM and the other text formats have "
                    "fixed columns)";
         }

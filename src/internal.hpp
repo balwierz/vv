@@ -1243,6 +1243,7 @@ bool parse_widen_hint(const std::string& msg, std::string* col, std::string* typ
 
 // True when `src` is a CSV / TSV reader that applied --types.
 bool delimited_took_types(const TabularSource& src);
+bool bam_took_types(const TabularSource& src);
 
 void delimited_apply_column_names(TabularSource& src, const std::vector<std::string>& names,
                                   std::string note);

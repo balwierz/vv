@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `uint64`. `min` and `max` give `nan` when any operand is `nan`, in any order.
 - `--expand attributes` on a GTF joins the values of a repeated key
   (`tag "basic"; tag "CCDS"` gives `basic,CCDS`); only the first was shown.
+- `--tags`: a tag stored as an integer in some records and as a float in others
+  is a `double` column (the other kind was null). A later value the column
+  cannot hold is an error naming the `--types` that reads it, which now applies
+  to tag columns. The same mix in a PAF no longer stops the read.
 - `--pileup` writes `~` for base qualities above 93 and for reads without
   qualities, as samtools does; `--decode-pileup` counts the `#` that
   `samtools mpileup --reverse-del` writes for a deletion on the reverse strand.

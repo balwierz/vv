@@ -1535,15 +1535,18 @@ per tag. The column's type follows the tag's SAM type code — integer tags
 rather than text, and `--describe NM` gives real min / max / mean. A read
 that does not carry the tag is null. `B` arrays render as `subtype:v1,v2,…`.
 
-The type is resolved from the first records that carry each tag (scanned once
-at open), so the schema is known before streaming begins; the reader stays
-forward-only and previews files larger than memory. Tags compose with `-r`
+The type is resolved from the first 4096 records (scanned once at open), so the
+schema is known before streaming begins; the reader stays forward-only and
+previews files larger than memory. A tag stored as an integer in some records
+and as a float in others is `double`, any other mix is text. A later value the
+column cannot hold stops the run with the option that reads it, e.g.
+`--types XS:string`; a report such as `--describe` reads the file again with it. Tags compose with `-r`
 region queries on an indexed BAM/CRAM. A plain `.sam` is normally read by the
 delimited-text reader, but with `--tags` it is decoded through htslib so the
 aux fields become typed columns too. A PAF (minimap2) takes `--tags` as
 well: the optional `TAG:type:value` fields after its 12 mandatory columns
-(`NM:i:5`, `tp:A:P`, `cg:Z:…`) become columns, typed from each tag's first
-occurrence in the first 1000 lines, null where a record lacks the tag.
+(`NM:i:5`, `tp:A:P`, `cg:Z:…`) become columns, typed from the first
+1000 lines, null where a record lacks the tag.
 `--tags` is rejected on other files and cannot be combined with `--pileup`
 (whose rows are per-base counts, not alignment records).
 

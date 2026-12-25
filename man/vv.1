@@ -393,12 +393,14 @@ tag's SAM type code \(en integer tags (\fBi\fR and friends) become
 \fBint64\fR, \fBf\fR becomes \fBfloat\fR (htslib's \fBd\fR \fBdouble\fR), and \fBA\fR / \fBZ\fR /
 \fBH\fR / \fBB\fR become strings \(en so \fB\-\-filter 'NM <= 2'\fR
 compares numbers, not text. A read that lacks the tag is null. The
-type is resolved from the first records that carry each tag. A plain
+type is resolved from the first 4096 records: a tag stored as an integer in
+some and as a float in others is \fBdouble\fR, any other mix is text. A later
+value the column cannot hold is an error naming the \fB\-\-types\fR that reads
+it (\fB\-\-types XS:string\fR). A plain
 \fB.sam\fR is read through htslib when \fB\-\-tags\fR is given so the
 aux fields decode into typed columns. On a PAF (minimap2), the optional
 \fBTAG:type:value\fR fields after the 12 mandatory columns are read the
-same way (\fB\-\-tags NM,tp,cg\fR), typed from each tag's first
-occurrence in the first 1000 lines.
+same way (\fB\-\-tags NM,tp,cg\fR), typed from the first 1000 lines.
 .TP
 .BI \-w " WIDTH"
 Maximum cell width in the ASCII table (default: 32). The summary tab of an
@@ -535,8 +537,8 @@ CSV / TSV column types instead of the ones inferred from the first 16 MiB:
 \fBstring\fR, \fBint\fR or \fBfloat\fR. \fB*\fR is every column not named,
 e.g. \fB\-\-types CHR:string,P:float\fR or \fB\-\-types '*:string'\fR.
 Repeatable. Names follow the header (\fBf0\fR, \fBf1\fR, ... without one); a
-name the file lacks is an error. Plain CSV / TSV only, also with \fB\-d\fR and
-on standard input. Without it, a run that writes its result only at the end
+name the file lacks is an error. Plain CSV / TSV, also with \fB\-d\fR and
+on standard input, and the \fB\-\-tags\fR columns of a BAM / CRAM / SAM. Without it, a run that writes its result only at the end
 (\fB\-\-parquet\fR, \fB\-\-arrow\fR, \fB\-\-count\fR, \fB\-\-sort\fR,
 \fB\-\-describe\fR, \fB\-\-value\-counts\fR, \fB\-\-distinct\fR,
 \fB\-\-sample\fR, \fB\-\-tail\fR) reads a local file again with such a

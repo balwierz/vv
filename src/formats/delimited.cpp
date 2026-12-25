@@ -2008,8 +2008,8 @@ public:
             if (!ok) return "";
         }
     }
-    // The SAM type character of each tag in `tags`, from its first occurrence
-    // in the first 1000 lines of a PAF ('Z' when it does not occur there).
+    // The SAM type character of each tag in `tags`, from the first 1000 lines of
+    // a PAF: 'f' where some hold i and some f, 'Z' for any other mix or none.
     static std::vector<char> paf_tag_types(const std::string& path,
                                            const std::vector<std::string>& tags) {
         std::vector<char> types(tags.size(), 0);
@@ -2025,8 +2025,12 @@ public:
                     if (k >= 12) {
                         std::string_view f = std::string_view(line).substr(a, b == std::string::npos ? b : b - a);
                         for (size_t t = 0; t < tags.size(); ++t)
-                            if (!types[t] && f.size() >= 5 && f.substr(0, 2) == tags[t] && f[2] == ':' && f[4] == ':')
-                                types[t] = f[3];
+                            if (f.size() >= 5 && f.substr(0, 2) == tags[t] && f[2] == ':' && f[4] == ':' &&
+                                types[t] != f[3]) {
+                                const bool numbers = (types[t] == 'i' || types[t] == 'f') &&
+                                                     (f[3] == 'i' || f[3] == 'f');
+                                types[t] = !types[t] ? f[3] : numbers ? 'f' : 'Z';
+                            }
                     }
                     if (b == std::string::npos) break;
                     a = b + 1;

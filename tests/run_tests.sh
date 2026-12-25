@@ -6299,6 +6299,44 @@ assert_eq_file_inline "expand_gtf_repeated_key_joined" \
 assert_eq_file_inline "expand_gtf_repeated_key_filter" \
     "$("$VV" --count --expand attributes --filter 'tag ~ CCDS' "$TMP/rep.gtf" 2>&1)" "1"
 
+# --tags: an aux tag of several SAM types, in the scanned records and later.
+python3 - "$TMP" <<'PYEOF'
+import sys
+d = sys.argv[1]
+head = "@SQ\tSN:chr1\tLN:100000\n"
+def rec(name, pos, tags):
+    return f"{name}\t0\tchr1\t{pos}\t60\t4M\t*\t0\t0\tACGT\tIIII" + "".join("\t" + t for t in tags) + "\n"
+with open(f"{d}/mix.sam", "w") as f:
+    f.write(head + rec("a", 1, ["XF:i:1", "XS:i:5"]) + rec("b", 2, ["XF:f:0.1", "XS:Z:abc"]) + rec("c", 3, []))
+for name, n, tag in (("late_f", 5000, "XF:f:0.5"), ("late_z", 5000, "XF:Z:abc"), ("later", 40000, "XF:f:0.5")):
+    with open(f"{d}/{name}.sam", "w") as f:
+        f.write(head)
+        for i in range(n): f.write(rec(f"r{i}", i + 1, [f"XF:i:{i}"]))
+        f.write(rec("last", 90000, [tag]))
+with open(f"{d}/mix.paf", "w") as f:
+    for i, t in enumerate(("XF:i:1", "XF:f:0.5")):
+        f.write(f"q{i}\t100\t0\t100\t+\tchr1\t1000\t0\t100\t90\t100\t60\t{t}\n")
+PYEOF
+assert_eq_file_inline "tags_mixed_types" \
+    "$("$VV" --tsv --no-header --tags XF,XS --select XF,XS "$TMP/mix.sam" 2>&1 | paste -sd'|' -)" \
+    "$(printf '1\t5|0.1\tabc|\t')"
+assert_eq_file_inline "tags_int_then_float_filter" \
+    "$("$VV" --count --tags XF --filter 'XF < 1' "$TMP/mix.sam" 2>&1)" "1"
+for T in late_f:0.5 late_z:abc; do
+    assert_eq_file_inline "tags_past_the_scan_${T%%:*}" \
+        "$("$VV" --tsv --no-header --tags XF --select XF "$TMP/${T%%:*}.sam" 2>&1 | tail -1)" "${T##*:}"
+done
+assert_contains "tags_misfit_in_a_later_batch" \
+    "$("$VV" --tsv --tags XF --select XF "$TMP/later.sam" 2>&1 >/dev/null)" "column 'XF' holds '0.5', which is not int64"
+assert_eq_file_inline "tags_misfit_read_again" \
+    "$("$VV" --count --tags XF --filter 'XF is not null' "$TMP/later.sam" 2>/dev/null)" "40001"
+assert_eq_file_inline "tags_types_option" \
+    "$("$VV" --tsv --no-header --tags XF --types XF:float --select XF "$TMP/later.sam" 2>&1 | tail -1)" "0.5"
+assert_contains "tags_types_other_column" \
+    "$("$VV" --tsv --tags XF --types QNAME:string "$TMP/mix.sam" 2>&1)" "'QNAME' is not one of the --tags columns"
+assert_eq_file_inline "paf_tags_mixed_types" \
+    "$("$VV" --tsv --no-header --tags XF --select XF "$TMP/mix.paf" 2>&1 | paste -sd'|' -)" "1|0.5"
+
 # --pileup: no qualities, and qualities pileup text cannot write, are '~'.
 printf '@SQ\tSN:chr1\tLN:1000\nr1\t0\tchr1\t10\t60\t2M\t*\t0\t0\tAC\tI~\nr2\t16\tchr1\t10\t60\t2M\t*\t0\t0\tAC\t*\n' > "$TMP/q.sam"
 assert_eq_file_inline "pileup_missing_quality" \
