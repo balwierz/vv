@@ -6237,7 +6237,7 @@ assert_eq_file_inline "decimal_filter_exponent" "$(ex_rows 'd5 >= 1e2')$(ex_rows
 EX_D=$("$VV" --describe --json --select d38,ts,t64,u,inf,nans "$EX" | python3 -c '
 import json, sys
 for c in json.loads(sys.stdin.read(), parse_float=str):
-    print(c["column"], c["min"], c["max"], c["percentiles"]["25%"], c["percentiles"]["75%"])')
+    print(c["column"], c["min"], c["max"], c["percentiles"]["25%"], c["percentiles"]["75%"])' | tr -d '\r')
 assert_eq_file_inline "describe_exact_extremes_json" "$EX_D" "$(printf '%s\n' \
     'd38 -0.05 12345678901234567892.00 9.2592591759259259e+18 1.2345678901234567e+19' \
     'ts 1700000000123456789 1700000000123456793 1700000000123456768 1700000000123456768' \
