@@ -796,8 +796,7 @@ static std::vector<int> columns_needed(const TabularSource& src, const Config& c
             std::fill(want.begin(), want.end(), 0);
             for (int i : sel) want[(size_t)i] = 1;
             auto key = [&](const std::string& name) {
-                for (int i = 0; i < n; ++i)
-                    if (schema->field(i)->name() == name) { want[(size_t)i] = 1; break; }
+                if (const int i = sort_field_index(*schema, name); i >= 0) want[(size_t)i] = 1;
             };
             if (!cfg.sort_col.empty()) key(cfg.sort_col);
             for (const auto& k : cfg.sort_then) key(k.col);
@@ -1263,9 +1262,7 @@ std::string build_sort(std::unique_ptr<TabularSource>& src,
     std::vector<Config::SortKey> named{{cfg.sort_col, cfg.sort_desc}};
     named.insert(named.end(), cfg.sort_then.begin(), cfg.sort_then.end());
     for (const auto& k : named) {
-        int idx = -1;
-        for (int i = 0; i < n_fields; ++i)
-            if (schema->field(i)->name() == k.col) { idx = i; break; }
+        const int idx = sort_field_index(*schema, k.col);
         if (idx < 0) return "--sort: unknown column '" + k.col + "'";
         keys.push_back({idx, k.desc});
     }

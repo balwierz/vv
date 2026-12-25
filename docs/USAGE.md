@@ -1513,7 +1513,9 @@ last; equal keys keep their input order (stable). It reads the whole source (hon
 `--filter`) into memory and then feeds the sorted result to every view /
 export mode — including the interactive viewer, which opens on the sorted
 rows. An export with `--select` holds only the selected columns and the
-sort column. For ordering files too large to hold in memory, reach for a
+sort column. Where several columns have the name, the first is taken; `N-N`,
+a 1-based position as in `--select`, names any of them (`--sort 3-3:desc`).
+For ordering files too large to hold in memory, reach for a
 query engine (`duckdb`, `datamash`).
 
 ## `--tags LIST` (BAM / CRAM / SAM aux tags)

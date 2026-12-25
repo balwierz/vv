@@ -407,6 +407,10 @@ jobs:
           grep -q '^ *vv.filter: Score > 0.2$' <<<"$info"
           grep -q '^ *vv.sort: Score:desc$' <<<"$info"
           grep -q '^ *vv.source: tiny.parquet$' <<<"$info"
+          # Two columns named x: the sort and the export go by position.
+          printf 'x,y,x\n1,a,9\n2,b,7\n3,c,8\n' > "$x/dup.csv"
+          VVG_WINTEST=1 VVG_SORT='3-3:desc' VVG_HIDE=y VVG_EXPORT="$x/dup.tsv" ./build-gui/gui/vvg "$x/dup.csv" >/dev/null
+          test "$(tr '\t\n' ',;' < "$x/dup.tsv")" = 'x,x;1,9;3,8;2,7;'
           cp tests/data/tiny.parquet "$x/in.parquet"
           VVG_WINTEST=1 VVG_EXPORT="$x/in.parquet" ./build-gui/gui/vvg "$x/in.parquet" 2>/dev/null \
             | grep -q 'is the input file'

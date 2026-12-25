@@ -2679,38 +2679,33 @@ private:
         e.sort_then.clear();
         e.sort_desc = false;
         const auto sch = src_->schema();
-        auto src_name = [&](int virt) -> std::string {
-            if (virt < 0 || virt >= (int)tab_->virt_src_col.size()) return "";
-            if (!tab_->virt_info_key[(size_t)virt].empty()) return "";
-            const int sc = tab_->virt_src_col[(size_t)virt];
-            return sc >= 0 && sc < sch->num_fields() ? sch->field(sc)->name() : "";
-        };
+        // By position where a name is not enough (field_term).
         if (tab_->sort_col >= 0) {
-            e.sort_col = src_name(tab_->sort_col);
+            const size_t v = (size_t)tab_->sort_col;
+            const int sc = v < tab_->virt_src_col.size() && tab_->virt_info_key[v].empty()
+                ? tab_->virt_src_col[v] : -1;
+            if (sc >= 0 && sc < sch->num_fields()) e.sort_col = field_term(*sch, sc);
             e.sort_desc = tab_->sort_desc;
             if (e.sort_col.empty()) *note = "the sort by an INFO key is left out";
         }
         // The shown columns in their on-screen order (moved with < / >);
         // --select is written unless they are the file's columns in its order.
-        std::vector<std::string> shown;
+        std::vector<int> shown;
         for (size_t v = 0; v < tab_->col_visible.size() && v < tab_->virt_src_col.size(); ++v) {
-            if (!tab_->col_visible[v]) continue;
-            const int sc = tab_->virt_src_col[v];
             // An INFO key's column stands for the INFO column.
-            const std::string n = !tab_->virt_info_key[v].empty()
-                ? (sc >= 0 && sc < sch->num_fields() ? sch->field(sc)->name() : std::string())
-                : src_name((int)v);
-            if (!n.empty() && std::find(shown.begin(), shown.end(), n) == shown.end()) shown.push_back(n);
+            const int sc = tab_->virt_src_col[v];
+            if (tab_->col_visible[v] && sc >= 0 && sc < sch->num_fields() &&
+                std::find(shown.begin(), shown.end(), sc) == shown.end())
+                shown.push_back(sc);
         }
         const auto hidden_v = src_->hidden_for_display();
-        std::vector<std::string> full;
-        for (int sc = 0; sc < sch->num_fields(); ++sc) {
-            const std::string& n = sch->field(sc)->name();
-            if (std::find(hidden_v.begin(), hidden_v.end(), n) == hidden_v.end()) full.push_back(n);
-        }
+        std::vector<int> full;
+        for (int sc = 0; sc < sch->num_fields(); ++sc)
+            if (std::find(hidden_v.begin(), hidden_v.end(), sch->field(sc)->name()) == hidden_v.end())
+                full.push_back(sc);
         e.select_cols.clear();
         if (shown != full)
-            for (const auto& n : shown) e.select_cols += (e.select_cols.empty() ? "" : ",") + n;
+            for (int sc : shown) e.select_cols += (e.select_cols.empty() ? "" : ",") + field_term(*sch, sc);
         *out = std::move(e);
         return "";
     }
@@ -3436,9 +3431,9 @@ public:
             tab_->filter_expr_str = start_.filter;
             tab_->filter_active   = true;
         }
-        if (!start_.sort_col.empty())
+        if (start_.sort_col >= 0)
             for (int vc = 0; vc < tab_->num_cols; ++vc)
-                if (tab_->col_names[vc] == start_.sort_col && tab_->virt_info_key[vc].empty()) {
+                if (tab_->virt_src_col[(size_t)vc] == start_.sort_col && tab_->virt_info_key[vc].empty()) {
                     tab_->sort_col  = vc;
                     tab_->sort_desc = start_.sort_desc;
                     break;

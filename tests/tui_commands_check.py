@@ -18,7 +18,9 @@ Checks, on a 300-row file (id r0..r299, name n0..n299, score = id):
  10. `*` on g1 finds the next whole-cell g1 (row 13), not g10 / g11;
  11. `>` moves the cursor's column right; `Y` then writes the new order;
  12. Enter, `J J K`, Enter: the cursor ends on row 1;
- 13. `:w` to a .parquet file writes the view's vv.* keys.
+ 13. `:w` to a .parquet file writes the view's vv.* keys;
+ 14. on a file with two columns named x, a sort by the second and a moved
+     column are written by position.
 
 Usage: tui_commands_check.py <vv-binary> <scratch-dir>
 Exit 0 on success, 1 on failure.
@@ -184,8 +186,17 @@ def main():
         if want_kv not in info:
             fail(":w to Parquet: %r missing from --info (%r)" % (want_kv, info[-300:]))
 
+    # 14. Two columns of one name.
+    dup = "cmds_dup.csv"
+    with open(dup, "w") as f:
+        f.write("x,y,x\n1,a,9\n2,b,7\n3,c,8\n")
+    for how, want in ((keys("lls"), "vv --sort 3-3 " + dup), (keys("l>"), "vv --select 1-1,3-3,y " + dup)):
+        _txt, raw, hung = run(vv, [dup], budget=20.0, keys=how + [b"Y"])
+        if hung or yanked(raw) != want:
+            fail("duplicate names: Y copied %r, expected %r" % (yanked(raw), want))
+
     if rc == 0:
-        print("tui_commands: 13 checks passed")
+        print("tui_commands: 14 checks passed")
     return rc
 
 

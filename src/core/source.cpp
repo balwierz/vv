@@ -117,6 +117,30 @@ static bool select_parse_range(const std::string& t, int n_fields,
     return la <= n_fields;
 }
 
+static bool schema_names_ranges(const arrow::Schema& schema) {
+    for (const auto& f : schema.fields())
+        if (select_looks_like_range(f->name())) return true;
+    return false;
+}
+
+int sort_field_index(const arrow::Schema& schema, const std::string& term) {
+    for (int i = 0; i < schema.num_fields(); ++i)
+        if (schema.field(i)->name() == term) return i;
+    int lo = 0, hi = 0;
+    if (term.empty() || term.back() == '-' || schema_names_ranges(schema) ||
+        !select_parse_range(term, schema.num_fields(), &lo, &hi) || lo != hi)
+        return -1;
+    return lo - 1;
+}
+
+std::string field_term(const arrow::Schema& schema, int i) {
+    const std::string& name = schema.field(i)->name();
+    const bool plain = !name.empty() && name.find(',') == std::string::npos &&
+                       !std::isspace((unsigned char)name.front()) && !std::isspace((unsigned char)name.back());
+    if (plain && schema.GetAllFieldIndices(name).size() == 1) return name;
+    return schema_names_ranges(schema) ? name : std::to_string(i + 1) + "-" + std::to_string(i + 1);
+}
+
 std::vector<int> select_field_indices(
  const TabularSource& src, const Config& cfg,
  std::vector<std::string>* unknown_out,
@@ -167,11 +191,7 @@ std::vector<int> select_field_indices(
     // reinterpreted positionally: a typo'd bin name would then silently
     // select three unrelated columns instead of erroring. The file's own
     // names win over vv's syntax.
-    const bool schema_has_range_names = [&] {
-        for (int i = 0; i < n_fields; ++i)
-            if (select_looks_like_range(schema->field(i)->name())) return true;
-        return false;
-    }();
+    const bool schema_has_range_names = schema_names_ranges(*schema);
 
     // Resolve one term to the field indices it names. `matched` is false when
     // a pattern/range/class matched nothing (distinct from an unknown name).

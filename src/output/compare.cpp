@@ -709,8 +709,13 @@ std::string run_diff(const Config& cfg, bool* same) {
     std::vector<std::string> only_a, only_b, types, a_order, b_order;
     std::vector<int> common_a, common_b;
     for (int c : cols[0]) {
+        // Of several columns with one name, the first goes with the first.
         int match = -1;
-        for (int d : cols[1]) if (name(1, d) == name(0, c)) { match = d; break; }
+        for (int d : cols[1])
+            if (name(1, d) == name(0, c) && std::find(common_b.begin(), common_b.end(), d) == common_b.end()) {
+                match = d;
+                break;
+            }
         if (match < 0) { only_a.push_back(name(0, c)); continue; }
         common_a.push_back(c);
         common_b.push_back(match);
@@ -720,9 +725,7 @@ std::string run_diff(const Config& cfg, bool* same) {
         if (ta != tb) types.push_back(name(0, c) + ": " + ta + " in " + an + ", " + tb + " in " + bn);
     }
     for (int d : cols[1]) {
-        bool found = false;
-        for (int c : cols[0]) if (name(0, c) == name(1, d)) { found = true; break; }
-        if (!found) only_b.push_back(name(1, d));
+        if (std::find(common_b.begin(), common_b.end(), d) == common_b.end()) only_b.push_back(name(1, d));
         else b_order.push_back(name(1, d));
     }
     const bool reordered = a_order != b_order;

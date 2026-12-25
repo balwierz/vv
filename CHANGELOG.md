@@ -44,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   of `nan` only. The same in vvg's Column tab.
 - `-n` with `--tail` or `--sample` shows the first rows of what they keep; it
   was ignored.
+- Several columns with one name: `--diff` pairs them in order (a file differed
+  from itself), and vvg's export and copied command and the terminal viewer's
+  `:w` and `Y` keep each in its place. `--sort 3-3` names a column by position,
+  as `--select` does.
 
 ## [1.40.0] - 2026-12-24
 

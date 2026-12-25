@@ -673,7 +673,7 @@ void MainWindow::copyColumnCommand() {
     auto* v = activeView();
     VvCommandSpec spec;
     if (!m || !v || !specForModel(m, v, &spec)) return;
-    spec.select     = {m->columnName(std::min(currentColumn(v), m->displayColumnCount() - 1))};
+    spec.select     = {selectTerm(m, std::min(currentColumn(v), m->displayColumnCount() - 1))};
     spec.sort.clear();
     spec.describe   = true;
     QApplication::clipboard()->setText(vvCommandLine(spec));
@@ -1217,7 +1217,7 @@ bool MainWindow::specForModel(ArrowTableModel* m, QTableView* v, VvCommandSpec* 
     s.slice   = m->tabTraits().slices ? m->tabTraits().slice : -1;
     s.filter = m->filterText();
     for (const auto& k : m->sortKeys())
-        s.sort.append({m->columnName(k.col), k.order == Qt::DescendingOrder});
+        s.sort.append({selectTerm(m, k.col), k.order == Qt::DescendingOrder});
     // Hidden columns: name the visible ones. --select takes an exact name
     // as-is, but splits on commas and trims spaces, so such a name is
     // given by its 1-based source position ("N-N") instead.
@@ -1254,8 +1254,9 @@ QString MainWindow::sortActiveByNames(const QStringList& specs) {
         if (col.endsWith(QStringLiteral(":desc"))) { ord = Qt::DescendingOrder; col.chop(5); }
         else if (col.endsWith(QStringLiteral(":asc"))) col.chop(4);
         int found = -1;
-        for (int c = 0; c < m->displayColumnCount() && found < 0; ++c)
-            if (m->columnName(c) == col) found = c;
+        const int sc = sort_field_index(*m->schema(), col.toStdString());
+        for (int c = 0; c < m->displayColumnCount() && found < 0 && sc >= 0; ++c)
+            if (m->sourceColumn(c) == sc) found = c;
         if (found < 0) return col;
         keys.push_back({found, ord});
     }
@@ -1325,12 +1326,10 @@ bool MainWindow::restrictToSelection(VvCommandSpec* s) const {
 }
 
 // A display column as a --select term: its name, or its 1-based source
-// position ("N-N") when --select would split or trim the name.
+// position ("N-N") when another column has the name or --select would split
+// or trim it.
 QString MainWindow::selectTerm(ArrowTableModel* m, int c) {
-    const QString name = m->columnName(c);
-    if (name.contains(QLatin1Char(',')) || name.trimmed() != name || name.isEmpty())
-        return QStringLiteral("%1-%1").arg(m->sourceColumn(c) + 1);
-    return name;
+    return QString::fromStdString(field_term(*m->schema(), m->sourceColumn(c)));
 }
 
 // Run export_view on a worker thread; the status bar shows the rows written

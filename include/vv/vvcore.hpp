@@ -331,6 +331,12 @@ struct FilterExpr {
     std::vector<std::vector<FilterAtom>> groups;
 };
 
+// The column a --sort key names: the first of that name, else "N-N", its
+// 1-based position as in --select; -1 for none.
+int sort_field_index(const arrow::Schema& schema, const std::string& term);
+// Column `i` as a --select term or --sort key: its name, or "N-N" when the
+// name is another column's too or --select would split or trim it.
+std::string field_term(const arrow::Schema& schema, int i);
 
 // Parse the user's `--filter` expression. Returns true on success and
 // populates `out`. On failure, writes a human-readable reason to `err`.

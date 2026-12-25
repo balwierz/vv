@@ -718,6 +718,17 @@ FileOptions MainWindow::withQuery(FileOptions o, const QString& region, bool ncb
     return o;
 }
 
+// A column in a view state: its name, or "N-N", its position in the source,
+// for one that repeats an earlier column's name.
+static QString stateName(const ArrowTableModel* m, int c) {
+    const QString name = m->columnName(c);
+    const int sc = m->sourceColumn(c);
+    if (m->schema()->GetAllFieldIndices(name.toStdString()).size() < 2 ||
+        sort_field_index(*m->schema(), name.toStdString()) == sc)
+        return name;
+    return QStringLiteral("%1-%1").arg(sc + 1);
+}
+
 // The view state of tab `i`. One that is not shown or not read yet has the
 // state it waits to be given, with what was typed in its Filter box since.
 TabViewState MainWindow::captureViewState(int i) const {
@@ -734,27 +745,27 @@ TabViewState MainWindow::captureViewState(int i) const {
     s.slice = m->tabTraits().slice;
     s.filter = m->filterText();
     for (const auto& k : m->sortKeys())
-        s.sort.append({m->columnName(k.col), k.order == Qt::DescendingOrder});
+        s.sort.append({stateName(m, k.col), k.order == Qt::DescendingOrder});
     auto* h = v->horizontalHeader();
     bool reordered = false;
     QStringList order;
     for (int vis = 0; vis < m->columnCount(); ++vis) {
         const int c = h->logicalIndex(vis);
         if (c != vis) reordered = true;
-        order << m->columnName(c);
-        if (v->isColumnHidden(c)) s.hidden << m->columnName(c);
+        order << stateName(m, c);
+        if (v->isColumnHidden(c)) s.hidden << stateName(m, c);
     }
     if (reordered) s.order = order;
     s.frozen = frozenColumns(v);
     const QModelIndex cur = v->currentIndex();
     if (cur.isValid()) {
-        s.curColumn = m->columnName(cur.column());
+        s.curColumn = stateName(m, cur.column());
         s.curRow = cur.row();
     } else if (t->cursor) {               // its rows are being filtered or sorted
-        s.curColumn = m->columnName(t->cursor->second);
+        s.curColumn = stateName(m, t->cursor->second);
         s.curRow = t->cursor->first;
     } else if (t->keepCol) {
-        s.curColumn = m->columnName(*t->keepCol);
+        s.curColumn = stateName(m, *t->keepCol);
         s.curRow = 0;
     }
     return s;
@@ -770,6 +781,7 @@ void MainWindow::applyViewState(ArrowTableModel* m, QTableView* v, TabViewState 
     if (!m->isReady()) { t->state = std::move(st); return; }
     if (st.slice != m->tabTraits().slice) changeSlice(m, 0, /*absolute=*/true, st.slice);   // before the filter
     QHash<QString, int> byName;
+    for (int c = 0; c < m->columnCount(); ++c) byName.insert(stateName(m, c), c);
     for (int c = m->columnCount() - 1; c >= 0; --c) byName.insert(m->columnName(c), c);   // the first wins
     auto colOf = [&byName](const QString& name) { return byName.value(name, -1); };
     auto* h = v->horizontalHeader();

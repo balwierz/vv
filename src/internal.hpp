@@ -1888,7 +1888,7 @@ std::string build_row_subset(std::unique_ptr<TabularSource>& src,
 struct TuiStart {
     std::vector<int> select;     // source field indices, in --select order; empty = all
     std::string      filter;     // --filter text; empty = none
-    std::string      sort_col;   // --sort column; empty = none
+    int              sort_col = -1;   // --sort column's field index; -1 = none
     bool             sort_desc = false;
 };
 

@@ -380,7 +380,9 @@ The interactive viewer sorts by one key; with several the rows are
 sorted before it opens. Reads the whole source (filtered by
 \fB\-\-filter\fR if any) into memory, so it combines with every view /
 export mode; an export with \fB\-\-select\fR holds only the selected
-columns and the sort columns. For ordering very large files, a query
+columns and the sort columns. Where several columns have the name, the
+first is taken; \fIN\-N\fR, a 1-based position as in \fB\-\-select\fR,
+names any of them. For ordering very large files, a query
 engine is the right tool.
 .TP
 .BI \-\-tags " LIST"

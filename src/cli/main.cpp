@@ -914,7 +914,7 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
     // --select is materialised as before.
     bool tui_sorts = false;
     if (tui_view && !cfg.sort_col.empty() && cfg.sort_then.empty()) {   // the TUI sorts by one key
-        const int si = src->schema()->GetFieldIndex(cfg.sort_col);
+        const int si = sort_field_index(*src->schema(), cfg.sort_col);
         tui_sorts = si >= 0 && (tui_start.select.empty() ||
                                 std::find(tui_start.select.begin(), tui_start.select.end(), si)
                                     != tui_start.select.end());
@@ -935,7 +935,10 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
     }
     if (tui_view) {
         tui_start.filter = cfg.filter_expr;
-        if (tui_sorts) { tui_start.sort_col = cfg.sort_col; tui_start.sort_desc = cfg.sort_desc; }
+        if (tui_sorts) {
+            tui_start.sort_col  = sort_field_index(*src->schema(), cfg.sort_col);
+            tui_start.sort_desc = cfg.sort_desc;
+        }
     }
 
     // --json / --ndjson: stream JSON rows to stdout.

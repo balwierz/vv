@@ -6257,6 +6257,15 @@ assert_eq_file_inline "sample_then_n" "$("$VV" --tsv --no-header --sample 5 -n 2
 seq 1 20 > "$TMP/seq.log"
 assert_eq_file_inline "text_tail_then_n" "$("$VV" --tail 5 -n 2 "$TMP/seq.log" | tr '\n' ' ')" "16 17 "
 
+# Several columns with one name: paired in order, and named by position.
+printf 'x,y,x\n1,a,9\n2,b,7\n3,c,8\n' > "$TMP/dup.csv"
+printf 'x,y,x\n1,a,9\n2,b,7\n3,c,5\n' > "$TMP/dup2.csv"
+assert_contains "diff_duplicate_names_same" "$("$VV" --diff "$TMP/dup.csv" "$TMP/dup.csv" 2>&1)" "same: 3 rows, 3 columns"
+assert_contains "diff_duplicate_names_cell" "$("$VV" --diff "$TMP/dup.csv" "$TMP/dup2.csv" 2>&1)" "$(printf '3\tx\t8\t5')"
+assert_eq_file_inline "sort_by_position" "$("$VV" --tsv --no-header --sort 3-3:desc "$TMP/dup.csv" | cut -f3 | tr '\n' ' ')" "9 8 7 "
+assert_eq_file_inline "sort_by_first_of_name" "$("$VV" --tsv --no-header --sort x:desc "$TMP/dup.csv" | cut -f1 | tr '\n' ' ')" "3 2 1 "
+assert_exit_code "sort_position_out_of_range" 1 "$VV" --tsv --sort 9-9 "$TMP/dup.csv"
+
 # Errors: no genotypes present, and a non-variant file.
 assert_exit_code "gt_stats_sites_only_exits_1" 1 "$VV" --gt-stats "$DATA/tiny.vcf"
 assert_exit_code "gt_stats_non_vcf_exits_1"    1 "$VV" --gt-stats "$DATA/tiny.parquet"
