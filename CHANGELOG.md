@@ -81,6 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - MuData: the joint `obsm`, `varm`, `obsp`, `varp` and `uns` get tabs, and
   `--matrix long` applies.
 - NumPy: `float16` arrays are read.
+- Windows: `vv FILE | head` exited with 1 and an error when the reader of the
+  pipe stopped early.
 - `--contigs` finds BAM, CRAM, SAM, VCF and BCF by content, whatever the name.
 
 ## [1.40.0] - 2026-12-24

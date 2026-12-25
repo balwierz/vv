@@ -338,3 +338,12 @@ bool MappedFile::truncated() const {
     return guard_ >= 0 && vvjson::g_map_guard[guard_].hit.load() != 0;
 #endif
 }
+
+bool stdout_reader_gone(int why) {
+#ifdef _WIN32
+    // The C runtime reports ERROR_NO_DATA, the pipe closing as it is written
+    // to, as EINVAL.
+    if (why == EINVAL && GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_PIPE) return true;
+#endif
+    return why == EPIPE;
+}

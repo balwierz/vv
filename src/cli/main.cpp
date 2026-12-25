@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
     // written now. A reader that has gone away (`| head`) is no failure.
     int why = stdout_errno();
     if (std::fflush(stdout) != 0 && !why) why = errno;
-    if ((!why && !std::ferror(stdout)) || why == EPIPE) return rc;
+    if ((!why && !std::ferror(stdout)) || stdout_reader_gone(why)) return rc;
     std::fprintf(stderr, "vv: writing the output failed%s%s\n", why ? ": " : "", why ? std::strerror(why) : "");
     return rc ? rc : 1;
 }

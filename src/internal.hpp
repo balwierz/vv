@@ -1908,6 +1908,9 @@ bool run_table_viewer(std::vector<std::unique_ptr<TabularSource>> srcs, const Co
 #endif
 
 // ── Platform (src/core/platform.cpp) ─────────────────────────────────────────
+// `why`, the errno of a failed write to stdout, says that the reader of the
+// pipe has gone away.
+bool stdout_reader_gone(int why);
 // The last character that separates directories in a path; npos without one.
 size_t last_separator(const std::string& path);
 // The system calls whose POSIX and Windows forms differ.
