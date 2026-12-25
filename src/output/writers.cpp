@@ -334,13 +334,40 @@ std::string write_delimited(TabularSource& src, const Config& cfg) {
 //
 // Stream the source as a pipe-delimited markdown table. Designed for pasting
 // into GitHub / GitLab issues, READMEs, and other markdown-rendering surfaces.
-// Cells are HTML-escaped only minimally — pipes are backslash-escaped (the
-// one character that breaks the table structure) and embedded newlines
+// Pipes are backslash-escaped (they would break the table), embedded newlines
 // become <br>. Honours --select, --filter, -n, --no-header.
+//
+// Characters Markdown would act on are escaped where it would: `*`, `` ` ``
+// and `\` anywhere, `_` at the edge of a word (gene_id needs none), `<`
+// before what could open a tag (<DEL>), `&` before an entity.
 static void md_append_cell(std::string& out, std::string_view s) {
+    const auto word = [](unsigned char c) { return std::isalnum(c) || c >= 0x80; };
     out += "| ";
-    for (char c : s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        const unsigned char next = i + 1 < s.size() ? (unsigned char)s[i + 1] : ' ';
         switch (c) {
+            case '*': case '`': case '\\': out += '\\'; out += c; break;
+            case '_': {
+                size_t a = i, b = i;                 // the run of underscores
+                while (a > 0 && s[a - 1] == '_') --a;
+                while (b + 1 < s.size() && s[b + 1] == '_') ++b;
+                if (a == 0 || b + 1 == s.size() || !word((unsigned char)s[a - 1]) || !word((unsigned char)s[b + 1]))
+                    out += '\\';
+                out += c;
+                break;
+            }
+            case '<':
+                if (std::isalpha(next) || next == '/' || next == '!' || next == '?') out += '\\';
+                out += c;
+                break;
+            case '&': {
+                size_t e = i + 1;
+                while (e < s.size() && (std::isalnum((unsigned char)s[e]) || s[e] == '#')) ++e;
+                if (e > i + 1 && e < s.size() && s[e] == ';') out += '\\';
+                out += c;
+                break;
+            }
             case '|':  out += "\\|"; break;
             case '\n': out += "<br>"; break;
             case '\r': /* drop */ break;
@@ -797,12 +824,11 @@ static void json_append_cell(std::string& out, const arrow::Array& arr, int64_t 
         case arrow::Type::BOOL:
             out += static_cast<const arrow::BooleanArray&>(arr).Value(row) ? "true" : "false";
             return;
-        case arrow::Type::FLOAT: case arrow::Type::DOUBLE: {
+        case arrow::Type::HALF_FLOAT: case arrow::Type::FLOAT: case arrow::Type::DOUBLE: {
             // JSON has no NaN / Infinity literal: write null, as JSON.stringify
             // and pandas' to_json do, rather than an unparseable `nan`.
-            const double v = arr.type_id() == arrow::Type::FLOAT
-                ? (double)static_cast<const arrow::FloatArray&>(arr).Value(row)
-                : static_cast<const arrow::DoubleArray&>(arr).Value(row);
+            double v = 0;
+            array_value_as_double(arr, row, &v);
             if (!std::isfinite(v)) { out += "null"; return; }
             pick_appender(*arr.type())(arr, row, out);
             return;

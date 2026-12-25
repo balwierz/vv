@@ -3237,4 +3237,23 @@ with open(HERE / "tiny.vectors.arrow", "wb") as f:
     with ipc.new_file(f, _vt.schema) as w:
         w.write_table(_vt)
 
+# tiny.exact.parquet: values a double cannot tell apart — 20-digit decimals,
+# nanosecond timestamps, uint64 past int64 — with a float column holding
+# infinities, one of NaN only, times of day and half floats.
+import numpy as np
+_ex = _dec.Decimal
+pq.write_table(pa.table({
+    "n":    pa.array([1, 2, 3, 4, 5], pa.int32()),
+    "d38":  pa.array([_ex("12345678901234567890.12"), _ex("12345678901234567891.00"),
+                      _ex("12345678901234567892.00"), _ex("-0.05"), None], pa.decimal128(38, 2)),
+    "d5":   pa.array([_ex("99.99"), _ex("0.10"), _ex("-1.50"), _ex("2.00"), _ex("100.00")],
+                     pa.decimal128(5, 2)),
+    "ts":   pa.array([1700000000123456789 + k for k in range(5)], pa.timestamp("ns")),
+    "t64":  pa.array([1000000, 3600000000, 7200000000, 0, 86399999999], pa.time64("us")),
+    "u":    pa.array([1, 2, 18446744073709551615, 4, 9223372036854775808], pa.uint64()),
+    "inf":  pa.array([1.0, 2.0] + [float("inf")] * 3),
+    "nans": pa.array([float("nan")] * 5),
+    "half": pa.array(np.array([0.5, 1.5, float("nan"), 2, 3], dtype=np.float16)),
+}), HERE / "tiny.exact.parquet", version="2.6")
+
 print("done; files in", HERE)

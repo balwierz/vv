@@ -50,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   as `--select` does.
 - `--gt-stats` counts a genotype with one missing allele (`./1`) as missing, as
   bcftools does; its called allele stays in `AC` and `AN`.
+- `--json` writes half floats as numbers. `--md` escapes `*`, backticks,
+  backslashes, `_` at the edge of a word and the `<` of `<DEL>`.
 
 ## [1.40.0] - 2026-12-24
 

@@ -6249,6 +6249,9 @@ assert_contains "describe_ns_min" "$EX_T" "2023-11-14 22:13:20.123456789  2023-1
 assert_contains "describe_time64" "$EX_T" "00:00:00.000000                23:59:59.999999"
 assert_eq_file_inline "describe_nan_only" "$(grep '^nans' <<<"$EX_T" | awk '{print $5, $6, $7}')" "- - nan"
 
+assert_eq_file_inline "json_float16" "$("$VV" --json --select half "$EX" | tr -d '\n')" \
+    '[{"half": 0.5},{"half": 1.5},{"half": null},{"half": 2},{"half": 3}]'
+
 # -n shows the first rows of what --tail / --sample keep.
 seq 1 20 | sed '1i v' > "$TMP/seq.csv"
 assert_eq_file_inline "tail_then_n" "$("$VV" --tsv --no-header --tail 5 -n 2 "$TMP/seq.csv" | tr '\n' ' ')" "16 17 "
@@ -6265,6 +6268,12 @@ assert_contains "diff_duplicate_names_cell" "$("$VV" --diff "$TMP/dup.csv" "$TMP
 assert_eq_file_inline "sort_by_position" "$("$VV" --tsv --no-header --sort 3-3:desc "$TMP/dup.csv" | cut -f3 | tr '\n' ' ')" "9 8 7 "
 assert_eq_file_inline "sort_by_first_of_name" "$("$VV" --tsv --no-header --sort x:desc "$TMP/dup.csv" | cut -f1 | tr '\n' ' ')" "3 2 1 "
 assert_exit_code "sort_position_out_of_range" 1 "$VV" --tsv --sort 9-9 "$TMP/dup.csv"
+
+# --md: what Markdown would read as formatting is escaped.
+printf 'gene_id\tv\na_b\t<DEL>\n_x_\t*p* `q`\n2 < 3\tR&D &lt; a\\b\n' > "$TMP/md.tsv"
+assert_eq_file_inline "md_escapes" "$("$VV" --md "$TMP/md.tsv" | sed '1,2d')" "$(printf '%s\n' \
+    '| a_b | \<DEL> |' '| \_x\_ | \*p\* \`q\` |' '| 2 < 3 | R&D \&lt; a\\b |')"
+assert_contains "md_plain_header" "$("$VV" --md "$TMP/md.tsv")" "| gene_id | v |"
 
 # A genotype with one missing allele is missing; its called allele counts.
 {

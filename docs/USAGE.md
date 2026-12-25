@@ -425,8 +425,9 @@ $ vv --md -n 3 tests/data/tiny.lociss
 * GitHub-flavored table for pasting into issues, READMEs, and
   reports. Renders natively on GitHub / GitLab / most static-site
   generators.
-* Pipes inside cells are backslash-escaped (`\|`); newlines become
-  `<br>`.
+* Pipes inside cells are backslash-escaped (`\|`), as are the characters
+  Markdown would read as formatting (`*`, backticks, backslashes, `_` at the
+  edge of a word, the `<` of `<DEL>`); newlines become `<br>`.
 * Honours `--select`, `--filter`, `-n`, `--no-header`, `-r`,
   `--sample`. Numbers keep their `_` thousands separators for
   human readability — switch to `--tsv` for machine-consumable
