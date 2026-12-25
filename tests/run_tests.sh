@@ -2806,6 +2806,8 @@ printf 'a,b,c\n1,2,3\n4,5\n6,"x,y",7\n8,9,10,11\n12,13,14\n' > "$TMP/badrow.csv"
 assert_eq_file_inline "bad_row_stop_message" "$("$VV" --tsv "$TMP/badrow.csv" 2>&1 >/dev/null | sed "s|$TMP/||")" \
     "vv: badrow.csv: Invalid: line 3: CSV parse error: Expected 3 columns, got 2: 4,5"
 assert_exit_code "bad_row_stop_exit1" 1 "$VV" --tsv "$TMP/badrow.csv"
+assert_eq_file_inline "bad_row_skip_stdin" "$(printf 'a,b\n1,2\n3\n4,5\n' | "$VV" --csv --no-header --on-bad-row skip - 2>/dev/null | tr '\n' ' ')" "1,2 4,5 "
+assert_eq_file_inline "bad_row_null_stdin" "$(printf 'a,b\n1,2\n3\n4,5\n' | "$VV" --csv --no-header --on-bad-row null - 2>/dev/null | tr '\n' ' ')" "1,2 3, 4,5 "
 assert_exit_code "bad_row_stop_explicit_exit1" 1 "$VV" --on-bad-row stop --tsv "$TMP/badrow.csv"
 assert_eq_file_inline "bad_row_skip_rows" "$("$VV" --on-bad-row skip --tsv "$TMP/badrow.csv")" \
     "$(printf 'a\tb\tc\n1\t2\t3\n6\tx,y\t7\n12\t13\t14')"

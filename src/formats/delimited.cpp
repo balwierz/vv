@@ -1718,6 +1718,9 @@ class DelimitedSource : public TabularSource {
         auto popts = arrow::csv::ParseOptions::Defaults();
         popts.delimiter = o.delim;
         popts.quoting = o.quoting;
+        // Arrow cuts its blocks at any newline unless told that values may
+        // hold one.
+        popts.newlines_in_values = o.quoting;
         auto copts = arrow::csv::ConvertOptions::Defaults();
         // Missing values in string columns. Arrow only nulls a string cell when
         // strings_can_be_null is set; otherwise a bare NA / NULL / empty field
@@ -1777,9 +1780,6 @@ class DelimitedSource : public TabularSource {
             if (o.bed_notes) drop_bed_notes(&buf, eof);
             RecordScan rs = scan_records(buf, o.delim, o.quoting);
             if (rs.last_end == std::string::npos) rs.last_end = buf.rfind('\n');
-            // Arrow cuts its blocks at any newline unless told that values
-            // may hold one.
-            popts.newlines_in_values = o.quoting;
             const size_t cut = eof ? buf.size() : rs.last_end;
             if (cut != std::string::npos && cut > 0) {
                 const size_t longest = rs.longest;
@@ -2076,6 +2076,11 @@ public:
         if (auto e = self->set_user_types(hints.col_types, kind); !e.empty()) return e;
         self->delimiter_ = delim_override ? delim_override
                                           : (kind == DelimKind::CSV ? ',' : kind == DelimKind::Mtx ? ' ' : '\t');
+        if ((hints.on_bad_row == "skip" || hints.on_bad_row == "null") && kind != DelimKind::Mtx) {
+            self->on_bad_row_ = hints.on_bad_row;
+            self->bad_rows_path_ = hints.bad_rows_path;
+            if (auto e = self->new_bad_log(); !e.empty()) return e;
+        }
         input = std::make_shared<Utf8InputStream>(std::move(input), self->utf8_);
         // What a file's first lines are read for more than once (is line 1 a
         // header, R's row names) is answered from the first 1 MiB of a pipe.

@@ -1546,7 +1546,8 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
                                       : fmt == "gff" ? DelimKind::GFF : DelimKind::SAM;
                     std::unique_ptr<TabularSource> src;
                     std::string e = open_delimited_stream(
-                        std::move(input), path, k, is_gz, cfg.windows, &src);
+                        std::move(input), path, k, is_gz, cfg.windows, &src, 0, HeaderMode::Auto,
+                        delimited_hints(cfg, k));
                     if (!e.empty()) return e;
                     *out = std::move(src);
                     return "";
@@ -1616,11 +1617,9 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         if (cfg.in_delimiter == ',' ||
             (cfg.in_delimiter == 0 && cfg.delimiter == ',')) kind = DelimKind::CSV;
         std::unique_ptr<TabularSource> src;
-        DelimitedHints sh;
-        sh.col_types = cfg.col_types;
         std::string e = open_delimited_stream(
             std::move(input), path, kind, /*is_gz=*/is_gz, cfg.windows, &src,
-            cfg.in_delimiter, cfg.header, sh);
+            cfg.in_delimiter, cfg.header, delimited_hints(cfg, kind));
         if (!e.empty()) return e;
         *out = std::move(src);
         return "";

@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   This applies to every format; BED and GTF scores of files over 16 MiB were
   the case that showed it.
 - UTF-16 tables with a byte-order mark are read, from files and pipes.
+- `--on-bad-row` and `--bad-rows` work on stdin.
 - A file of number pairs with an unknown extension could open as a PHYLIP
   alignment.
 
