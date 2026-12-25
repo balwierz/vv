@@ -74,6 +74,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   is not part of its text.
 - R: matrix and data-frame columns of a data frame are shown as `z.1`, `z.2` or
   `z.name`, as R prints them; `table()` and `tapply()` results show their labels.
+- HDF5 / Zarr: boolean matrices (AnnData `X`, `layers`, `obsm`) are read, and
+  boolean values in `uns` show as `true` / `false`. AnnData without `X` shows
+  the rows of `obs` and `var`, not 0. A `uint64` fill value above the `int64`
+  range is kept.
+- MuData: the joint `obsm`, `varm`, `obsp`, `varp` and `uns` get tabs, and
+  `--matrix long` applies.
 - `--contigs` finds BAM, CRAM, SAM, VCF and BCF by content, whatever the name.
 
 ## [1.40.0] - 2026-12-24

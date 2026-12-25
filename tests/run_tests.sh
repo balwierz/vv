@@ -5312,6 +5312,32 @@ if [ -f "$DATA/tiny.bigobs.h5ad" ]; then
     assert_contains "h5ad_categorical_cap_codes"   "$CAT_CAP" "grp (codes)"
 fi
 
+# Boolean matrices, frame lengths without X, MuData's joint matrices, a uint64
+# fill value and float16.
+if python3 -c "import h5py, numpy" 2>/dev/null; then
+    AR="$TMP/arrays"; mkdir -p "$AR"
+    python3 "$HERE/make_array_samples.py" "$AR"
+    ar() { "$VV" --tsv "$@" 2>&1 | tr '\t\n' ',;'; }
+    assert_eq_file_inline "hdf5_bool_matrix" "$(ar --tab /mask "$AR/bool.h5")" \
+        "col0,col1,col2;true,false,true;false,false,true;true,true,false;false,true,false;"
+    assert_eq_file_inline "h5ad_bool_x" "$(ar --tab X -n 2 "$AR/bool.h5ad")" "obs,g1,g2,g3;w,true,false,true;x,false,false,true;"
+    assert_eq_file_inline "h5ad_bool_x_long" "$(ar --matrix long --tab 'X (long)' -n 2 "$AR/bool.h5ad")" "obs,var,value;w,g1,true;w,g3,true;"
+    assert_eq_file_inline "h5ad_bool_obsm" "$(ar --tab 'obsm[flags]' -n 1 "$AR/bool.h5ad")" "obs,flags1,flags2;w,true,false;"
+    assert_eq_file_inline "h5ad_uns_booleans" "$(ar --tab uns "$AR/bool.h5ad")" "key,value;both,true, false;off,false;on,true;"
+    assert_eq_file_inline "h5ad_rows_without_x" \
+        "$("$VV" --tsv --select key,value "$AR/nox.h5ad" | grep -E '^(obs|var)[[:space:]]' | tr '\t\n' ' ;')" \
+        "obs 4 rows, 2 columns;var 3 rows, 2 columns;"
+    assert_eq_file_inline "h5mu_joint_tabs" "$("$VV" --list-tabs "$AR/joint.h5mu" | head -6 | paste -sd' ' -)" \
+        "summary obs var obsm[X_wnn] obsp[conn] uns"
+    assert_eq_file_inline "h5mu_joint_obsm" "$(ar --tab 'obsm[X_wnn]' -n 1 "$AR/joint.h5mu")" "obs,X_wnn1,X_wnn2;w,0,1;"
+    assert_eq_file_inline "h5mu_joint_obsp" "$(ar --tab 'obsp[conn]' -n 1 "$AR/joint.h5mu")" "i,j,obs_i,obs_j,weight;0,0,w,w,1;"
+    assert_eq_file_inline "h5mu_matrix_long" "$(ar --matrix long --tab 'rna:X (long)' -n 2 "$AR/joint.h5mu")" "obs,var,value;w,g2,1;w,g3,2;"
+    assert_eq_file_inline "zarr_uint64_fill" "$(ar --tab /u "$AR/fill.zarr")" \
+        "value;1;9223372036854775813;18446744073709551615;18446744073709551615;"
+else
+    echo "  skip  array samples (needs: python3 h5py numpy)"
+fi
+
 # anndata >= 0.13 encodes string columns + the DataFrame _index as
 # `nullable-string-array` groups ({values, mask}) rather than plain string
 # datasets. tiny.nullstr.h5ad is hand-written with h5py (version-independent) so

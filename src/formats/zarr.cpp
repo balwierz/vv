@@ -50,6 +50,7 @@ struct JVal {
     double num = 0;
     bool integral = false;        // the number was written without . / e
     int64_t inum = 0;
+    std::optional<uint64_t> unum;  // a whole number past the int64 range
     std::string s;
     std::vector<JVal> a;
     std::vector<std::string> keys;     // an object: keys[i] → a[i]
@@ -201,6 +202,11 @@ public:
                     errno = 0;
                     const long long i = std::strtoll(t.c_str(), &e, 10);
                     if (errno == 0 && e && *e == '\0') { v->integral = true; v->inum = i; }
+                    else if (errno == ERANGE && t[0] != '-') {     // uint64 past the int64 range
+                        errno = 0;
+                        const unsigned long long u = std::strtoull(t.c_str(), &e, 10);
+                        if (errno == 0 && e && *e == '\0') v->unum = u;
+                    }
                 }
             }
         }
@@ -786,7 +792,7 @@ double fill_f64(const ArrayMeta& m) {
 }
 int64_t fill_i64(const ArrayMeta& m) {
     const JVal& f = m.fill;
-    if (f.t == JVal::Num) return f.integral ? f.inum : to_i64(f.num, 0);
+    if (f.t == JVal::Num) return f.integral ? f.inum : f.unum && m.kind == 'u' ? (int64_t)*f.unum : to_i64(f.num, 0);
     if (f.t == JVal::Bool) return f.b ? 1 : 0;
     return 0;
 }

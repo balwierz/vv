@@ -14,8 +14,8 @@ namespace h5v {
 
 enum class NodeKind { Missing, Group, Array, Other };
 // The value class of an array: Int / Float numbers, String text, Enum
-// (HDF5 enumerations, read as their member names; h5py's {FALSE, TRUE} as
-// booleans), Bool (Zarr's bool), Other (compound, opaque, ...).
+// (HDF5 enumerations, read as their member names), Bool (Zarr's bool, h5py's
+// enumeration {FALSE, TRUE}; 0 / 1 as int64), Other (compound, opaque, ...).
 enum class VClass { Int, Float, String, Enum, Bool, Other };
 
 struct ArrayInfo {

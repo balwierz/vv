@@ -187,6 +187,14 @@ static void unique_column_names(std::vector<std::string>* names, const std::vect
 // (shortest float32 form) and its memory are the stored ones.
 static bool is_float32(const ArrayInfo& ai) { return ai.cls == VClass::Float && ai.itemsize == 4; }
 
+// h5py's boolean: an enumeration of exactly FALSE = 0 and TRUE = 1.
+static bool is_h5py_bool(hid_t t) {
+    if (H5Tget_class(t) != H5T_ENUM || H5Tget_nmembers(t) != 2) return false;
+    int8_t no = 1, yes = 0;
+    return H5Tget_size(t) == 1 && H5Tenum_valueof(t, "FALSE", &no) >= 0 &&
+           H5Tenum_valueof(t, "TRUE", &yes) >= 0 && no == 0 && yes == 1;
+}
+
 static bool is_uint64_dataset(hid_t d) {
     hid_t t = H5Dget_type(d);
     const bool u = H5Tget_class(t) == H5T_INTEGER && H5Tget_size(t) == 8 && H5Tget_sign(t) == H5T_SGN_NONE;
@@ -197,14 +205,28 @@ static bool is_uint64_dataset(hid_t d) {
 // Integer data is read as int64; uint64 data keeps its type, and the int64s a
 // Store returns for it are its bits.
 static bool is_uint64(const ArrayInfo& ai) { return ai.cls == VClass::Int && ai.dtype == "uint64"; }
-static std::shared_ptr<arrow::DataType> int_type(bool u64) { return u64 ? arrow::uint64() : arrow::int64(); }
+// What the int64s stand for: themselves, a uint64's bits, or a boolean (0 / 1).
+enum class IntKind : uint8_t { Int64, UInt64, Bool };
+static IntKind int_kind(const ArrayInfo& ai) {
+    return ai.cls == VClass::Bool ? IntKind::Bool : is_uint64(ai) ? IntKind::UInt64 : IntKind::Int64;
+}
+static bool reads_as_ints(const ArrayInfo& ai) { return ai.cls == VClass::Int || ai.cls == VClass::Bool; }
+static std::shared_ptr<arrow::DataType> int_type(IntKind k) {
+    return k == IntKind::Bool ? arrow::boolean() : k == IntKind::UInt64 ? arrow::uint64() : arrow::int64();
+}
 template <typename Get>
-static arrow::Result<std::shared_ptr<arrow::Array>> int_column(int64_t n, bool u64, Get get) {
+static arrow::Result<std::shared_ptr<arrow::Array>> int_column(int64_t n, IntKind kind, Get get) {
+    if (kind == IntKind::Bool) {
+        arrow::BooleanBuilder flags;
+        ARROW_RETURN_NOT_OK(flags.Reserve(n));
+        for (int64_t i = 0; i < n; ++i) flags.UnsafeAppend(get(i) != 0);
+        return flags.Finish();
+    }
     arrow::TypedBufferBuilder<int64_t> b;
     ARROW_RETURN_NOT_OK(b.Reserve(n));
     for (int64_t i = 0; i < n; ++i) b.UnsafeAppend(get(i));
     ARROW_ASSIGN_OR_RAISE(auto buf, b.Finish());
-    return arrow::MakeArray(arrow::ArrayData::Make(int_type(u64), n, {nullptr, buf}, 0));
+    return arrow::MakeArray(arrow::ArrayData::Make(int_type(kind), n, {nullptr, buf}, 0));
 }
 
 template <typename Get>
@@ -294,7 +316,7 @@ static std::string dtype_to_string(hid_t t) {
                                                           : "string[" +
                               std::to_string(size) + "]";
         case H5T_COMPOUND: return "compound";
-        case H5T_ENUM:     return "enum";
+        case H5T_ENUM:     return is_h5py_bool(t) ? "bool" : "enum";
         case H5T_REFERENCE:return "ref";
         case H5T_OPAQUE:   return "opaque";
         case H5T_BITFIELD: return "bitfield";
@@ -598,7 +620,7 @@ public:
             case H5T_INTEGER: ai.cls = VClass::Int; break;
             case H5T_FLOAT:   ai.cls = VClass::Float; break;
             case H5T_STRING:  ai.cls = VClass::String; break;
-            case H5T_ENUM:    ai.cls = VClass::Enum; break;
+            case H5T_ENUM:    ai.cls = is_h5py_bool(t) ? VClass::Bool : VClass::Enum; break;
             default:          ai.cls = VClass::Other; break;
         }
         ai.dtype = dtype_to_string(t);
@@ -695,7 +717,7 @@ static std::string h5_value_to_string(const Store& store, const std::string& pat
     };
     if (np < 0 || np > max_elems || nd > 1) return descriptor();
     const VClass cls = ai->cls;
-    if (cls != VClass::Int && cls != VClass::Float && cls != VClass::String) return descriptor();
+    if (cls == VClass::Other) return descriptor();
     // uns is informational: an entry that cannot be decoded shows why in its
     // value cell instead of failing the whole tab.
     std::string out;
@@ -1338,7 +1360,7 @@ arrow::Result<std::shared_ptr<arrow::Array>> Hdf5Store::read_member(const std::s
         std::vector<int64_t> buf((size_t)n);
         const bool u64 = tsz == 8 && H5Tget_sign(t) == H5T_SGN_NONE;
         hid_t ms = read_n(u64 ? H5T_NATIVE_UINT64 : H5T_NATIVE_INT64, buf.data()); H5Sclose(ms);
-        if (auto a = int_column((int64_t)n, u64, [&](int64_t i) { return buf[(size_t)i]; }); a.ok()) arr = *a;
+        if (auto a = int_column((int64_t)n, u64 ? IntKind::UInt64 : IntKind::Int64, [&](int64_t i) { return buf[(size_t)i]; }); a.ok()) arr = *a;
     } else if (cls == H5T_FLOAT) {
         std::vector<double> buf((size_t)n);
         hid_t ms = read_n(H5T_NATIVE_DOUBLE, buf.data()); H5Sclose(ms);
@@ -1434,7 +1456,7 @@ arrow::Result<std::shared_ptr<arrow::Array>> Hdf5Store::read_member(const std::s
             } else {
                 std::vector<int64_t> buf((size_t)n * k);
                 hid_t ms = read_n(mt, buf.data()); H5Sclose(ms);
-                if (auto a = int_column((int64_t)buf.size(), u64, [&](int64_t i) { return buf[(size_t)i]; }); a.ok())
+                if (auto a = int_column((int64_t)buf.size(), u64 ? IntKind::UInt64 : IntKind::Int64, [&](int64_t i) { return buf[(size_t)i]; }); a.ok())
                     values = *a;
             }
             H5Tclose(mt);
@@ -1544,6 +1566,17 @@ static int64_t anndata_column_count(const Store& store, const std::string& group
     return n;
 }
 
+// Rows of an AnnData DataFrame group: the length of its index (the codes'
+// of a categorical one, the values' of a nullable one), or -1.
+static int64_t anndata_frame_rows(const Store& store, const std::string& group) {
+    std::string idx = store.attr_string(group, "_index");
+    if (idx.empty()) idx = "_index";
+    for (const char* part : {"", "/codes", "/values"})
+        if (store.kind(group + "/" + idx + part) == NodeKind::Array)
+            if (auto ai = store.info(group + "/" + idx + part); ai && ai->shape.size() == 1) return ai->shape[0];
+    return -1;
+}
+
 // An AnnData categorical as an Arrow dictionary column: the codes are the
 // indices and the categories keep their own type (strings, booleans,
 // numbers), so a categorical of booleans is category[bool], distinct from
@@ -1620,7 +1653,8 @@ class H5ViewportSource final : public TabularSource {
     std::map<std::string, std::shared_ptr<arrow::Array>> dictionaries_;
     int64_t                                              dictionary_bytes_ = 0;
     int64_t       rows_ = 0, full_rows_ = 0, full_cols_ = 0, data_cols_ = 0;
-    bool          frame_ = false, sparse_ = false, csr_ = false, ints_ = false, u64_ = false, f32_ = false;
+    bool          frame_ = false, sparse_ = false, csr_ = false, ints_ = false, f32_ = false;
+    IntKind       int_kind_ = IntKind::Int64;
     arrow::Status status_;
     static constexpr int64_t kBlock           = 128;
     static constexpr int64_t kSparseStep      = 65536;
@@ -1674,7 +1708,8 @@ class H5ViewportSource final : public TabularSource {
         }
         std::vector<int64_t> v((size_t)n);
         ARROW_RETURN_NOT_OK(file_->read_block_i64(c.values, off, n, c.slab, 1, v.data()));
-        return int_column(n, c.type->id() == arrow::Type::UINT64,
+        return int_column(n, c.type->id() == arrow::Type::UINT64 ? IntKind::UInt64
+                             : c.type->id() == arrow::Type::BOOL ? IntKind::Bool : IntKind::Int64,
                           [&](int64_t i) { return v[(size_t)i]; });
     }
 
@@ -1828,14 +1863,14 @@ class H5ViewportSource final : public TabularSource {
             if (!members.empty()) return out->empty() ? skipped : arrow::Status::OK();
         }
         if (ai && ai->shape.size() == 2 && ai->shape[0] >= 0 && ai->shape[1] > 0 &&
-            ai->shape[1] <= 1000 && (ai->cls == VClass::Int || ai->cls == VClass::Float)) {
+            ai->shape[1] <= 1000 && (reads_as_ints(*ai) || ai->cls == VClass::Float)) {
             for (int64_t k = 0; k < ai->shape[1]; ++k) {
                 Column c;
                 c.name   = name + "." + std::to_string(k + 1);
                 c.values = p;
                 c.slab   = k;
                 c.length = ai->shape[0];
-                c.type   = ai->cls == VClass::Int ? int_type(is_uint64(*ai)) : float_type(is_float32(*ai));
+                c.type   = reads_as_ints(*ai) ? int_type(int_kind(*ai)) : float_type(is_float32(*ai));
                 out->push_back(std::move(c));
             }
             return arrow::Status::OK();
@@ -1894,12 +1929,12 @@ class H5ViewportSource final : public TabularSource {
                 auto ai = file_->info(spec_.h5_path);
                 if (!ai || ai->shape.size() != 2)
                     return arrow::Status::Invalid(spec_.h5_path, ": expected 2-D array");
-                if (ai->cls != VClass::Int && ai->cls != VClass::Float)
+                if (!reads_as_ints(*ai) && ai->cls != VClass::Float)
                     return arrow::Status::NotImplemented(spec_.h5_path, ": nonnumeric 2-D array");
                 full_rows_ = ai->shape[0];
                 full_cols_ = ai->shape[1];
-                ints_      = ai->cls == VClass::Int;
-                u64_       = is_uint64(*ai);
+                ints_      = reads_as_ints(*ai);
+                int_kind_  = int_kind(*ai);
                 f32_       = is_float32(*ai);
             }
             if (full_rows_ < 0 || full_cols_ < 0)
@@ -1944,7 +1979,7 @@ class H5ViewportSource final : public TabularSource {
             for (int64_t i = 0; i < data_cols_; ++i)
                 fields.push_back(arrow::field(
                     i < (int64_t)names.size() ? names[(size_t)i] : "col" + std::to_string(i),
-                    ints_ ? int_type(u64_) : float_type(f32_)));
+                    ints_ ? int_type(int_kind_) : float_type(f32_)));
         }
         if (frame_ || data_cols_ <= 1)
             block_ = 8192;
@@ -2134,7 +2169,7 @@ class H5ViewportSource final : public TabularSource {
                     ARROW_RETURN_NOT_OK(
                         file_->read_block_i64(spec_.h5_path, off, n, selected[i], nc, buf.data()));
                     for (size_t j = i; j < end; ++j) {
-                        ARROW_ASSIGN_OR_RAISE(values[selected[j]], int_column(n, u64_, [&](int64_t r) {
+                        ARROW_ASSIGN_OR_RAISE(values[selected[j]], int_column(n, int_kind_, [&](int64_t r) {
                             return buf[(size_t)(r * nc) + j - i]; }));
                     }
                 } else {
@@ -2281,7 +2316,7 @@ public:
         Layout      layout = Layout::Dense;
         int64_t     rows = 0, cols = 0;
         bool        ints = false;            // int64 values, else double
-        bool        u64 = false;             // with ints: uint64 values, as their bits
+        IntKind     int_kind = IntKind::Int64;   // with ints: what they stand for
         bool        f32 = false;             // float32 values (read as double)
         std::string row_header;              // row label column ("" = none)
         std::vector<std::string> row_labels, col_names;
@@ -2535,7 +2570,7 @@ public:
         for (int64_t c = 0; c < plan.cols; ++c)
             fields.push_back(arrow::field(c < (int64_t)plan.col_names.size() ? plan.col_names[(size_t)c]
                                                                              : "col" + std::to_string(c),
-                                          plan.ints ? int_type(plan.u64) : float_type(plan.f32)));
+                                          plan.ints ? int_type(plan.int_kind) : float_type(plan.f32)));
         self->schema_ = arrow::schema(fields);
         self->plan_ = std::move(plan);
         return self;
@@ -2787,7 +2822,7 @@ public:
                 ARROW_RETURN_NOT_OK(b.Finish(&arr));
             } else if (ints_) {
                 const int64_t col = slot(ci);
-                ARROW_ASSIGN_OR_RAISE(arr, int_column(n, plan_.u64, [&](int64_t r) {
+                ARROW_ASSIGN_OR_RAISE(arr, int_column(n, plan_.int_kind, [&](int64_t r) {
                     return iv[(size_t)(r * cols_ + col)]; }));
             } else {
                 const int64_t col = slot(ci);
@@ -2876,7 +2911,7 @@ public:
         self->schema_ = arrow::schema({
             arrow::field(rname, rl ? label_type : arrow::int64()),
             arrow::field(cname, cl ? label_type : arrow::int64()),
-            arrow::field(vname, p.ints ? int_type(p.u64) : float_type(p.f32))});
+            arrow::field(vname, p.ints ? int_type(p.int_kind) : float_type(p.f32))});
         return self;
     }
 
@@ -2938,7 +2973,7 @@ public:
             if (c == 0) ARROW_RETURN_NOT_OK(labels(e.row, row_dict_, &arr));
             else if (c == 1) ARROW_RETURN_NOT_OK(labels(e.col, col_dict_, &arr));
             else if (wide_->plan().ints) {
-                ARROW_ASSIGN_OR_RAISE(arr, int_column((int64_t)e.iv.size(), wide_->plan().u64,
+                ARROW_ASSIGN_OR_RAISE(arr, int_column((int64_t)e.iv.size(), wide_->plan().int_kind,
                                                       [&](int64_t k) { return e.iv[(size_t)k]; }));
             } else {
                 arr = float_column((int64_t)e.dv.size(), wide_->plan().f32,
@@ -3022,7 +3057,7 @@ static std::string matrix_profile(const Store& store, const std::string& path) {
     if (!ai) return "";
     const std::string dtype = ai->dtype;
     const VClass cls = ai->cls;
-    if (cls != VClass::Int && cls != VClass::Float) return dtype;
+    if (cls != VClass::Int && cls != VClass::Bool && cls != VClass::Float) return dtype;
 
     // The sample: a leading run of stored values (sparse) or leading rows.
     std::vector<double> v;
@@ -3069,6 +3104,8 @@ static std::string matrix_profile(const Store& store, const std::string& path) {
     if (!sparse) out += ", " + pct(100.0 * (double)zeros / (double)v.size()) + " zero";
     if (mx == 0 && mn == 0)
         out += ", all zero";
+    else if (cls == VClass::Bool)
+        out += ", boolean";
     else if (cls == VClass::Int)
         out += ", integer dtype";
     else if (whole && mn >= 0)
@@ -3419,6 +3456,11 @@ static std::vector<OpenSpec> scan_anndata(const Store& store, const std::string&
         }
     }
 
+    // The frames' own lengths: X may be absent, or null.
+    if (is_grp("obs"))
+        if (const int64_t n = anndata_frame_rows(store, at("obs")); n >= 0) x_rows = n;
+    if (is_grp("var"))
+        if (const int64_t n = anndata_frame_rows(store, at("var")); n >= 0) x_cols = n;
     if (is_grp("obs")) {
         add("obs", std::to_string(x_rows) + " rows, " +
                     std::to_string(anndata_column_count(store, at("obs"))) + " columns");
@@ -3438,7 +3480,14 @@ static std::vector<OpenSpec> scan_anndata(const Store& store, const std::string&
         if (!is_grp(parent_name)) return;
         const std::string g = at(parent_name);
         auto names = store.children(g);
+        std::string flat;       // entries without two dimensions (MuData's masks): no tab
         for (const auto& nm : names) {
+            if (store.kind(g + "/" + nm) == NodeKind::Array)
+                if (auto ai = store.info(g + "/" + nm); ai && ai->shape.size() != 2) {
+                    flat += (flat.empty() ? "" : ", ") + nm + " (" + ai->dtype + ", " +
+                            std::to_string(ai->shape.size()) + "-D)";
+                    continue;
+                }
             OpenSpec s{k, g + "/" + nm,
                        std::string(parent_name) + "[" + nm + "]",
                        footer_kind, axes, nm};
@@ -3461,7 +3510,7 @@ static std::vector<OpenSpec> scan_anndata(const Store& store, const std::string&
             specs.push_back(std::move(s));
         }
         if (!names.empty())
-            add(parent_name, std::to_string(names.size()) + " entries");
+            add(parent_name, std::to_string(names.size()) + " entries" + (flat.empty() ? "" : "; no tab: " + flat));
         // layers mirror X: profile each, so raw counts stored as a layer show.
         if (axes == AnnMatrixAxes::ObsByVar)
             for (const auto& nm : names) {
@@ -3540,6 +3589,7 @@ static std::vector<OpenSpec> scan_anndata(const Store& store, const std::string&
             }
         }
         if (is_grp("raw/var")) {
+            if (const int64_t n = anndata_frame_rows(store, at("raw/var")); n >= 0) raw_cols = n;
             add("raw.var", std::to_string(raw_cols) + " rows, " +
                            std::to_string(anndata_column_count(store, at("raw/var"))) + " columns");
             specs.push_back({OpenSpec::Kind::DataFrame, at("raw/var"), "raw.var", ""});
@@ -3891,8 +3941,8 @@ static std::vector<OpenSpec> scan_loom(const Store& store) {
 // is_float32); false for anything else (text, compound), which is not
 // streamed.
 static bool h5_dense_value_type(const ArrayInfo& ai, bool* ints) {
-    *ints = ai.cls == VClass::Int;
-    return ai.cls == VClass::Int || ai.cls == VClass::Float;
+    *ints = reads_as_ints(ai);
+    return *ints || ai.cls == VClass::Float;
 }
 
 // --matrix long for a matrix tab: the whole matrix as entry rows; nullptr for
@@ -3942,7 +3992,7 @@ static std::unique_ptr<TabularSource> make_h5_matrix_stream(const StorePtr& file
         loom_dims(store, spec.h5_path, &r, &c);
         const bool numeric = h5_dense_value_type(*ai, &p.ints);
         if (!numeric) return nullptr;
-        p.u64 = is_uint64(*ai);
+        p.int_kind = int_kind(*ai);
         p.f32 = is_float32(*ai);
         p.rows = r; p.cols = c;
         p.format = spec.kind == OpenSpec::Kind::Matrix2D ? "AnnData" : store.format_name();
@@ -3988,7 +4038,7 @@ static std::unique_ptr<TabularSource> make_h5_matrix_stream(const StorePtr& file
         loom_dims(store, spec.h5_path, &G, &C);
         const bool numeric = h5_dense_value_type(*ai, &p.ints);
         if (!numeric) return nullptr;
-        p.u64 = is_uint64(*ai);
+        p.int_kind = int_kind(*ai);
         p.f32 = is_float32(*ai);
         p.layout = Layout::DenseT; p.rows = C; p.cols = G;
         const std::string cell_attr = loom_label_attr(store, "col_attrs", kLoomCellIds);
@@ -4078,6 +4128,18 @@ std::string Hdf5Source::open_first(const std::string& path,
     return open_store(std::move(store), path, out, matrix_long);
 }
 
+// --matrix long: matrix tabs become entry rows of the whole matrix, and their
+// label says "(long)".
+static void set_long_form(std::vector<OpenSpec>& specs) {
+    using K = OpenSpec::Kind;
+    for (auto& sp : specs) {
+        if (sp.kind != K::Matrix2D && sp.kind != K::Dataset2D && sp.kind != K::Sparse &&
+            sp.kind != K::TenxMatrix && sp.kind != K::LoomMatrix) continue;
+        sp.long_form = true;
+        sp.display += " (long)";
+    }
+}
+
 std::string Hdf5Source::open_store(StorePtr store, const std::string& path,
                                    std::unique_ptr<Hdf5Source>* out, bool matrix_long) {
     const Store& st = *store;
@@ -4100,13 +4162,21 @@ std::string Hdf5Source::open_store(StorePtr store, const std::string& path,
         summary += "modalities\t";
         for (size_t i = 0; i < mods.size(); ++i) summary += (i ? ", " : "") + mods[i];
         summary += "\n";
-        for (const char* df : {"obs", "var"})
-            if (st.kind(std::string("/") + df) == NodeKind::Group) {
-                summary += std::string(df) + "\t" +
-                           std::to_string(anndata_column_count(st, std::string("/") + df)) +
-                           " columns (joint, all modalities)\n";
-                specs.push_back({OpenSpec::Kind::DataFrame, std::string("/") + df, df, "joint"});
+        // The joint obs / var, obsm / varm, obsp / varp and uns lie at the root
+        // as an AnnData's do.
+        for (OpenSpec sp : scan_anndata(st, "")) {
+            if (sp.kind == OpenSpec::Kind::Summary) {
+                std::stringstream ss(sp.footer_hint);
+                for (std::string line; std::getline(ss, line);) {
+                    if (line.rfind("format\t", 0) == 0 || line.rfind("root-encoding\t", 0) == 0 ||
+                        line.rfind(kSummaryDefer, 0) == 0) continue;
+                    summary += line + " (joint, all modalities)\n";
+                }
+                continue;
             }
+            if (sp.kind == OpenSpec::Kind::DataFrame && sp.footer_hint.empty()) sp.footer_hint = "joint";
+            specs.push_back(std::move(sp));
+        }
         std::string storage;
         if (int64_t fsz = st.total_bytes(); fsz >= 0)
             storage += "file size\t" + h5_size_label((double)fsz) + "\n";
@@ -4136,6 +4206,7 @@ std::string Hdf5Source::open_store(StorePtr store, const std::string& path,
         }
         specs.insert(specs.begin(), OpenSpec{OpenSpec::Kind::Summary, "/", "summary", summary});
         specs.front().storage = storage;
+        if (matrix_long) set_long_form(specs);
         *out = first_tab(path, std::move(store), specs);
         return "";
     }
@@ -4148,17 +4219,7 @@ std::string Hdf5Source::open_store(StorePtr store, const std::string& path,
                                 : is_loom(st) ? scan_loom(st)
                                 : scan_generic(st);
     if (specs.empty()) return "'" + path + "': no viewable " + st.format_name() + " datasets";
-    // --matrix long: matrix tabs become entry rows of the whole matrix, and
-    // their label says "(long)".
-    if (matrix_long)
-        for (auto& sp : specs) {
-            using K = OpenSpec::Kind;
-            if (sp.kind != K::Matrix2D && sp.kind != K::Dataset2D && sp.kind != K::Sparse &&
-                sp.kind != K::TenxMatrix && sp.kind != K::LoomMatrix) continue;
-            sp.long_form = true;
-            sp.display += " (long)";
-        }
-
+    if (matrix_long) set_long_form(specs);
     *out = first_tab(path, std::move(store), specs);
     return "";
 }
