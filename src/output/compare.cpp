@@ -410,7 +410,13 @@ public:
         keys.resize((size_t)n);
         cells.resize((size_t)n);
         constexpr int64_t kRun = 4096;
-        const auto st = arrow::internal::ParallelFor((int)((n + kRun - 1) / kRun), [&](int part) {
+        bool threads = true;
+        for (int k = 0; k < t_->num_columns(); ++k) {
+            const arrow::Array& a = *t_->column(k)->chunk(0);
+            threads = threads && format_thread_safe(*a.type());
+            prepare_parallel_format(a);
+        }
+        const auto st = arrow::internal::OptionalParallelFor(threads, (int)((n + kRun - 1) / kRun), [&](int part) {
             ExactFloats exact;                       // per thread
             std::string s;
             for (int64_t r = part * kRun; r < std::min(n, (part + 1) * kRun); ++r) {

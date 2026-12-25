@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- `--diff --key` on tables with categorical (dictionary) columns could crash:
+  several threads built a column's dictionary at the same time.
+
 ## [1.40.0] - 2026-12-24
 
 Three changes can alter the output of existing commands: a row that overlaps

@@ -143,5 +143,21 @@ check("unknown key", (rc, "nope" in err), (1, True))
 rc, _, err = vv("--key", "id", pa)
 check("--key alone", (rc, "--key needs --diff" in err), (2, True))
 
+# Categorical columns: their cells are formatted on several threads.
+try:
+    import pyarrow as pa_
+    import pyarrow.feather as feather
+except ImportError:
+    pa_ = None
+if pa_:
+    n = 400000
+    cat = pa_.array([f"v{i % 50}" for i in range(n)]).dictionary_encode()
+    table = pa_.table({"id": list(range(n)), **{f"c{k}": cat for k in range(12)}})
+    files = [os.path.join(OUT, f) for f in ("cat1.feather", "cat2.feather")]
+    for f in files:
+        feather.write_feather(table, f, chunksize=16384)
+    got = {vv("--diff", "--key", "id,c0", *files)[:2] for _ in range(5)}
+    check("categorical columns", got, {(0, "same: 400000 rows, 13 columns\n")})
+
 print(f"diff --key: {checks} checks, {failed} failed (seed {SEED})")
 sys.exit(1 if failed else 0)
