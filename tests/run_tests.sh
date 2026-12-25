@@ -4971,6 +4971,27 @@ for EXT in ods fods; do
         "p,q;xn,y;3,4;"
 done
 
+# ODS text: text:s is spaces, text:line-break and a new text:p are line breaks,
+# white space in the XML collapses, and a comment is no part of the cell. A
+# column with a text code stays text.
+python3 - "$TMP/text.fods" <<'PYEOF'
+import sys
+NS = ('xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+      'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+      'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"')
+cell = lambda v: f'<table:table-cell office:value-type="string">{v}</table:table-cell>'
+rows = [["<text:p>a</text:p>", "<text:p>id</text:p>", "<text:p>n</text:p>"],
+        ['<office:annotation><text:p>note</text:p></office:annotation><text:p>x<text:s text:c="3"/>y\n    z</text:p>',
+         "<text:p>1.10</text:p>", "<text:p>5</text:p>"],
+        ["<text:p>l1</text:p><text:p>l2<text:line-break/>l3</text:p>", "<text:p>8</text:p>", "<text:p>6</text:p>"]]
+open(sys.argv[1], "w").write(
+    f'<?xml version="1.0"?><office:document {NS}><office:body><office:spreadsheet><table:table table:name="s">' +
+    "".join("<table:table-row>" + "".join(map(cell, r)) + "</table:table-row>" for r in rows) +
+    "</table:table></office:spreadsheet></office:body></office:document>")
+PYEOF
+assert_eq_file_inline "ods_cell_text" "$("$VV" --json "$TMP/text.fods" | tr -d '\n')" \
+    '[{"a": "x   y z", "id": "1.10", "n": 5},{"a": "l1\nl2\nl3", "id": "8", "n": 6}]'
+
 # AnnData (.h5ad) — first tab is the summary; siblings are obs / var /
 # X-preview / obsm[X_umap]. Footer reports sibling count.
 if [ -f "$DATA/tiny.h5ad" ]; then

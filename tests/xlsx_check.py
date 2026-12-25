@@ -217,6 +217,36 @@ codes = "".join(f"<row>{T % i}</row>" for i in list(range(1000, 1400)) + ["007",
 write("codes.xlsx", [("s", HEAD + codes)])
 check("codes stay text", tsv("codes.xlsx").split()[-2:], ["007", "12345678901234567890"])
 
+# A column is text when a text cell of it would not survive the conversion,
+# wherever the cell is; text that would (12, 2.5, a date) does not hold it back.
+def column(*cells):
+    write("col.xlsx", [("s", HEAD + "".join(f"<row>{c}</row>" for c in cells))])
+    rc, out, err = vv("--schema", "col.xlsx")
+    return tsv("col.xlsx").split("\n")[1:-1], next((x.split()[1] for x in out.split("\n") if x.startswith("v ")), err)
+
+
+N = "<c><v>%s</v></c>"
+for text in ("2310009E13", "1.10", "007", "TRUE", "10:30", "0x1F", "+5", "12345678901234567", "2024-01-05T10:30:00"):
+    check(f"text {text} is kept", column(T % text, T % text), ([text, text], "string"))
+check("kept after 400 numbers", column(*[N % i for i in range(400)], T % "0010")[1], "string")
+for text, kind in (("12", "int64"), ("-3", "int64"), ("2.5", "double"), ("2024-01-05", "date32[day]"), ("true", "bool"),
+                   ("2024-01-05 10:30:00", "timestamp[s]"), ("10:30:00", "time32[s]")):
+    check(f"text {text} is typed", column(T % text, T % text), ([text, text], kind))
+check("numbers and a text number", column(N % "1", T % "2"), (["1", "2"], "int64"))
+
+# A header with a line break, and two columns of one name: only the second
+# holds codes.
+write("header.xlsx", [("s", "<row>" + T % "a&#10;b" + T % "d" + T % "d" + "</row><row>" + T % "1" + T % "5" + T % "007" + "</row>")])
+check("a line break in a header", tsv("header.xlsx"), '"a\nb"\td\td\n1\t5\t007\n')
+write("only_header.xlsx", [("s", HEAD)])
+check("a header alone", tsv("only_header.xlsx"), "v\n")
+
+# Conditional formatting (<dxf>) lists number formats whose ids may be a cell's.
+write("dxf.xlsx", [("s", HEAD + '<row><c s="1"><v>45350</v></c></row>')],
+      styles='<numFmts><numFmt numFmtId="164" formatCode="0.0"/></numFmts><cellXfs><xf numFmtId="0"/><xf numFmtId="164"/></cellXfs>'
+             '<dxfs><dxf><numFmt numFmtId="164" formatCode="yyyy-mm-dd"/></dxf></dxfs>')
+check("a number format of a <dxf>", tsv("dxf.xlsx"), "v\n45350\n")
+
 for name, body, word in (
     ("bad_string.xlsx", '<row><c t="s"><v>9</v></c></row>', "shared string"),
     ("bad_column.xlsx", '<row><c r="ZZZZZZZ1"><v>9</v></c></row>', "XFD"),

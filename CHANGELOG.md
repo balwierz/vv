@@ -65,6 +65,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   qualities, as samtools does; `--decode-pileup` counts the `#` that
   `samtools mpileup --reverse-del` writes for a deletion on the reverse strand.
 - `--pileup` works on a SAM file; it was ignored.
+- xlsx / ODS: a column with a text cell that a number, boolean or time would
+  not print back (`2310009E13`, `1.10`, `007`, `TRUE`, `10:30`, ids past 2^53)
+  stays text, wherever in the sheet the cell is. `2310009E13` became
+  `2.310009e+19`. Text such as `12` or `2024-01-05` is still typed.
+- xlsx: number formats of conditional formatting no longer turn numbers into
+  dates. ODS: a cell keeps its line breaks and repeated spaces, and a comment
+  is not part of its text.
 - `--contigs` finds BAM, CRAM, SAM, VCF and BCF by content, whatever the name.
 
 ## [1.40.0] - 2026-12-24

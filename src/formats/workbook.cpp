@@ -4,6 +4,7 @@
 // In-memory tables and spreadsheets (xlsx, ods).
 
 #include "internal.hpp"
+#include <arrow/util/value_parsing.h>
 #include <functional>
 
 // ── Workbook source (xlsx, ods) ──────────────────────────────────────────────
@@ -35,11 +36,10 @@ static void csv_append_quoted(std::string& out, const char* s) {
 
 // Parse a complete CSV byte buffer into an arrow::Table via Arrow's CSV
 // TableReader. Type inference (int / float / bool / ISO-8601 date /
-// string) is whatever Arrow's CSV converter does. Shared between the
-// WorkbookSource subclasses (xlsx, ods) — both stream their sheet bodies
-// into an in-memory CSV first, then run them through this helper.
+// string) is whatever Arrow's CSV converter does. For the tables of Markdown
+// and HTML documents; a spreadsheet's go through SheetRows.
 arrow::Result<std::shared_ptr<arrow::Table>>
-csv_buffer_to_table(const std::string& buf, const std::vector<bool>& text_cols) {
+csv_buffer_to_table(const std::string& buf) {
     auto in_buf = std::make_shared<arrow::Buffer>(
         reinterpret_cast<const uint8_t*>(buf.data()), (int64_t)buf.size());
     auto in_stream = std::make_shared<arrow::io::BufferReader>(in_buf);
@@ -69,8 +69,6 @@ csv_buffer_to_table(const std::string& buf, const std::vector<bool>& text_cols) 
         }
         for (const auto& name : leading_zero_columns(sample, ',', header))
             copts.column_types[name] = arrow::utf8();
-        for (size_t c = 0; c < header.size() && c < text_cols.size(); ++c)
-            if (text_cols[c]) copts.column_types[header[c]] = arrow::utf8();
     }
     // A cell's text may have line breaks; blocks are then cut outside quotes.
     popts.newlines_in_values = buf.find('"') != std::string::npos;
@@ -80,30 +78,99 @@ csv_buffer_to_table(const std::string& buf, const std::vector<bool>& text_cols) 
     return reader->Read();
 }
 
-// Assemble per-row CSV fragments (each a comma-joined run of quoted cells, with
-// no trailing padding) into one buffer where *every* row is padded out to the
-// widest row. Workbook readers used to lock the column count to the first
-// (header) row and only pad shorter rows; a later row with *more* columns than
-// the header then made Arrow's CSV reader reject the whole sheet as ragged.
-// Padding to the maximum keeps that data instead of dropping the sheet. Header
-// cells past the original header width are given synthetic "colN" names (N =
-// 1-based column position) so the widened header has no duplicate empty names.
-static std::string assemble_ragged_csv(const std::vector<std::string>& rows,
-                                       const std::vector<size_t>& widths) {
-    size_t max_cols = 0;
-    for (size_t w : widths) max_cols = std::max(max_cols, w);
-    std::string buf;
-    for (size_t i = 0; i < rows.size(); ++i) {
-        buf += rows[i];
-        for (size_t c = widths[i]; c < max_cols; ++c) {
-            buf += ',';
-            if (i == 0)                       // name the header's overflow cols
-                buf += "col" + std::to_string(c + 1);
-        }
-        buf += '\n';
+// Whether Arrow's CSV reader would read this text cell as another value than
+// the one it shows: 007, 1.10, 2310009E13, a 20-digit id, TRUE, 10:30. Text
+// such as 12 or 2024-01-05 converts and prints the same.
+static bool text_changes_on_conversion(const std::string& v) {
+    const size_t a = v.find_first_not_of(" \t"), b = v.find_last_not_of(" \t");
+    if (a == std::string::npos) return false;
+    const char c = v[a];
+    // How every number, date, inf / nan, true and false begins.
+    if (!(c >= '0' && c <= '9') && !std::strchr("+-.iInNtTfF", c)) return false;
+    const std::string t = v.substr(a, b - a + 1);
+    int64_t i = 0;
+    double d = 0;
+    if (arrow::internal::ParseValue<arrow::Int64Type>(t.data(), t.size(), &i))
+        // Past 2^53 a decimal elsewhere in the column would round it.
+        return std::to_string(i) != v || i > (int64_t(1) << 53) || i < -(int64_t(1) << 53);
+    if (arrow::internal::ParseValue<arrow::DoubleType>(t.data(), t.size(), &d)) {
+        char buf[40];
+        return std::string_view(buf, exact_float_chars(d, false, buf)) != v;
     }
-    return buf;
+    if (t == "True" || t == "TRUE" || t == "False" || t == "FALSE") return true;
+    if (t.find_first_not_of("0123456789-:.TZ +") != std::string::npos || t.find_first_of("-:") == std::string::npos)
+        return false;
+    // Dates and times print as 2024-01-05, 10:30:00 and 2024-01-05 10:30:00.
+    static const char* const kShown[] = {"dddd-dd-dd", "dd:dd:dd", "dddd-dd-dd dd:dd:dd"};
+    for (const char* shape : kShown) {
+        bool same = std::strlen(shape) == v.size();
+        for (size_t k = 0; same && k < v.size(); ++k)
+            same = shape[k] == 'd' ? v[k] >= '0' && v[k] <= '9' : v[k] == shape[k];
+        if (same) return false;
+    }
+    return true;
 }
+
+// A sheet's rows on their way to an Arrow table: the first one names the
+// columns, the others are kept as CSV text whose column types Arrow's reader
+// infers. Rows may differ in width: each is padded to the widest, and a column
+// past the first row is named "colN".
+struct SheetRows {
+    std::vector<std::string> names;
+    std::vector<std::string> rows;       // comma-joined, without padding
+    std::vector<size_t>      widths;
+    std::vector<bool>        text_cols;  // some text cell would change on conversion
+    bool                     has_names = false;
+
+    bool empty() const { return !has_names; }
+    // A cell stored as text, in column `col` of a row below the names.
+    void note_text(size_t col, const std::string& v) {
+        if (col < text_cols.size() && text_cols[col]) return;
+        if (!text_changes_on_conversion(v)) return;
+        if (text_cols.size() <= col) text_cols.resize(col + 1);
+        text_cols[col] = true;
+    }
+    size_t width() const {
+        size_t w = names.size();
+        for (size_t x : widths) w = std::max(w, x);
+        return w;
+    }
+
+    arrow::Result<std::shared_ptr<arrow::Table>> table() const {
+        const size_t n = width();
+        std::vector<std::string> shown = names;
+        for (size_t c = shown.size(); c < n; ++c) shown.push_back("col" + std::to_string(c + 1));
+        if (rows.empty()) {
+            arrow::FieldVector fields;
+            for (const auto& name : shown) fields.push_back(arrow::field(name, arrow::null()));
+            return arrow::Table::MakeEmpty(arrow::schema(fields));
+        }
+        size_t bytes = 0;
+        for (size_t i = 0; i < rows.size(); ++i) bytes += rows[i].size() + (n - widths[i]) + 1;
+        std::string buf;
+        buf.reserve(bytes);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            buf += rows[i];
+            buf.append(n - widths[i], ',');
+            buf += '\n';
+        }
+        auto ropts = arrow::csv::ReadOptions::Defaults();
+        auto popts = arrow::csv::ParseOptions::Defaults();
+        auto copts = arrow::csv::ConvertOptions::Defaults();
+        popts.newlines_in_values = buf.find('"') != std::string::npos;
+        copts.strings_can_be_null = true;          // empty cell → null
+        // By position: two columns may share a name.
+        for (size_t c = 0; c < n; ++c) {
+            ropts.column_names.push_back(std::to_string(c));
+            if (c < text_cols.size() && text_cols[c]) copts.column_types[ropts.column_names.back()] = arrow::utf8();
+        }
+        ARROW_ASSIGN_OR_RAISE(auto reader, arrow::csv::TableReader::Make(
+            arrow::io::default_io_context(),
+            std::make_shared<arrow::io::BufferReader>(arrow::Buffer::FromString(std::move(buf))), ropts, popts, copts));
+        ARROW_ASSIGN_OR_RAISE(auto table, reader->Read());
+        return table->RenameColumns(shown);
+    }
+};
 
 // ── Excel (.xlsx / .xlsm) source ─────────────────────────────────────────────
 //
@@ -115,7 +182,7 @@ static std::string assemble_ragged_csv(const std::vector<std::string>& rows,
 //   xl/sharedStrings.xml           → the text of cells of type "s"
 //   xl/worksheets/sheetN.xml       → <row><c r="B2" s="style" t="type"><v>…
 // Element names may carry any namespace prefix, so only local names count.
-// A sheet's cells become CSV text for csv_buffer_to_table, as ODS's do.
+// A sheet's cells become SheetRows, as ODS's do.
 
 namespace {
 const char* xml_local(const char* name) {
@@ -428,17 +495,24 @@ std::string open_xlsx_book(const std::string& path, XlsxBook* book) {
         std::map<int, NumberKind> custom;
         std::vector<int> formats;
         bool in_xfs = false;
+        // A <dxf> (conditional formatting) has <numFmt> elements of its own,
+        // whose ids are not the cells'.
+        bool in_formats = false;
         void start(const char* name, const char** atts) override {
             if (xml_is(name, "cellXfs")) in_xfs = true;
+            if (xml_is(name, "numFmts")) in_formats = true;
             const char* id = xml_attr(atts, "numFmtId");
-            if (xml_is(name, "numFmt")) {
+            if (in_formats && xml_is(name, "numFmt")) {
                 const char* code = xml_attr(atts, "formatCode");
                 if (id && code) custom[std::atoi(id)] = number_kind_of_code(code);
             } else if (in_xfs && xml_is(name, "xf")) {
                 formats.push_back(id ? std::atoi(id) : 0);
             }
         }
-        void end(const char* name) override { if (xml_is(name, "cellXfs")) in_xfs = false; }
+        void end(const char* name) override {
+            if (xml_is(name, "cellXfs")) in_xfs = false;
+            if (xml_is(name, "numFmts")) in_formats = false;
+        }
     } st;
     none = false;
     if (auto e = zip_xml_parse(path, styles, &st, &none); !e.empty()) return e;
@@ -456,11 +530,7 @@ struct XlsxSheetH final : XmlHandler {
     bool   probe = false;        // only find out whether any cell has a value
     bool   any = false;
     std::string error;
-    std::vector<std::string> rows;
-    std::vector<size_t>      widths;
-    // Columns with text that is made of digits but is no number (007, a
-    // 20-digit id): they stay text.
-    std::vector<bool>        text_cols;
+    SheetRows   out;
 
     static constexpr int kMaxCols = 16384;       // XFD, Excel's last column
 
@@ -515,7 +585,9 @@ struct XlsxSheetH final : XmlHandler {
         else if (in_cell && xml_is(name, "c")) { in_cell = false; cell(); }
         else if (in_row && xml_is(name, "row")) {
             in_row = false;
-            if (written) { rows.push_back(line); widths.push_back((size_t)written); }
+            if (!written) return;
+            if (out.has_names) { out.rows.push_back(line); out.widths.push_back((size_t)written); }
+            else out.has_names = true;
         } else if (xml_is(name, "sheetData") && !stopped) {
             stop();   // what follows (merges, links, drawings) is not needed
         }
@@ -529,7 +601,7 @@ struct XlsxSheetH final : XmlHandler {
             case 's': {
                 const std::optional<size_t> i = index_of(value);
                 if (!i || *i >= strings->size()) {
-                    error = "a cell of row " + std::to_string(rows.size() + 1) + " refers to shared string " +
+                    error = "a cell of row " + std::to_string(row_number()) + " refers to shared string " +
                             value + " of " + std::to_string(strings->size());
                     stop();
                     return;
@@ -545,27 +617,26 @@ struct XlsxSheetH final : XmlHandler {
         }
         if (v->empty()) return;
         if (col >= kMaxCols || col < written) {
-            error = "a cell of row " + std::to_string(rows.size() + 1) + " has a column out of order or past XFD";
+            error = "a cell of row " + std::to_string(row_number()) + " has a column out of order or past XFD";
             stop();
             return;
         }
         any = true;
-        if (is_text && !rows.empty() && is_digit_code(*v)) {
-            if (text_cols.size() <= (size_t)col) text_cols.resize((size_t)col + 1);
-            text_cols[(size_t)col] = true;
+        if (!out.has_names) {
+            out.names.resize((size_t)col);
+            out.names.push_back(*v);
+        } else {
+            if (is_text) out.note_text((size_t)col, *v);
+            line.append((size_t)(col - written + (written ? 1 : 0)), ',');
+            csv_append_quoted(line, v->c_str());
         }
-        line.append((size_t)(col - written + (written ? 1 : 0)), ',');
-        csv_append_quoted(line, v->c_str());
         written = col + 1;
     }
+    size_t row_number() const { return out.rows.size() + (out.has_names ? 2 : 1); }
     static std::optional<size_t> index_of(const std::string& s) {
         size_t v = 0;
         const auto r = std::from_chars(s.data(), s.data() + s.size(), v);
         return r.ec == std::errc() && r.ptr == s.data() + s.size() ? std::optional<size_t>(v) : std::nullopt;
-    }
-    static bool is_digit_code(const std::string& s) {
-        for (unsigned char c : s) if (!std::isdigit(c)) return false;
-        return s.size() > 18 || (s.size() > 1 && s[0] == '0');
     }
     // A date style turns the serial into a date. Excel stores 5.1 as
     // 5.0999999999999996: write the shortest text of the same double.
@@ -600,13 +671,12 @@ arrow::Result<std::shared_ptr<arrow::Table>> xlsx_sheet_to_table(const XlsxBook&
     if (!err.empty()) return arrow::Status::IOError(err);
     // Every row is padded to the widest: one stray cell in a far column of a
     // long sheet is gigabytes of commas.
-    size_t widest = 0;
-    for (size_t w : h.widths) widest = std::max(widest, w);
-    if (widest * h.rows.size() > (size_t(1) << 30))
-        return arrow::Status::CapacityError("'", book.path, "': sheet '", sheet.name, "' has ", h.rows.size(),
+    const size_t widest = h.out.width();
+    if (widest * h.out.rows.size() > (size_t(1) << 30))
+        return arrow::Status::CapacityError("'", book.path, "': sheet '", sheet.name, "' has ", h.out.rows.size() + 1,
                                             " rows of ", widest, " columns, too many to read");
-    if (h.rows.empty()) return arrow::Table::Make(arrow::schema({}), std::vector<std::shared_ptr<arrow::ChunkedArray>>{}, 0);
-    return csv_buffer_to_table(assemble_ragged_csv(h.rows, h.widths), h.text_cols);
+    if (h.out.empty()) return arrow::Table::Make(arrow::schema({}), std::vector<std::shared_ptr<arrow::ChunkedArray>>{}, 0);
+    return h.out.table();
 }
 }  // namespace
 
@@ -718,8 +788,7 @@ std::string open_xlsx_source(const std::string& path, std::unique_ptr<TabularSou
 //
 // .ods is a ZIP archive whose `content.xml` carries the spreadsheet body
 // in OpenDocument SpreadsheetML. We unzip content.xml with minizip and
-// SAX-parse it with expat, emitting per-sheet CSV buffers that hit the
-// same WorkbookSource pipeline as the xlsx reader.
+// SAX-parse it with expat into SheetRows, as the xlsx reader does.
 //
 // Element grammar (only the parts we care about):
 //   <table:table table:name="…">                  ← sheet
@@ -782,7 +851,7 @@ struct OdsParserState {
     int          target = -1;
     bool         stop_after_target = false;  // stop parsing once it closes
     int          found = -1;                 // position of the sheet kept
-    std::string  csv;                        // its CSV text
+    SheetRows    kept;                       // its rows
     bool         collect = false;            // keeping the current sheet's rows
     XML_Parser   parser = nullptr;
     bool         stopped = false;
@@ -792,6 +861,7 @@ struct OdsParserState {
     std::string row_csv;                 // bytes for the current row (un-terminated)
     std::vector<std::string> row_cells;  // cells buffered for trailing-empty trim
     std::vector<int>         row_repeat; // repeat count per buffered cell
+    std::vector<bool>        row_text;   // whether the cell is stored as text
     int          row_repeat_count = 1;   // table:number-rows-repeated for this row
     bool         in_sheet = false;
 
@@ -803,12 +873,11 @@ struct OdsParserState {
     std::string  cell_typed_value;        // office:value / date-value / boolean-value
     std::string  cell_text;               // accumulated <text:p>
     bool         in_text_p = false;
+    int          cell_paragraphs = 0;     // text:p children of the cell so far
+    bool         after_space = false;     // white space in the XML now adds nothing
+    int          note_depth = 0;          // cell_depth of an open comment; 0: none
 
-    // Buffered rows for the current sheet (one comma-joined CSV fragment per
-    // row, plus its field count); assembled with max-width padding at sheet
-    // close so a row wider than the header doesn't make Arrow reject the sheet.
-    std::vector<std::string> sheet_rows;
-    std::vector<size_t>      sheet_widths;
+    SheetRows    rows;                    // the current sheet's
 
     static const char* attr(const char** atts, const char* key) {
         for (int i = 0; atts && atts[i]; i += 2)
@@ -822,10 +891,28 @@ static void XMLCALL ods_start(void* ud, const char* name, const char** atts) {
     auto* s = static_cast<OdsParserState*>(ud);
     // Everything inside a cell is that cell's content, a table:table too:
     // only its text:p text is kept, joined to the cell's. A sheet is a
-    // table:table outside any cell.
+    // table:table outside any cell. A comment (office:annotation) is no part of
+    // the text. White space is written as elements: text:s is spaces.
     if (s->cell_depth > 0) {
         s->cell_depth++;
-        if (std::strcmp(name, "text:p") == 0) s->in_text_p = true;
+        if (s->note_depth) return;
+        if (std::strcmp(name, "office:annotation") == 0) {
+            s->note_depth = s->cell_depth;
+        } else if (std::strcmp(name, "text:p") == 0) {
+            if (s->cell_depth == 2 && s->cell_paragraphs++) s->cell_text += '\n';
+            s->in_text_p = true;
+            s->after_space = true;
+        } else if (s->in_text_p && std::strcmp(name, "text:s") == 0) {
+            const char* c = OdsParserState::attr(atts, "text:c");
+            s->cell_text.append((size_t)std::clamp(c ? std::atoi(c) : 1, 1, 32767), ' ');
+            s->after_space = false;
+        } else if (s->in_text_p && std::strcmp(name, "text:tab") == 0) {
+            s->cell_text += '\t';
+            s->after_space = false;
+        } else if (s->in_text_p && std::strcmp(name, "text:line-break") == 0) {
+            s->cell_text += '\n';
+            s->after_space = true;
+        }
         return;
     }
     if (std::strcmp(name, "table:table") == 0) {
@@ -837,11 +924,11 @@ static void XMLCALL ods_start(void* ud, const char* name, const char** atts) {
         s->in_sheet = true;
         s->collect = s->found < 0 &&
                      (s->target < 0 || s->target == (int)s->sheets.size() - 1);
-        s->sheet_rows.clear();
-        s->sheet_widths.clear();
+        s->rows = {};
     } else if (s->in_sheet && std::strcmp(name, "table:table-row") == 0) {
         s->row_cells.clear();
         s->row_repeat.clear();
+        s->row_text.clear();
         // table:number-rows-repeated repeats the whole row N times. Empty
         // repeated rows (trailing/filler) are still dropped by the
         // trailing-empty trim at row close; a *non-empty* repeated row is
@@ -867,6 +954,7 @@ static void XMLCALL ods_start(void* ud, const char* name, const char** atts) {
         s->cell_value_type.clear();
         s->cell_typed_value.clear();
         s->cell_text.clear();
+        s->cell_paragraphs = 0;
         if (!s->cell_covered) {
             if (auto v = OdsParserState::attr(atts, "office:value-type"))
                 s->cell_value_type = v;
@@ -889,13 +977,23 @@ static void XMLCALL ods_start(void* ud, const char* name, const char** atts) {
 
 static void XMLCALL ods_chardata(void* ud, const char* data, int len) {
     auto* s = static_cast<OdsParserState*>(ud);
-    if (s->cell_depth > 0 && s->in_text_p)
-        s->cell_text.append(data, len);
+    if (s->cell_depth <= 0 || !s->in_text_p || s->note_depth) return;
+    for (int i = 0; i < len; ++i) {       // a run of white space is one space
+        const char c = data[i];
+        const bool space = c == ' ' || c == '\t' || c == '\n' || c == '\r';
+        if (!space) s->cell_text += c;
+        else if (!s->after_space) s->cell_text += ' ';
+        s->after_space = space;
+    }
 }
 
 static void XMLCALL ods_end(void* ud, const char* name) {
     auto* s = static_cast<OdsParserState*>(ud);
     if (s->cell_depth > 0) {
+        if (s->note_depth) {
+            if (s->cell_depth-- == s->note_depth) s->note_depth = 0;
+            return;
+        }
         if (std::strcmp(name, "text:p") == 0) s->in_text_p = false;
         // The cell's own end tag (depth 1), not one of a table inside it.
         if (s->cell_depth == 1 &&
@@ -906,6 +1004,7 @@ static void XMLCALL ods_end(void* ud, const char* name) {
             // anything without office:value). A covered cell holds no value —
             // it only reserves the columns a merge spans.
             std::string v;
+            bool is_text = false;
             if (s->cell_covered) {
                 // empty placeholder — keeps later columns aligned
             } else if (!s->cell_typed_value.empty() &&
@@ -914,18 +1013,15 @@ static void XMLCALL ods_end(void* ud, const char* name) {
                 v = std::move(s->cell_typed_value);
             } else {
                 v = std::move(s->cell_text);
+                is_text = true;
+                if (v.find_first_not_of('\n') == std::string::npos) v.clear();   // empty paragraphs
             }
-
-            // Multiple inline <text:p> children → newlines. The simplest
-            // sanitisation for CSV is to swap them for spaces; preserving
-            // them would require CR/LF quoting which Arrow CSV handles
-            // but few biology-data consumers will look for.
-            for (char& c : v) if (c == '\n' || c == '\r') c = ' ';
 
             if (!v.empty() && !s->sheets.empty()) s->sheets.back().nonempty = true;
             if (s->collect) {
                 s->row_cells.push_back(std::move(v));
                 s->row_repeat.push_back(s->cell_repeat);
+                s->row_text.push_back(is_text);
             }
             s->cell_depth = 0;
             s->cell_covered = false;
@@ -944,8 +1040,16 @@ static void XMLCALL ods_end(void* ud, const char* name) {
             if (!s->row_cells[i].empty()) last_nonempty = i;
         if (last_nonempty < 0) return;  // entirely empty row → skip
 
-        // Render the row as one comma-joined CSV fragment (no trailing pad);
-        // assemble_ragged_csv pads every row to the sheet's widest at close.
+        // The first row's copies, when it repeats, are data.
+        int row_reps = std::min(s->row_repeat_count, 16384);   // no table repeats a row more often
+        SheetRows& out = s->rows;
+        if (!out.has_names) {
+            out.has_names = true;
+            for (int i = 0; i <= last_nonempty; ++i)
+                out.names.insert(out.names.end(), (size_t)std::min(s->row_repeat[i], 16384), s->row_cells[i]);
+            if (--row_reps == 0) return;
+        }
+        // Render the row as one comma-joined CSV fragment (no trailing pad).
         std::string line;
         size_t emitted = 0;
         for (int i = 0; i <= last_nonempty; ++i) {
@@ -959,19 +1063,17 @@ static void XMLCALL ods_end(void* ud, const char* name) {
             std::string quoted;
             csv_append_quoted(quoted, s->row_cells[i].c_str());
             for (int r = 0; r < reps; ++r) {
+                if (s->row_text[i]) out.note_text(emitted, s->row_cells[i]);
                 if (emitted) line += ',';
                 line += quoted;
                 ++emitted;
             }
         }
         // Emit the row table:number-rows-repeated times (non-empty rows only;
-        // empty ones already returned above). Cap to keep a hostile "repeat a
-        // data row a million times" from exploding the CSV buffer.
-        int row_reps = s->row_repeat_count;
-        if (row_reps > 16384) row_reps = 16384;
+        // empty ones already returned above).
         for (int r = 0; r < row_reps; ++r) {
-            s->sheet_rows.push_back(line);
-            s->sheet_widths.push_back(emitted);
+            out.rows.push_back(line);
+            out.widths.push_back(emitted);
         }
     } else if (std::strcmp(name, "table:table") == 0) {
         if (!s->open_tables.empty()) {
@@ -982,17 +1084,13 @@ static void XMLCALL ods_end(void* ud, const char* name) {
             if (at >= 0 && n > 0) s->sheets[(size_t)k].end = at + n;
         }
         if (s->collect && !s->sheets.empty()) {
-            std::string csv = assemble_ragged_csv(s->sheet_rows, s->sheet_widths);
-            if (!csv.empty() || s->target >= 0) {
-                s->csv = std::move(csv);
+            if (!s->rows.empty() || s->target >= 0) {
+                s->kept = std::move(s->rows);
                 s->found = (int)s->sheets.size() - 1;
             }
         }
         s->collect = false;
-        s->sheet_rows.clear();
-        s->sheet_rows.shrink_to_fit();
-        s->sheet_widths.clear();
-        s->sheet_widths.shrink_to_fit();
+        s->rows = {};
         s->in_sheet = false;
         if (s->found >= 0 && s->stop_after_target && s->parser) {
             s->stopped = true;
@@ -1099,7 +1197,7 @@ public:
             if (state.sheets[i].nonempty)
                 siblings.push_back({state.sheets[i].name, (int)i, state.sheets[i].begin, state.sheets[i].end});
 
-        auto tbl_or = csv_buffer_to_table(state.csv);
+        auto tbl_or = state.kept.table();
         if (!tbl_or.ok())
             return tbl_or.status().ToString();
         std::string footer = "Format: ODS  |  Sheet: " + sheet;
@@ -1130,9 +1228,9 @@ public:
                                         : ods_parse(path, flat, &state);
                         !err.empty())
                         return arrow::Status::IOError(err);
-                    if (state.found != state.target || state.csv.empty())
+                    if (state.found != state.target || state.kept.empty())
                         return arrow::Status::Invalid("ODS: missing sheet '", s.name, "'");
-                    return csv_buffer_to_table(state.csv);
+                    return state.kept.table();
                 }));
         }
         return out;

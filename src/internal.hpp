@@ -1540,9 +1540,8 @@ public:
     }
 };
 
-// `text_cols`: positions of columns to keep as text whatever they hold.
 arrow::Result<std::shared_ptr<arrow::Table>>
-csv_buffer_to_table(const std::string& buf, const std::vector<bool>& text_cols = {});
+csv_buffer_to_table(const std::string& buf);
 
 std::string open_xlsx_source(const std::string& path, std::unique_ptr<TabularSource>* out);
 
