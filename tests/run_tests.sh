@@ -5334,6 +5334,8 @@ if python3 -c "import h5py, numpy" 2>/dev/null; then
     assert_eq_file_inline "h5mu_matrix_long" "$(ar --matrix long --tab 'rna:X (long)' -n 2 "$AR/joint.h5mu")" "obs,var,value;w,g2,1;w,g3,2;"
     assert_eq_file_inline "zarr_uint64_fill" "$(ar --tab /u "$AR/fill.zarr")" \
         "value;1;9223372036854775813;18446744073709551615;18446744073709551615;"
+    assert_eq_file_inline "numpy_float16" "$(ar "$AR/half.npy")" "c0,c1;0.5,1.5;nan,65504;2,-inf;"
+    assert_eq_file_inline "numpy_float16_filter" "$(ar --filter 'c0 > 0.5' "$AR/half.npy")" "c0,c1;2,-inf;"
 else
     echo "  skip  array samples (needs: python3 h5py numpy)"
 fi

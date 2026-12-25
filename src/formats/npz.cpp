@@ -59,6 +59,7 @@ static arrow::Type::type npy_letter_to_arrow(char endian, char kind, int size) {
         if (size == 8) return arrow::Type::UINT64;
     }
     if (kind == 'f') {
+        if (size == 2) return arrow::Type::HALF_FLOAT;
         if (size == 4) return arrow::Type::FLOAT;
         if (size == 8) return arrow::Type::DOUBLE;
     }
@@ -104,7 +105,7 @@ static size_t npy_element_bytes(arrow::Type::type id) {
     switch (id) {
         case arrow::Type::BOOL:
         case arrow::Type::INT8:  case arrow::Type::UINT8:                       return 1;
-        case arrow::Type::INT16: case arrow::Type::UINT16:                      return 2;
+        case arrow::Type::INT16: case arrow::Type::UINT16: case arrow::Type::HALF_FLOAT: return 2;
         case arrow::Type::INT32: case arrow::Type::UINT32: case arrow::Type::FLOAT:  return 4;
         case arrow::Type::INT64: case arrow::Type::UINT64: case arrow::Type::DOUBLE: return 8;
         default: return 0;
@@ -445,6 +446,7 @@ slab_to_arrow(const NpyHeader& h, const uint8_t* data, int64_t n, bool force_bin
         case T::UINT16: return make_column<uint16_t, arrow::UInt16Builder>(data, n);
         case T::UINT32: return make_column<uint32_t, arrow::UInt32Builder>(data, n);
         case T::UINT64: return make_column<uint64_t, arrow::UInt64Builder>(data, n);
+        case T::HALF_FLOAT: return make_column<uint16_t, arrow::HalfFloatBuilder>(data, n);
         case T::FLOAT:  return make_column<float,    arrow::FloatBuilder>(data, n);
         case T::DOUBLE: return make_column<double,   arrow::DoubleBuilder>(data, n);
         default: return nullptr;
@@ -467,6 +469,7 @@ static std::shared_ptr<arrow::DataType> column_type(const NpyHeader& h, bool bin
         case T::UINT16: return arrow::uint16();
         case T::UINT32: return arrow::uint32();
         case T::UINT64: return arrow::uint64();
+        case T::HALF_FLOAT: return arrow::float16();
         case T::FLOAT:  return arrow::float32();
         case T::DOUBLE: return arrow::float64();
         default:        return nullptr;
