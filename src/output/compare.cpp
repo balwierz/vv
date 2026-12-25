@@ -308,45 +308,6 @@ std::string shown(const std::string& cell) {
 // side is read against it. Only the rows that are printed keep their text;
 // those of the first side are read once more for it.
 
-struct Hash128 {
-    uint64_t a = 0, b = 0;
-    bool operator==(const Hash128&) const = default;
-};
-
-uint64_t rotl(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
-uint64_t fmix(uint64_t k) {
-    k = (k ^ (k >> 33)) * 0xff51afd7ed558ccdULL;
-    k = (k ^ (k >> 33)) * 0xc4ceb9fe1a85ec53ULL;
-    return k ^ (k >> 33);
-}
-
-// MurmurHash3_x64_128 (Austin Appleby, public domain).
-Hash128 murmur3(std::string_view s) {
-    const uint64_t c1 = 0x87c37b91114253d5ULL, c2 = 0x4cf5ad432745937fULL;
-    uint64_t h1 = 0, h2 = 0;
-    const size_t blocks = s.size() / 16;
-    for (size_t i = 0; i < blocks; ++i) {
-        uint64_t k[2];
-        std::memcpy(k, s.data() + i * 16, 16);
-        h1 ^= rotl(k[0] * c1, 31) * c2;
-        h1 = (rotl(h1, 27) + h2) * 5 + 0x52dce729;
-        h2 ^= rotl(k[1] * c2, 33) * c1;
-        h2 = (rotl(h2, 31) + h1) * 5 + 0x38495ab5;
-    }
-    uint64_t tail[2] = {0, 0};
-    std::memcpy(tail, s.data() + blocks * 16, s.size() - blocks * 16);
-    h2 ^= rotl(tail[1] * c2, 33) * c1;
-    h1 ^= rotl(tail[0] * c1, 31) * c2;
-    h1 ^= s.size();
-    h2 ^= s.size();
-    h1 += h2;
-    h2 += h1;
-    h1 = fmix(h1);
-    h2 = fmix(h2);
-    h1 += h2;
-    return {h1, h2 + h1};
-}
-
 // Key → the row that has it, by open addressing over the rows' hashes.
 class KeyTable {
 public:
@@ -449,18 +410,8 @@ public:
     std::vector<uint64_t> cells;
 
 private:
-    // The cell's text after its length, so that ("ab", "c") is not ("a", "bc");
-    // a null has a length no text has.
     void append(size_t k, int64_t r, std::string* s) const {
-        const arrow::Array& a = *t_->column((int)k)->chunk(0);
-        const size_t at = s->size();
-        uint32_t len = UINT32_MAX;
-        s->append(sizeof len, '\0');
-        if (!a.IsNull(r)) {
-            append_cell(a, r, *s);
-            len = (uint32_t)(s->size() - at - sizeof len);
-        }
-        std::memcpy(s->data() + at, &len, sizeof len);
+        append_hash_cell(*t_->column((int)k)->chunk(0), r, s);
     }
     RowStream                     in_;
     std::shared_ptr<arrow::Table> t_;

@@ -1322,6 +1322,11 @@ bool is_expanded_source(const TabularSource& src) {
     return false;
 }
 
+bool is_delimited_source(const TabularSource& src) {
+    const auto* w = dynamic_cast<const ForwardingSource*>(&src);
+    return w ? is_delimited_source(w->inner()) : reads_delimited(src);
+}
+
 static std::string open_source_windows(const std::string& path, const Config& cfg,
                                        std::unique_ptr<TabularSource>* out);
 

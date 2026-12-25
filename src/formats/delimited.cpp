@@ -3300,6 +3300,8 @@ private:
     }
 };
 
+bool reads_delimited(const TabularSource& src) { return dynamic_cast<const DelimitedSource*>(&src) != nullptr; }
+
 std::string open_delimited_source(const std::string& path, DelimKind kind, const std::vector<Region>& region,
                                   std::unique_ptr<TabularSource>* out, char delim_override,
                                   HeaderMode header_mode,

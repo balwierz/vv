@@ -837,8 +837,9 @@ pairs. Honours \fB\-\-filter\fR (filter first, then deduplicate) and
 composes with \fB\-\-sort\fR, \fB\-\-count\fR (which then counts the
 distinct rows), and every view / export mode. Distinct from
 \fB\-\-value\-counts\fR, which is a per-column value-frequency table rather
-than row deduplication. Materialises the result in memory, like
-\fB\-\-sort\fR.
+than row deduplication. An export writes the rows as it reads them and
+keeps only a hash of each; with delimited text input, \fB\-\-sort\fR or a
+view the distinct rows are held in memory.
 .TP
 .BI \-\-sample " N"
 Uniformly random N rows (reservoir sampling) instead of head-N. The

@@ -691,76 +691,6 @@ static std::shared_ptr<arrow::Table> empty_table(const std::shared_ptr<arrow::Sc
     return arrow::Table::Make(schema, cols, 0);
 }
 
-// `d` with every absent or null-pointer data buffer of an empty array, at any
-// depth, replaced by a zero-size allocated one. The IPC reader gives the values
-// of a list whose rows are all empty a data buffer with no address; a builder's
-// AppendArraySlice copies even zero rows with memcpy, and a null source pointer
-// is undefined there.
-static arrow::Result<std::shared_ptr<arrow::ArrayData>>
-fill_empty_buffers(const std::shared_ptr<arrow::ArrayData>& d) {
-    std::shared_ptr<arrow::ArrayData> out;
-    auto own = [&] { if (!out) out = d->Copy(); };
-    if (d->length == 0 && d->type) {
-        const auto layout = d->type->layout();
-        for (size_t i = 1; i < d->buffers.size() && i < layout.buffers.size(); ++i) {
-            if ((d->buffers[i] && d->buffers[i]->data())
-                || layout.buffers[i].kind == arrow::DataTypeLayout::ALWAYS_NULL)
-                continue;
-            own();
-            ARROW_ASSIGN_OR_RAISE(out->buffers[i], arrow::AllocateBuffer(0));
-        }
-    }
-    for (size_t i = 0; i < d->child_data.size(); ++i) {
-        ARROW_ASSIGN_OR_RAISE(auto ch, fill_empty_buffers(d->child_data[i]));
-        if (ch == d->child_data[i]) continue;
-        own();
-        out->child_data[i] = std::move(ch);
-    }
-    if (d->dictionary) {
-        ARROW_ASSIGN_OR_RAISE(auto dict, fill_empty_buffers(d->dictionary));
-        if (dict != d->dictionary) { own(); out->dictionary = std::move(dict); }
-    }
-    return out ? out : d;
-}
-
-// Rows `idx` of the concatenation of `ca`'s chunks, in that order. Arrow has no
-// builder for an extension type: gather its storage and re-wrap it.
-static arrow::Result<std::shared_ptr<arrow::Array>>
-gather_chunked(const arrow::ChunkedArray& ca, const std::vector<int64_t>& idx) {
-    const auto& type = ca.type();
-    if (type->id() == arrow::Type::EXTENSION) {
-        arrow::ArrayVector storage;
-        for (const auto& ch : ca.chunks())
-            storage.push_back(static_cast<const arrow::ExtensionArray&>(*ch).storage());
-        const arrow::ChunkedArray st(std::move(storage),
-            static_cast<const arrow::ExtensionType&>(*type).storage_type());
-        ARROW_ASSIGN_OR_RAISE(auto g, gather_chunked(st, idx));
-        return arrow::ExtensionType::WrapArray(type, g);
-    }
-    std::unique_ptr<arrow::ArrayBuilder> b;
-    ARROW_RETURN_NOT_OK(arrow::MakeBuilder(arrow::default_memory_pool(), type, &b));
-    if (!idx.empty()) ARROW_RETURN_NOT_OK(b->Reserve((int64_t)idx.size()));
-    std::vector<int64_t> starts;
-    std::vector<std::shared_ptr<arrow::ArrayData>> datas;
-    std::vector<arrow::ArraySpan> spans;
-    int64_t at = 0;
-    for (const auto& ch : ca.chunks()) {
-        starts.push_back(at);
-        ARROW_ASSIGN_OR_RAISE(auto d, fill_empty_buffers(ch->data()));
-        datas.push_back(std::move(d));
-        at += ch->length();
-    }
-    for (const auto& d : datas) spans.emplace_back(*d);
-    for (int64_t i : idx) {
-        const size_t c = spans.size() == 1 ? 0
-            : (size_t)(std::upper_bound(starts.begin(), starts.end(), i) - starts.begin()) - 1;
-        ARROW_RETURN_NOT_OK(b->AppendArraySlice(spans[c], i - starts[c], 1));
-    }
-    std::shared_ptr<arrow::Array> out;
-    ARROW_RETURN_NOT_OK(b->Finish(&out));
-    return out;
-}
-
 // Rows `idx` of every column of `t`.
 static arrow::Result<std::shared_ptr<arrow::Table>>
 gather_table(const arrow::Table& t, const std::vector<int64_t>& idx) {
@@ -1382,7 +1312,6 @@ std::string build_row_subset(std::unique_ptr<TabularSource>& src,
 // --select / --filter, which it has already applied.
 std::string build_distinct(std::unique_ptr<TabularSource>& src,
                            Config& cfg) {
-    ExactFloats exact;   // the row key must not merge floats by rounding
     // The columns to compare on (and to keep) are the ones the output would
     // show: --select if given, else the visible set.
     RowStream in;
@@ -1390,57 +1319,27 @@ std::string build_distinct(std::unique_ptr<TabularSource>& src,
     const auto proj_schema = in.schema();
     const int np = (int)in.columns().size();
     if (np == 0) return "--distinct: no columns to compare";
+    in.distinct();
 
-    // Keep the first occurrence of each distinct projected row. The key joins
-    // each cell's rendered text with a null marker and a unit separator that a
-    // value can't contain, so distinct rows never collide.
-    std::unordered_set<std::string> seen;
-    std::string key;
-    std::vector<std::shared_ptr<arrow::Table>> pieces;
-    int64_t N = 0, M = 0;
-    while (auto tbl = in.next()) {
-        const int64_t n = tbl->num_rows();
-        N += n;
-        std::vector<std::shared_ptr<arrow::ChunkedArray>> pcols((size_t)np);
-        std::vector<std::shared_ptr<arrow::Array>> flat((size_t)np);
-        for (int k = 0; k < np; ++k) {
-            pcols[(size_t)k] = tbl->column(k);
-            if (pcols[(size_t)k]->num_chunks() == 1) { flat[(size_t)k] = pcols[(size_t)k]->chunk(0); continue; }
-            auto cc = arrow::Concatenate(pcols[(size_t)k]->chunks());
-            if (!cc.ok()) return "--distinct: concat column failed: " + cc.status().ToString();
-            flat[(size_t)k] = cc.ValueOrDie();
-        }
-        std::vector<int64_t> keep;
-        for (int64_t i = 0; i < n; ++i) {
-            key.clear();
-            for (int k = 0; k < np; ++k) {
-                const arrow::Array& a = *flat[(size_t)k];
-                if (a.IsNull(i)) key.push_back('\x00');
-                else { key.push_back('\x01'); append_cell(a, i, key); }
-                key.push_back('\x1f');   // unit separator between columns
-            }
-            if (seen.insert(key).second) keep.push_back(i);
-        }
-        if (keep.empty()) continue;
-        arrow::ArrayVector out((size_t)np);
-        for (int k = 0; k < np; ++k) {
-            auto g = gather_chunked(arrow::ChunkedArray(flat[(size_t)k]), keep);
-            if (!g.ok()) return "--distinct: gather failed: " + g.status().ToString();
-            out[(size_t)k] = *g;
-        }
-        M += (int64_t)keep.size();
-        pieces.push_back(arrow::Table::Make(proj_schema, out, (int64_t)keep.size()));
-    }
+    std::vector<arrow::ArrayVector> parts((size_t)np);
+    while (auto t = in.next())
+        for (int k = 0; k < np; ++k)
+            for (const auto& ch : t->column(k)->chunks()) parts[(size_t)k].push_back(ch);
     if (auto e = read_error(*src); !e.empty()) return e;
+    const int64_t M = in.rows(), N = in.read_rows();
     std::string old_path = src->path();
 
     std::shared_ptr<arrow::Table> distinct = empty_table(proj_schema);
-    if (!pieces.empty()) {
-        auto cat = arrow::ConcatenateTables(pieces);
-        if (!cat.ok()) return "--distinct: concat failed: " + cat.status().ToString();
-        auto one = (*cat)->CombineChunks();
-        if (!one.ok()) return "--distinct: concat failed: " + one.status().ToString();
-        distinct = *one;
+    if (M > 0) {
+        std::vector<std::shared_ptr<arrow::ChunkedArray>> cols((size_t)np);
+        for (int k = 0; k < np; ++k) {           // a column's parts go as soon as it is one array
+            auto col = arrow::Table::Make(arrow::schema({proj_schema->field(k)}),
+                                          {std::make_shared<arrow::ChunkedArray>(std::exchange(parts[(size_t)k], {}))});
+            auto one = col->CombineChunks();     // several chunks past 2 GB of text
+            if (!one.ok()) return "--distinct: concat failed: " + one.status().ToString();
+            cols[(size_t)k] = (*one)->column(0);
+        }
+        distinct = arrow::Table::Make(proj_schema, cols, M);
     }
 
     src = std::make_unique<MemoryTableSource>(distinct,

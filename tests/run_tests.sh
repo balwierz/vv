@@ -2629,6 +2629,42 @@ for case in "wide.csv|--count" "wide.csv|--count --filter 'score > 0.5'" "wide.c
         "$(eval "\"\$VV\" $args \"\$TMP/$f\"" 2>&1)" \
         "$(eval "VV_NO_PROJECTION=1 \"\$VV\" $args \"\$TMP/$f\"" 2>&1)"
 done
+# An export of --distinct writes rows as it reads them; the other outputs, and
+# delimited input, collect them first. Both keep the same rows, in order, over
+# several chunks, with a filter, with -n and with nulls beside empty text.
+"$VV" "$TMP/wide.csv" --parquet "$TMP/wide_d.parquet" 2>/dev/null
+"$VV" "$TMP/wide.csv" --arrow "$TMP/wide_d.arrow" 2>/dev/null
+for args in "--select name" "--select name,c2 --filter 'c4 > 500'" "--select c3,name -n 7" "--select 'c1*'" ""; do
+    for f in wide_d.parquet wide_d.arrow; do
+        assert_eq_file_inline "distinct_streamed_${f}_$(printf '%s' "$args" | tr -c 'A-Za-z0-9' '_')" \
+            "$(eval "\"\$VV\" --distinct $args --tsv \"\$TMP/$f\"" 2>&1)" \
+            "$(eval "\"\$VV\" --distinct $args --tsv \"\$TMP/wide.csv\"" 2>&1)"
+    done
+done
+assert_eq_file_inline "distinct_streamed_md" "$("$VV" --distinct --select name --md "$TMP/wide_d.parquet")" \
+    "$("$VV" --distinct --select name --md "$TMP/wide.csv")"
+if python3 -c "import pyarrow.parquet" 2>/dev/null; then
+    # Chunks of 100 rows, repeated rows within and across them; ("ab", "c")
+    # and ("a", "bc"), null and "" and "null" are different rows.
+    python3 - "$TMP/dis.arrow" "$TMP/dis.want" <<'PYEOF'
+import json, sys
+import pyarrow as pa
+rows = []
+base = [("ab", "c"), ("a", "bc"), (None, ""), ("", None), ("null", ""), ("", ""), (None, None)]
+for i in range(5000):
+    rows.append(base[i * 7919 % 7] if i % 3 else (f"k{i * i % 401}", str(i % 5)))
+sch = pa.schema([("a", pa.string()), ("b", pa.string())])
+t = pa.table([[r[0] for r in rows], [r[1] for r in rows]], schema=sch)
+with pa.ipc.new_file(sys.argv[1], sch) as w: w.write_table(t, max_chunksize=100)
+with open(sys.argv[2], "w", newline="\n") as f:
+    for a, b in dict.fromkeys(rows): f.write(json.dumps({"a": a, "b": b}, separators=(",", ":")) + "\n")
+PYEOF
+    assert_eq_file_inline "distinct_streamed_exact" \
+        "$("$VV" --distinct --ndjson "$TMP/dis.arrow" | python3 -c 'import json,sys
+for l in sys.stdin: print(json.dumps(json.loads(l), separators=(",", ":")))')" "$(cat "$TMP/dis.want")"
+    assert_eq_file_inline "distinct_streamed_count" "$("$VV" --distinct --count "$TMP/dis.arrow")" \
+        "$(wc -l < "$TMP/dis.want" | tr -d ' ')"
+fi
 assert_contains "csv_projection_select" \
     "$(VV_DEBUG_PROJECTION=1 "$VV" --select name --filter 'c4 > 500' --tsv "$TMP/wide.csv" 2>&1 >/dev/null)" \
     "converting 2 of 23 columns: name,c4"
@@ -4032,6 +4068,7 @@ assert_contains "source_header_sam" "$("$VV" --info "$TMP/lineage_sam.parquet")"
     'vv.source_header: @PG\tID:bwa\tPN:bwa\tCL:bwa mem r.fa'
 "$VV" "$TMP/lineage.vcf" --no-provenance --parquet "$TMP/lineage_off.parquet" 2>/dev/null
 refute_contains "source_header_off" "$("$VV" --info "$TMP/lineage_off.parquet")" "vv."
+
 sha256_of() { python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; }
 
 # --md formats on several threads and writes in order.

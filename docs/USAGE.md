@@ -1463,9 +1463,14 @@ bare `--distinct` deduplicates whole displayed rows, while `--select chrom
 * **Nulls** are values like any other: two rows that are null in the same place
   collapse to one. Nested `list` / `struct` cells compare by their rendered
   form.
-* Holds the distinct rows (and a key per distinct row) in memory, reading only
-  the compared and filter columns. For deduplicating files with too many
-  distinct rows to hold, a query engine (`duckdb`, `datamash`) is the tool.
+* **Memory.** Only the compared and filter columns are read. An export
+  (`--tsv`, `--csv`, `--md`, `--json`, `--ndjson`, `--parquet`, `--arrow`)
+  writes the rows as it reads them and holds a few dozen bytes per distinct row.
+  With `--sort`, `--tail`, `--sample`, a table, a report or delimited text
+  input (CSV, BED, GFF, VCF, …) the distinct rows themselves are held; convert
+  such a file to Parquet first if they do not fit.
+* Rows are compared by a 128-bit hash of their exact values. Two different rows
+  among a billion share one with a probability of about 1e-21.
 
 ## `--sample N`
 

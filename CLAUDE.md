@@ -93,8 +93,8 @@ src/core/            annotations (--expand CSQ / ANN, --per-transcript), common 
                      open_source(); each is a ForwardingSource, which hands
                      everything but the derived columns to the inner source),
                      regex (TextRegex: the patterns of --filter `~`, by RE2 or
-                     std::regex), rows (RowStream: --select and --filter applied, the one
-                     row loop of every output and report), open (format dispatch, stdin, datasets),
+                     std::regex), rows (RowStream: --select, --filter and a streamed --distinct applied, the one
+                     row loop of every output and report; the 128-bit row hash), open (format dispatch, stdin, datasets),
                      modes (markdown / text / JSON document modes),
                      summary (summarize_columns: --describe / --value-counts /
                      vvg statistics), embedding (what vvg's plot of an obsm tab

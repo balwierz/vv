@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   such group more in memory (GENCODE: 318 MB instead of 193).
 - `--fingerprint` uses the processor's SHA-256 instructions (x86 SHA-NI,
   ARMv8): 1.1 s instead of 4.0 s for a 2.2 M-row table.
+- `--distinct` compares rows by a 128-bit hash, and an export writes them as
+  it reads: 2.2 M distinct rows of a Parquet file take 0.5 GB instead of
+  6.2 GB and 2.0 s instead of 5.2 s. Delimited text input still holds the
+  distinct rows (4.5 GB instead of 6.8).
 - `--gt-stats` counts on several threads: 2,504 samples at 10,000 sites take
   0.3 s instead of 0.6 s.
 - `--md` formats on several threads: 1.9 s instead of 6.4 s for 2.2 M rows.

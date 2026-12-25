@@ -762,7 +762,15 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
     // `--select chrom --distinct` lists distinct chromosomes). Materialises like
     // --sort; it bakes in --select / --filter, so those are cleared inside.
     const Config asked = cfg;              // before the steps below clear what they applied
-    if (cfg.distinct) {
+    // An export writes the distinct rows as it reads them, keeping only a hash
+    // of each. Not from delimited text: a column whose type turns out too
+    // narrow makes the run read the file again, which must come before the
+    // first row is written.
+    cfg.stream_distinct = cfg.distinct && cfg.sort_col.empty() && cfg.sample_n == 0 && !cfg.tail_rows_set &&
+        !cfg.count && !cfg.describe && cfg.unique_cols.empty() && !cfg.heatmap && !cfg.validate && !cfg.schema_only &&
+        !cfg.info && (cfg.delimiter || cfg.json_array || cfg.json_lines || cfg.md || !cfg.parquet_out.empty() ||
+                      !cfg.arrow_out.empty()) && !src->is_text() && !is_delimited_source(*src);
+    if (cfg.distinct && !cfg.stream_distinct) {
         std::string derr = build_distinct(src, cfg);
         if (!derr.empty() && reread(*src)) return kReread;
         if (!derr.empty()) { report(cfg.path, derr); return 1; }

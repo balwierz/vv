@@ -94,6 +94,7 @@ struct Config {
     std::string unique_cols;             // --value-counts / --unique COL[,COL,...]
     bool        distinct       = false;  // --distinct: drop duplicate rows (SQL
                                          // SELECT DISTINCT), over the shown columns
+    bool        stream_distinct = false; // internal: the export drops them as it reads
     int         sample_n       = 0;      // --sample N (reservoir sample of N rows)
     std::string box_style;               // --box unicode|ascii; "" = auto (ASCII
                                          // when the locale is not UTF-8)

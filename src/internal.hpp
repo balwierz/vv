@@ -1717,6 +1717,8 @@ std::vector<std::pair<std::string, arrow::Type::type>>
 parse_vcf_info_headers(const std::vector<std::string>& preamble);
 
 bool is_expanded_source(const TabularSource& src);
+bool is_delimited_source(const TabularSource& src);    // likewise
+bool reads_delimited(const TabularSource& src);        // the reader itself
 
 // Transcript annotations packed in one INFO key (core/annotations.cpp): VEP's
 // CSQ, SnpEff's ANN, bcftools' BCSQ, or any other key whose ##INFO
