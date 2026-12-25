@@ -8,6 +8,7 @@
 #pragma once
 #include "internal.hpp"
 
+
 class RowStream {
 public:
     RowStream() = default;

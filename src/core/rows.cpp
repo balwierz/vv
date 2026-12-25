@@ -1,5 +1,6 @@
 #include "rows.hpp"
 
+
 std::string RowStream::open(TabularSource& src, const Config& cfg, bool hidden) {
     std::vector<std::string> unknown;
     std::vector<int> cols = select_field_indices(src, cfg, &unknown, hidden);

@@ -4032,11 +4032,36 @@ assert_contains "source_header_sam" "$("$VV" --info "$TMP/lineage_sam.parquet")"
     'vv.source_header: @PG\tID:bwa\tPN:bwa\tCL:bwa mem r.fa'
 "$VV" "$TMP/lineage.vcf" --no-provenance --parquet "$TMP/lineage_off.parquet" 2>/dev/null
 refute_contains "source_header_off" "$("$VV" --info "$TMP/lineage_off.parquet")" "vv."
+sha256_of() { python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; }
+
+if python3 -c "import pyarrow.parquet" 2>/dev/null; then
+    # --parquet gathers small chunks into one row group (50 batches here, whose
+    # dictionaries differ); the values, nulls and order are the input's.
+    assert_eq_file_inline "parquet_groups_gathered" "$(python3 - "$VV" "$TMP" <<'PYEOF'
+import subprocess, sys
+import pyarrow as pa, pyarrow.parquet as pq
+vv, tmp = sys.argv[1:]
+sch = pa.schema([("d", pa.dictionary(pa.int32(), pa.string())), ("i", pa.int64()), ("l", pa.list_(pa.int32()))])
+batches = []
+for b in range(50):
+    d = pa.DictionaryArray.from_arrays(pa.array([None if k % 11 == 0 else k % 9 for k in range(200)], pa.int32()),
+                                       [f"v{b}_{k}" for k in range(9)])
+    batches.append(pa.record_batch([d, pa.array(range(b * 200, b * 200 + 200)),
+                                    pa.array([None if k % 7 == 0 else [k] * (k % 4) for k in range(200)], sch.field(2).type)], schema=sch))
+with pa.ipc.new_stream(tmp + "/groups.arrows", sch) as w:
+    for x in batches: w.write_batch(x)
+subprocess.run([vv, tmp + "/groups.arrows", "--parquet", tmp + "/groups.parquet"], check=True, stderr=subprocess.DEVNULL)
+f = pq.ParquetFile(tmp + "/groups.parquet")
+want = pa.Table.from_batches(batches)
+print(f.metadata.num_row_groups, all(f.read().column(n).to_pylist() == want.column(n).to_pylist() for n in sch.names))
+PYEOF
+)" "1 True"
+fi
+
 # --fingerprint prints the SHA-256 of the text --tsv writes with the same
 # options: one value for the same table as CSV, TSV and Arrow. With --parquet
 # the file records it as vv.fingerprint (seconds and date64 columns hashed as
 # Parquet stores them) and `vv --fingerprint FILE` checks the file against it.
-sha256_of() { python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; }
 "$VV" "$DATA/tiny.csv" --arrow "$TMP/fp.arrow" 2>/dev/null
 assert_eq_file_inline "fingerprint_formats" \
     "$("$VV" --fingerprint "$DATA/tiny.csv" "$DATA/tiny.tsv" "$TMP/fp.arrow" | awk '{print $1}' | sort -u)" \

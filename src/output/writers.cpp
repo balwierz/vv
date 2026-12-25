@@ -6,6 +6,8 @@
 #include "internal.hpp"
 #include "core/rows.hpp"
 
+#include <arrow/util/byte_size.h>
+
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
@@ -670,14 +672,35 @@ std::string write_parquet(TabularSource& src, const Config& cfg) {
         fp_writer.emplace(nullptr, fp_threads, &fp_hash);
     }
 
+    // A source's chunks can be a few thousand rows; a row group of each makes
+    // the file larger and slower to read. They are gathered up to kGroupRows
+    // rows or kGroupBytes of memory; a larger chunk is a group of its own.
+    constexpr int64_t kGroupRows = 1 << 20, kGroupBytes = 128 << 20;
+    std::vector<std::shared_ptr<arrow::Table>> group;
+    int64_t group_rows = 0, group_bytes = 0;
+    const auto write_group = [&]() -> arrow::Status {
+        if (group.empty()) return arrow::Status::OK();
+        ARROW_ASSIGN_OR_RAISE(auto one, arrow::ConcatenateTables(group));
+        group.clear();
+        ARROW_RETURN_NOT_OK(writer->WriteTable(*one, one->num_rows()));
+        group_rows = group_bytes = 0;
+        return arrow::Status::OK();
+    };
+    const auto write_failed = [&](const arrow::Status& st) {
+        (void)writer->Close();
+        (void)sink->Close();
+        return "WriteTable failed: " + st.ToString();
+    };
     while (auto table = in.next()) {
         auto writable = parquet_writable(table);
-        const auto st = writable.ok() ? writer->WriteTable(**writable, table->num_rows()) : writable.status();
-        if (!st.ok()) {
-            (void)writer->Close();
-            (void)sink->Close();
-            return "WriteTable failed: " + st.ToString();
-        }
+        if (!writable.ok()) return write_failed(writable.status());
+        const int64_t n = table->num_rows();
+        const int64_t bytes = arrow::util::ReferencedBufferSize(**writable).ValueOr(kGroupBytes);
+        if (group_rows + n > kGroupRows || group_bytes + bytes > kGroupBytes)
+            if (auto st = write_group(); !st.ok()) return write_failed(st);
+        group.push_back(*writable);
+        group_rows += n;
+        group_bytes += bytes;
         if (fp_writer)
             submit_delimited(*fp_writer, as_parquet_stores(table), fp_cols, table->num_rows(), '\t', fp_threads);
         export_count(table->num_rows());
@@ -687,6 +710,7 @@ std::string write_parquet(TabularSource& src, const Config& cfg) {
         (void)sink->Close();
         return kExportCanceled;
     }
+    if (auto st = write_group(); !st.ok()) return write_failed(st);
     const int64_t total = in.rows();
     if (fp_writer) {
         fp_writer->finish();

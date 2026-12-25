@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   sequence 0.01 s instead of minutes. The language is unchanged: lookahead,
   backreferences and rare escapes still run with the previous engine. RE2 is
   a new, optional build dependency (`-DVV_WITH_RE2=OFF` leaves it out).
+- `--parquet` gathers small chunks into row groups of up to 1 M rows or 128 MB:
+  GENCODE's GFF3 gives 9 row groups instead of 495, a bigWig 52 instead of
+  1,642, and the files are 6 to 26 % smaller. A conversion holds up to one
+  such group more in memory (GENCODE: 318 MB instead of 193).
 
 ## [1.40.1] - 2026-12-25
 

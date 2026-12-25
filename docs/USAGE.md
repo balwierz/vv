@@ -442,6 +442,9 @@ $ vv --parquet peaks.parquet --compression zstd tests/data/tiny.bed
 
 * Converts any supported input into a Parquet file.
 * Streams chunk-by-chunk; multi-GB conversions don't need to fit in RAM.
+* Small chunks of the input are gathered into row groups of up to 1,048,576
+  rows or 128 MB in memory; a larger chunk (a row group of a Parquet input) is
+  a row group of its own.
 * `--compression {zstd, snappy, gzip, lz4, none}`, default `zstd`.
 * Honours `--select` (column subset) and `--filter` (row predicate).
 * The file is written as `<file>.part` and renamed once the whole input was
