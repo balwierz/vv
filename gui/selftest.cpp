@@ -144,6 +144,11 @@ void MainWindow::jsonTreeForTest(const QString& path, bool table) {
                 jt->model->index(at.row(), JsonTreeModel::Value, at.parent()).data().toString().left(60).toLocal8Bit().constData());
     if (table) {
         openRecordsTable(jt, at);
+        // VVG_TREE_TABLE=close: the tree tab goes while the table still reads
+        // the file the tree has mapped.
+        if (qgetenv("VVG_TREE_TABLE") == "close")
+            for (int i = 0; i < tabs_->count(); ++i)
+                if (tabAt(i) && tabAt(i)->json.get() == jt) { closeTab(i); break; }
         waitIdleForTest();
         std::printf("json-tree table: tabs=%d rows=%d cols=%d label=%s\n", tabs_->count(),
                     activeModel() ? activeModel()->rowCount() : -1,

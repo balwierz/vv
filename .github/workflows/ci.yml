@@ -318,6 +318,10 @@ jobs:
           grep -q 'json-tree table: tabs=2 rows=2 cols=2 label=doc.json .items' <<<"$out"
           VVG_WINTEST=1 VVG_TABDIMS=1 ./build-gui/gui/vvg --select title "$RUNNER_TEMP/doc.json" | grep -q "tab 'doc.json' rows=1 .*Format: JSON"
           gzip -c "$RUNNER_TEMP/doc.json" > "$RUNNER_TEMP/doc2.json.gz"
+          # A table opened from a tree keeps the file mapped after the tree is closed.
+          python3 -c "import json; print(json.dumps({'recs': [{'a': i, 'b': 'x' * 40} for i in range(900000)]}))" > "$RUNNER_TEMP/big.json"
+          VVG_WINTEST=1 VVG_TREE='.recs' VVG_TREE_TABLE=close ./build-gui/gui/vvg "$RUNNER_TEMP/big.json" \
+            | grep -q 'json-tree table: tabs=1 rows='
           VVG_WINTEST=1 VVG_TREE='.n' ./build-gui/gui/vvg "$RUNNER_TEMP/doc2.json.gz" | grep -q 'json-tree path=.n type=number'
           # Find in the tree: forward from the root, again (wraps to the only hit),
           # backward, and a miss keeps the selection.

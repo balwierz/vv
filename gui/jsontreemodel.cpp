@@ -71,7 +71,7 @@ QString oneLine(QString t) {
 
 }  // namespace
 
-JsonTreeModel::JsonTreeModel(std::unique_ptr<vvjson::JsonDoc> doc, QObject* parent)
+JsonTreeModel::JsonTreeModel(std::shared_ptr<vvjson::JsonDoc> doc, QObject* parent)
     : QAbstractItemModel(parent), doc_(std::move(doc)) {
     Item root;
     root.node = doc_->root();

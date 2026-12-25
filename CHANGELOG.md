@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (a p-value of `1e-50`) crashed vv; it reads as 0. The colour of a BED9 file,
   declared `uint reserved`, is text: `255,0,0` was shown as `255`. A number
   that does not fit its declared type is null.
+- vvg: closing a JSON tree tab, or quitting, while a table opened from it was
+  still reading could crash.
 
 ## [1.40.0] - 2026-12-24
 

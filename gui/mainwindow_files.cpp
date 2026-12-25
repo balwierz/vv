@@ -1779,8 +1779,15 @@ void MainWindow::openRecordsTable(JsonTab* jt, const QModelIndex& at) {
                           (rec.isValid() ? jt->model->path(rec) : QStringLiteral("."));
     if (rec.isValid()) {
         const std::string_view b = jt->model->doc().bytes(jt->model->node(rec));
-        auto buf = std::make_shared<arrow::Buffer>(reinterpret_cast<const uint8_t*>(b.data()),
-                                                   (int64_t)b.size());
+        // The table reads the tree's mapped file from its own threads, also
+        // after the tree tab is closed: the buffer keeps the document.
+        struct DocBuffer : arrow::Buffer {
+            std::shared_ptr<vvjson::JsonDoc> doc;
+            DocBuffer(std::string_view bytes, std::shared_ptr<vvjson::JsonDoc> d)
+                : arrow::Buffer(reinterpret_cast<const uint8_t*>(bytes.data()), (int64_t)bytes.size()),
+                  doc(std::move(d)) {}
+        };
+        auto buf = std::make_shared<DocBuffer>(b, jt->model->sharedDoc());
         e = open_json_records(std::make_shared<arrow::io::BufferReader>(buf), label.toStdString(), &src);
     } else {
         Config cfg;

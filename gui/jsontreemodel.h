@@ -15,7 +15,7 @@ class JsonTreeModel : public QAbstractItemModel {
 public:
     enum Column { Key = 0, Value = 1, Type = 2 };
 
-    JsonTreeModel(std::unique_ptr<vvjson::JsonDoc> doc, QObject* parent = nullptr);
+    JsonTreeModel(std::shared_ptr<vvjson::JsonDoc> doc, QObject* parent = nullptr);
 
     QModelIndex index(int row, int column, const QModelIndex& parent = {}) const override;
     QModelIndex parent(const QModelIndex& child) const override;
@@ -28,6 +28,8 @@ public:
     void fetchMore(const QModelIndex& parent) override;
 
     vvjson::JsonDoc& doc() { return *doc_; }
+    // Shared by what reads the document's bytes after the tree is gone.
+    std::shared_ptr<vvjson::JsonDoc> sharedDoc() const { return doc_; }
     const vvjson::JsonDoc& doc() const { return *doc_; }
     // jq-style path of an item (".a.b[3]", ".[\"odd key\"]"; "." for the root).
     QString path(const QModelIndex& idx) const;
@@ -57,7 +59,7 @@ private:
         int64_t index = 0;          // index in the parent container
         std::vector<int> kids;      // item indices of the children fetched so far
     };
-    std::unique_ptr<vvjson::JsonDoc> doc_;
+    std::shared_ptr<vvjson::JsonDoc> doc_;
     mutable std::vector<Item> items_;   // [0] is the root
     QString            query_;
     vvjson::JsonSearch pat_;
