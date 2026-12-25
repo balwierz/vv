@@ -34,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `--on-bad-row` and `--bad-rows` work on stdin.
 - A file of number pairs with an unknown extension could open as a PHYLIP
   alignment.
+- `--filter` compares decimal columns digit by digit: `d == 12345678901234567891`
+  matched its neighbours too.
+- `--filter 'AF > 0.05'` on a text column no longer recommends the quoted form,
+  which compares text; the `--expand INFO` example filters on `DP`.
 
 ## [1.40.0] - 2026-12-24
 

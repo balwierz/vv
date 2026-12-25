@@ -284,6 +284,15 @@ bool sort_rows_by_columns(TabularSource& src, const std::vector<std::pair<int, b
 // The same DSL behind --filter and the TUI's `&` live filter. Parse once
 // against the source schema, then evaluate per row. Reused verbatim by the
 // GUI's filter bar.
+// A number as a decimal column of some scale compares with it, exactly: the
+// largest value of that scale at or below it (as the unscaled integer), and
+// whether the number lies above that value. beyond: -1 / 1 when it is outside
+// what 256 bits hold.
+struct DecimalLiteral {
+    arrow::Decimal256 floor;
+    bool above  = false;
+    int  beyond = 0;
+};
 struct FilterAtom {
     int      col_idx = -1;
     // Eq..Ge are the ordering comparisons. The rest are string / set / null
@@ -312,11 +321,16 @@ struct FilterAtom {
     std::shared_ptr<const std::unordered_set<double>>      set_num;
     std::shared_ptr<const std::unordered_set<int64_t>>     set_int;
     std::shared_ptr<const std::unordered_set<uint64_t>>    set_uint;
+    // A decimal column's literal, and its In / NotIn members (unscaled
+    // integers, sorted).
+    std::shared_ptr<const DecimalLiteral>                  dec_lit;
+    std::shared_ptr<const std::vector<arrow::Decimal256>>  set_dec;
 };
 struct FilterExpr {
     // OR of AND clauses; row matches iff some clause's atoms all match.
     std::vector<std::vector<FilterAtom>> groups;
 };
+
 
 // Parse the user's `--filter` expression. Returns true on success and
 // populates `out`. On failure, writes a human-readable reason to `err`.

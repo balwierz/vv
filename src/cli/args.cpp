@@ -275,7 +275,7 @@ static void print_usage(const char* prog) {
         "                      GFF/GTF attributes. The keys then work with\n"
         "                      --select / --filter / --parquet like any other\n"
         "                      column, e.g.\n"
-        "                        vv v.vcf --expand INFO --filter \'AF > 0.05\'\n"
+        "                        vv v.vcf --expand INFO --filter \'DP > 100\'\n"
         "                      VCF types come from the ##INFO declarations.\n"
         "                      GFF/GTF declares nothing, so keys are taken\n"
         "                      from the first chunk: a -n preview and a full\n"

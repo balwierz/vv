@@ -1582,7 +1582,7 @@ columns it shows and the ones its expressions read.
 ## `--expand COL` (VCF `INFO`, GFF / GTF `attributes`)
 
 ```sh
-$ vv variants.vcf --expand INFO --filter 'AF > 0.05' --select CHROM,POS,AF
+$ vv variants.vcf --expand INFO --filter 'DP > 100' --select CHROM,POS,DP
 $ vv gencode.gtf  --expand attributes --select feature,gene_name,gene_type
 ```
 

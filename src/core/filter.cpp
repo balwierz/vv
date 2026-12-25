@@ -393,6 +393,74 @@ static std::string filter_value(const std::string& text, bool quoted, const arro
     }
 }
 
+// The scale of a decimal type; false for another type.
+static bool decimal_scale(const arrow::DataType& t, int* scale) {
+    if (t.id() != arrow::Type::DECIMAL128 && t.id() != arrow::Type::DECIMAL256) return false;
+    *scale = static_cast<const arrow::DecimalType&>(t).scale();
+    return true;
+}
+
+// `s` (a number parse_number takes: digits, a point, an exponent) for a
+// decimal column of `scale`.
+static DecimalLiteral decimal_literal(std::string_view s, int scale) {
+    DecimalLiteral out;
+    const bool neg = !s.empty() && s[0] == '-';
+    if (!s.empty() && (s[0] == '-' || s[0] == '+')) s.remove_prefix(1);
+    std::string digits;                        // without leading zeros
+    int64_t exp = 0;                           // the value is digits * 10^exp
+    bool point = false;
+    size_t p = 0;
+    for (; p < s.size() && s[p] != 'e' && s[p] != 'E'; ++p) {
+        if (s[p] == '.') { point = true; continue; }
+        if (point) --exp;
+        if (s[p] != '0' || !digits.empty()) digits += s[p];
+    }
+    if (p < s.size()) {
+        const bool down = p + 1 < s.size() && s[p + 1] == '-';
+        int64_t e = 0;
+        for (++p; p < s.size(); ++p)
+            if (s[p] >= '0' && s[p] <= '9') e = std::min<int64_t>(e * 10 + (s[p] - '0'), 1000000000);
+        exp += down ? -e : e;
+    }
+    if (digits.empty()) return out;            // zero
+    const int64_t shift = exp + scale;
+    bool rest = false;                         // digits below the column's last one
+    if (shift < 0) {
+        const size_t keep = (int64_t)digits.size() > -shift ? digits.size() - (size_t)-shift : 0;
+        rest = digits.find_first_not_of('0', keep) != std::string::npos;
+        digits.resize(keep);
+    }
+    if ((int64_t)digits.size() + std::max<int64_t>(shift, 0) > arrow::Decimal256Type::kMaxPrecision) {
+        out.beyond = neg ? -1 : 1;
+        return out;
+    }
+    if (shift > 0) digits.append((size_t)shift, '0');
+    if (!digits.empty()) {
+        auto v = arrow::Decimal256::FromString(digits);
+        if (!v.ok()) { out.beyond = neg ? -1 : 1; return out; }
+        out.floor = *v;
+    }
+    if (neg) {
+        out.floor.Negate();
+        if (rest) out.floor -= arrow::Decimal256(1);
+    }
+    out.above = rest;
+    return out;
+}
+
+// A decimal cell as its unscaled integer.
+static bool decimal_cell(const arrow::Array& a, int64_t i, arrow::Decimal256* out) {
+    if (a.type_id() == arrow::Type::DECIMAL128) {
+        *out = arrow::Decimal256(arrow::Decimal128(static_cast<const arrow::Decimal128Array&>(a).GetValue(i)));
+        return true;
+    }
+    if (a.type_id() == arrow::Type::DECIMAL256) {
+        *out = arrow::Decimal256(static_cast<const arrow::Decimal256Array&>(a).GetValue(i));
+        return true;
+    }
+    return false;
+}
+
 // How an integer compares with a double, exactly: -1, 0 or 1. (As doubles,
 // integers past 2^53 equal their neighbours.)
 template <typename I>
@@ -420,6 +488,9 @@ static std::string hash_filter_set(FilterAtom* a, const arrow::Field& field, boo
     auto ints = std::make_shared<std::unordered_set<int64_t>>();
     auto past = std::make_shared<std::unordered_set<uint64_t>>();
     const auto id = filter_value_type(field).id();
+    int scale = 0;
+    const bool decimal = decimal_scale(filter_value_type(field), &scale);
+    auto decs = std::make_shared<std::vector<arrow::Decimal256>>();
     std::string first_err;
     size_t good = 0;
     for (const auto& m : a->set_lits) {
@@ -430,6 +501,11 @@ static std::string hash_filter_set(FilterAtom* a, const arrow::Field& field, boo
             continue;
         }
         ++good;
+        if (decimal) {
+            const DecimalLiteral l = decimal_literal(m, scale);
+            if (!l.beyond && !l.above) decs->push_back(l.floor);    // else no cell equals it
+            continue;
+        }
         double d = v.as_double();
         // As the cells: a float32 / float16 column holds the rounded value.
         if (id == arrow::Type::FLOAT)      d = (float)d;
@@ -449,6 +525,10 @@ static std::string hash_filter_set(FilterAtom* a, const arrow::Field& field, boo
     a->set_num  = std::move(num);
     a->set_int  = std::move(ints);
     a->set_uint = std::move(past);
+    if (decimal) {
+        std::sort(decs->begin(), decs->end());
+        a->set_dec = std::move(decs);
+    }
     return "";
 }
 
@@ -668,6 +748,14 @@ bool parse_filter_expr(const std::string& expr,
                     // other word is (it could be meant for a column).
                     const bool numberish = std::isdigit((unsigned char)lit[0]) ||
                                            (lit.size() > 1 && std::strchr("+-.", lit[0]));
+                    NumberLiteral number;
+                    if (numberish && a.op != FilterAtom::Eq && a.op != FilterAtom::Ne &&
+                        parse_number(value, &number)) {
+                        *err = "column '" + col + "' holds text, so '" + opt + " " + lit +
+                               "' cannot compare it as a number (a text comparison, where 9 is above 10, "
+                               "needs quotes: " + filter_quote_name(col) + " " + opt + " \"" + lit + "\")";
+                        return false;
+                    }
                     if (!numberish || (a.op != FilterAtom::Eq && a.op != FilterAtom::Ne)) {
                         *err = "column '" + col + "' holds text; quote the value to compare it "
                                "as text: " + filter_quote_name(col) + " " + opt + " \"" + lit + "\"";
@@ -683,6 +771,8 @@ bool parse_filter_expr(const std::string& expr,
                     return false;
                 } else {
                     set_number(&a, v);
+                    if (int scale; decimal_scale(filter_value_type(field), &scale))
+                        a.dec_lit = std::make_shared<DecimalLiteral>(decimal_literal(value, scale));
                 }
             }
             next = i + 3;
@@ -897,6 +987,11 @@ static bool compare_number(const FilterAtom& a, const arrow::Array& ch, int64_t 
                                             : (u < a.u_lit ? -1 : u > a.u_lit);
         return true;
     }
+    if (arrow::Decimal256 v; a.dec_lit && decimal_cell(*arr, i, &v)) {
+        const DecimalLiteral& l = *a.dec_lit;
+        *c = l.beyond ? -l.beyond : v < l.floor ? -1 : v == l.floor ? (l.above ? -1 : 0) : 1;
+        return true;
+    }
     double d;
     if (!array_value_as_double(*arr, i, &d) || std::isnan(d)) return false;
     if (arr->type_id() == arrow::Type::DOUBLE && a.kind != FilterAtom::K_Double) {
@@ -974,7 +1069,9 @@ static bool eval_cell(const FilterAtom& a, const arrow::Array& ch, int64_t r,
                 if (!a.set_int || !resolve_dict_cell(ch, r, &arr, &i)) return false;
                 bool hit;
                 double d;
-                if (array_value_as_int64(*arr, i, &v))
+                if (arrow::Decimal256 x; a.set_dec && decimal_cell(*arr, i, &x))
+                    hit = std::binary_search(a.set_dec->begin(), a.set_dec->end(), x);
+                else if (array_value_as_int64(*arr, i, &v))
                     hit = a.set_int->count(v);
                 else if (arr->type_id() == arrow::Type::UINT64)
                     hit = a.set_uint->count(static_cast<const arrow::UInt64Array&>(*arr).Value(i));

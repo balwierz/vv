@@ -6181,7 +6181,7 @@ for lk in 'Start == "100"|2' 'Start != "100"|18' 'Score == "0.05"|1'; do
 done
 assert_exit_code "filter_literal_text_order_exit" 1 "$VV" --count --filter 'CHROM > 1' "$LK"
 assert_contains "filter_literal_text_order_message" \
-    "$("$VV" --count --filter 'CHROM > 1' "$LK" 2>&1)" "quote the value to compare it as text: CHROM > \"1\""
+    "$("$VV" --count --filter 'CHROM > 1' "$LK" 2>&1)" "cannot compare it as a number (a text comparison, where 9 is above 10, needs quotes: CHROM > \"1\")"
 assert_exit_code "filter_literal_not_number_exit" 1 "$VV" --count --filter 'POS == "x"' "$LK"
 assert_contains "filter_literal_not_number_message" \
     "$("$VV" --count --filter 'POS == "x"' "$LK" 2>&1)" "'x' is not a number; column 'POS' is int64"
@@ -6222,6 +6222,17 @@ if [ -f "$DATA/tiny.samples.bcf" ]; then
     assert_eq_file_inline "gt_stats_bcf" "$BCF_GT" \
         "$(printf '100\t1\t0\t1\t3\t4\t0.75\n500\t1\t1\t0\t1\t4\t0.25')"
 fi
+# ── Exact values: decimals, ns timestamps, uint64 ────────────────────────────
+EX="$DATA/tiny.exact.parquet"
+ex_rows() { "$VV" --tsv --no-header --select n --filter "$1" "$EX" 2>&1 | tr '\n' ' '; }
+assert_eq_file_inline "decimal_filter_eq"       "$(ex_rows 'd38 == 12345678901234567891')" "2 "
+assert_eq_file_inline "decimal_filter_gt"       "$(ex_rows 'd38 > 12345678901234567891')" "3 "
+assert_eq_file_inline "decimal_filter_in"       "$(ex_rows 'd38 in (12345678901234567892, -0.05)')" "3 4 "
+assert_eq_file_inline "decimal_filter_not_in"   "$(ex_rows 'd38 not in (12345678901234567892, -0.05)')" "1 2 "
+# A literal with more digits than the column, on either side of zero.
+assert_eq_file_inline "decimal_filter_between"  "$(ex_rows 'd5 > 99.985')$(ex_rows 'd5 < -1.495')$(ex_rows 'd5 <= -1.505')" "1 5 3 "
+assert_eq_file_inline "decimal_filter_exponent" "$(ex_rows 'd5 >= 1e2')$(ex_rows 'd5 == 1e-1')$(ex_rows 'd5 < 1e100')" "5 2 1 2 3 4 5 "
+
 # Errors: no genotypes present, and a non-variant file.
 assert_exit_code "gt_stats_sites_only_exits_1" 1 "$VV" --gt-stats "$DATA/tiny.vcf"
 assert_exit_code "gt_stats_non_vcf_exits_1"    1 "$VV" --gt-stats "$DATA/tiny.parquet"
