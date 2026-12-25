@@ -153,7 +153,7 @@ jobs:
             { printf "\\x$(printf %02x "$2")"; head -c 60000 "tests/data/$3"; } > "$RUNNER_TEMP/$1-corpus/$3"
           }
           for f in tiny.arrow:0 tiny.feather:0 tiny.arrows:1; do seed arrow "${f#*:}" "${f%%:*}"; done
-          for f in tiny.bw:0 tiny.bb:1 tiny.2bit:2 tiny.oobchrom.bw:0 tiny.unterminated.bb:1; do seed ucsc "${f#*:}" "${f%%:*}"; done
+          for f in tiny.bw:0 tiny.bb:1 tiny.color.bb:1 tiny.2bit:2 tiny.oobchrom.bw:0 tiny.unterminated.bb:1; do seed ucsc "${f#*:}" "${f%%:*}"; done
           for f in tiny.gb:0 tiny.embl:1 tiny.maf:2 tiny.wig:3 tiny.mtx:4 tiny.csv:5 tiny.tsv:6 tiny.bed:7 tiny.gff:8 \
                    tiny.pileup:9 tiny.paf:10; do seed text "${f#*:}" "${f%%:*}"; done
           for f in tiny.xlsx:0 tiny.ods:1 tiny.npz:2 tiny.slices.npz:2; do seed workbook "${f#*:}" "${f%%:*}"; done
