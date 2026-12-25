@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that does not fit its declared type is null.
 - vvg: closing a JSON tree tab, or quitting, while a table opened from it was
   still reading could crash.
+- `-r` on a tabix-indexed TSV / CSV: with a header line that has no `#`, the
+  whole file came back, or the first matching row became the header.
 - `-r` on a VCF without an index: a `<DEL>`, `<DUP>`, `<INV>` or `<CNV>` with
   `SVLEN` and no `END` covers its length, and an `END` before `POS` is
   ignored, as with an index.

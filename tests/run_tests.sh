@@ -939,6 +939,24 @@ done
 assert_exit_code "region_scan_tsv_exit1" 1 "$VV" --count -r chr1:0-10 "$DATA/tiny.tsv"
 assert_contains "region_scan_tsv_hint" "$("$VV" --count -r chr1:0-10 "$DATA/tiny.tsv" 2>&1)" "--filter"
 
+# -r on a tabix-indexed TSV: the header and the names come from the file's
+# first line, which the query never yields (the whole file came back, or the
+# first matching row became the header).
+for c in "tiny.header.tsv.gz|auto|chrom,pos,val,id chr1,400,800,r003" \
+         "tiny.header.tsv.gz|on|chrom,pos,val,id chr1,400,800,r003" \
+         "tiny.header.tsv.gz|off|f0,f1,f2,f3 chr1,400,800,r003" \
+         "tiny.noheader.tsv.gz|auto|f0,f1,f2,f3 chr1,400,800,r003"; do
+    IFS='|' read -r f mode want <<<"$c"
+    assert_eq_file_inline "region_tabix_tsv [$f --header $mode]" \
+        "$("$VV" --csv --header "$mode" -r chr1:300-400 "$DATA/$f" 2>&1 | tr '\n' ' ' | sed 's/ $//')" "$want"
+done
+assert_eq_file_inline "region_tabix_tsv_leading_zero" \
+    "$("$VV" --tsv --no-header -r chr2 --select id,pos "$DATA/tiny.header.tsv.gz" 2>&1)" "$(printf '007\t5')"
+assert_eq_file_inline "region_tabix_tsv_filter" \
+    "$("$VV" --count -r chr1:300-600 --filter 'val > 900' "$DATA/tiny.header.tsv.gz" 2>&1)" "2"
+assert_eq_file_inline "region_tabix_tsv_empty" \
+    "$("$VV" --csv -r chr1:7-8 "$DATA/tiny.header.tsv.gz" 2>&1)" "chrom,pos,val,id"
+
 # A structural variant without END covers its SVLEN, for <DEL>, <DUP>, <INV>
 # and <CNV>; END before POS is ignored. The names are those tabix returns from
 # an index of the same file.

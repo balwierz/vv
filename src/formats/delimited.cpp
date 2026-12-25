@@ -2670,6 +2670,22 @@ private:
             self->region_applied_ = true;
         }
 
+        // A tabix query yields records, never the file's first line: whether
+        // that line is a header, and the names, come from the file's start.
+        bool head_headerless = false;
+        if ((kind == DelimKind::CSV || kind == DelimKind::TSV) && !region.empty() && col_names.empty()) {
+            DelimitedHints h;
+            h.on_bad_row = self->on_bad_row_;
+            h.pinned = self->pinned_;
+            std::unique_ptr<DelimitedSource> head;
+            if (auto e = open(path, kind, {}, &head, self->delimiter_, self->header_mode_, self->dialect_, {}, h);
+                !e.empty())
+                return e;
+            for (const auto& f : head->schema_->fields()) col_names.push_back(f->name());
+            head_headerless = head->reread_headerless_;
+            self->auto_headerless_ = head->auto_headerless_;
+        }
+
         // R row-names / index convention: header shorter than the data by one
         // field (the leading index column is unnamed). Inject a name for that
         // column so Arrow's header row matches the data width, instead of
@@ -2696,7 +2712,8 @@ private:
         std::vector<std::string> force_string;
         if (kind == DelimKind::CSV || kind == DelimKind::TSV)
             force_string = detect_leading_zero_columns(path, is_gz,
-                                                       self->delimiter_, col_names, self->no_header_);
+                                                       self->delimiter_, col_names,
+                                                       self->no_header_ || head_headerless);
         if (self->no_header_) autogen = true;
         bool strings_nullable = (kind == DelimKind::CSV || kind == DelimKind::TSV) ||
                                 !self->paf_tags_.empty();    // a PAF record without the tag

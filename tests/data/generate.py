@@ -457,6 +457,15 @@ if have("bgzip") and have("tabix"):
         subprocess.run(["bgzip", "-c"], stdin=fin, stdout=fout, check=True)
     subprocess.run(["tabix", "-f", "-p", "vcf", str(vcf_gz)], check=True)
 
+    # A TSV indexed by tabix, with a plain header line (skipped by -S 1) and
+    # without one.
+    recs = "".join(f"chr1\t{p}\t{2 * p}\tr{i:03d}\n" for i, p in enumerate(range(100, 2100, 100)))
+    recs += "chr2\t5\t9\t007\n"
+    for name, text, skip in (("tiny.header.tsv.gz", "chrom\tpos\tval\tid\n" + recs, "1"),
+                             ("tiny.noheader.tsv.gz", recs, "0")):
+        with open(HERE / name, "wb") as fout:
+            subprocess.run(["bgzip", "-c"], input=text.encode(), stdout=fout, check=True)
+        subprocess.run(["tabix", "-f", "-S", skip, "-s", "1", "-b", "2", "-e", "2", str(HERE / name)], check=True)
 
 # ── FASTA ────────────────────────────────────────────────────────────────────
 fa = """>seq1 chromosome 1
