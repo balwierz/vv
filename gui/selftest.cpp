@@ -572,6 +572,87 @@ void MainWindow::waitIdleForTest() {
     while (busy() && t.elapsed() < 30000);
 }
 
+// Self-test: steps on the active tab, "name=argument" separated by ';'.
+// `show` prints the view: rows, cursor, the cursor row's first cell, the
+// Filter box, the slice, lines of the Row page, whether the file goes on.
+QString MainWindow::stepsForTest(const QString& steps) {
+    waitIdleForTest();
+    QStringList out;
+    for (const QString& step : steps.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+        const QString key = step.section(QLatin1Char('='), 0, 0), arg = step.section(QLatin1Char('='), 1);
+        const auto num = [&](int i) { return arg.section(QLatin1Char(','), i, i).toInt(); };
+        if (key == QLatin1String("status")) {
+            out << QStringLiteral("status=") + statusBar()->currentMessage();
+            continue;
+        }
+        if (JsonTab* jt = activeJsonTab()) {
+            if (key == QLatin1String("at")) {
+                if (const QModelIndex i = findJsonPath(jt, arg); i.isValid()) jt->view->setCurrentIndex(i);
+            } else if (key == QLatin1String("rewrite")) {
+                QFile f(jt->path);
+                if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(arg.toUtf8());
+            } else if (key == QLatin1String("reload")) {
+                reloadAct_->trigger();
+            } else if (key == QLatin1String("show")) {
+                const QModelIndex i = jt->view->currentIndex();
+                out << QStringLiteral("tabs=%1 at=%2 value=%3").arg(tabs_->count())
+                           .arg(jt->model->path(i), jt->model->valueText(i));
+            }
+            continue;
+        }
+        auto* m = activeModel();
+        auto* v = activeView();
+        if (!m || !v) { out << QStringLiteral("no table"); break; }
+        if (key == QLatin1String("filter") || key == QLatin1String("filternow")) {
+            filterEdit_->setText(arg);
+            applyFilter();
+            if (key.endsWith(QLatin1String("now"))) continue;        // the job still runs
+        } else if (key == QLatin1String("cancel")) {
+            m->cancelRecompute();
+        } else if (key == QLatin1String("sort")) {
+            sortActiveByName(arg, true);
+        } else if (key == QLatin1String("slice") || key == QLatin1String("slicenow")) {
+            stepSlice(arg.toInt());
+            if (key.endsWith(QLatin1String("now"))) continue;
+        } else if (key == QLatin1String("cursor")) {
+            v->setCurrentIndex(m->index(num(0), num(1)));
+        } else if (key == QLatin1String("find")) {
+            findEdit_->setText(arg);
+            doFind(true);
+        } else if (key == QLatin1String("goto")) {
+            goToRowNumber(m, v, arg.toLongLong());
+        } else if (key == QLatin1String("hide")) {
+            hideActiveColumnForTest(arg);
+        } else if (key == QLatin1String("only") || key == QLatin1String("exclude")) {
+            // Filter to / Exclude the values of column 0 in rows a to b.
+            QList<QModelIndex> cells;
+            for (int r = num(0); r <= num(1); ++r) cells << m->index(r, 0);
+            applyCellFilter(m, cells, key == QLatin1String("exclude"));
+        } else if (key == QLatin1String("copy")) {
+            selectForTest(num(0), num(1), num(2), num(3));
+            copySelectionAs(CopyFormat::Tsv, false);
+            out << QStringLiteral("copy=") + QApplication::clipboard()->text();
+        } else if (key == QLatin1String("end")) {
+            // Read on as scrolling down does, up to the load budget.
+            while (m->canFetchMore({}) || m->isFetching()) {
+                if (!m->isFetching()) m->fetchMore({});
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            }
+            syncFileControls();
+        }
+        waitIdleForTest();
+        if (key != QLatin1String("show")) continue;
+        const QModelIndex cur = v->currentIndex();
+        ArrowTableModel::SyncReads now(m);
+        out << QStringLiteral("rows=%1 at=%2,%3 cell=%4 filter=[%5] slice=%6 detail=%7 more=%8")
+                   .arg(m->rowCount()).arg(cur.row()).arg(cur.column())
+                   .arg(m->index(cur.isValid() ? cur.row() : 0, 0).data().toString(), filterEdit_->text().left(60))
+                   .arg(m->tabTraits().slices ? m->tabTraits().slice : -1).arg(detail_->rowCount())
+                   .arg(contextBar_->partialShownForTest());
+    }
+    return out.join(QLatin1Char('\n'));
+}
+
 // The active obsm tab's plot, driven by ';'-separated steps.
 QString MainWindow::plotForTest(const QString& steps) {
     waitIdleForTest();
@@ -587,6 +668,23 @@ QString MainWindow::plotForTest(const QString& steps) {
         if (key == QLatin1String("tab")) { tabs_->setCurrentIndex(arg.toInt()); waitIdleForTest(); continue; }
         if (key == QLatin1String("filter")) { applyFilterAsyncForTest(arg); continue; }
         if (key == QLatin1String("sort")) { sortActiveByName(arg, true); waitIdleForTest(); continue; }
+        if (key == QLatin1String("gobusy")) {
+            // "tab,cell,filter": a double click while tab's filter still runs.
+            const int plotAt = tabs_->currentIndex();
+            tabs_->setCurrentIndex(arg.section(QLatin1Char(','), 0, 0).toInt());
+            waitIdleForTest();
+            filterEdit_->setText(arg.section(QLatin1Char(','), 2));
+            applyFilter();
+            const bool busy = activeModel() && activeModel()->isComputing();
+            tabs_->setCurrentIndex(plotAt);
+            showCell(p, arg.section(QLatin1Char(','), 1, 1).toInt(), true);
+            waitIdleForTest();
+            auto* v = activeView();
+            out << QStringLiteral("gobusy busy=%1 tab=%2 cell=%3").arg(busy).arg(tabs_->label(tabs_->currentIndex()),
+                       v && v->currentIndex().isValid()
+                           ? v->model()->index(v->currentIndex().row(), 0).data().toString() : QStringLiteral("none"));
+            continue;
+        }
         if (!p) { out << QStringLiteral("no plot"); break; }
         if (key != QLatin1String("cancel")) waitIdleForTest();
         PointCanvas* c = p->canvas();
@@ -2107,6 +2205,9 @@ int runWindowSelfTest(const QStringList& paths, const MainWindow::ViewOptions& v
     // after, the tab's command, and where a reload of the file leaves it.
     if (const char* sl = std::getenv("VVG_SLICE"); sl && *sl)
         std::printf("slice %s\n", win.sliceForTest(std::atoi(sl)).toUtf8().constData());
+    // VVG_STEPS="step;…": what a user does in the active table (stepsForTest).
+    if (const char* st = std::getenv("VVG_STEPS"); st && *st)
+        std::printf("%s\n", win.stepsForTest(QString::fromUtf8(st)).toUtf8().constData());
     // VVG_PLOT="step;…": the active obsm tab's plot (plotForTest).
     if (const char* pl = std::getenv("VVG_PLOT"); pl && *pl)
         std::printf("plot %s\n", win.plotForTest(QString::fromUtf8(pl)).toUtf8().constData());

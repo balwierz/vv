@@ -260,11 +260,26 @@ void MainWindow::gotoRow() {
     if (!m || !v || m->rowCount() == 0) return;
     bool ok = false;
     // A stream's rows count up as they are read: say the range there is.
-    const QString label = m->totalRows() < 0 && m->sortKeys().empty() && !m->hasFilter()
-        ? tr("Row (1 to %1, the rows read so far):").arg(QLocale().toString(m->rowCount()))
-        : tr("Row (1-based):");
-    int row = QInputDialog::getInt(this, tr("Go to row"), label, 1, 1, m->rowCount(), 1, &ok);
-    if (ok) goToRow(v, row - 1);
+    const int64_t total = m->totalRows();
+    const int last = (int)std::min<int64_t>(total >= 0 ? total : m->rowCount(), INT_MAX) - 1;
+    const QString label = (total < 0 ? tr("Row number (0 to %1, the rows read so far):")
+                                     : tr("Row number (0 to %1):")).arg(QLocale().toString(last));
+    const QModelIndex cur = v->currentIndex();
+    const int at = cur.isValid() ? (int)std::min<int64_t>(m->sourceRowOf(cur.row()), last) : 0;
+    const int row = QInputDialog::getInt(this, tr("Go to row"), label, at, 0, last, 1, &ok);
+    if (ok) goToRowNumber(m, v, row);
+}
+
+// Go to the row numbered `row` in the row header, wherever a sort put it.
+bool MainWindow::goToRowNumber(ArrowTableModel* m, QTableView* v, qint64 row) {
+    const int at = m->viewRowOf(row);
+    if (at < 0) {
+        statusBar()->showMessage(m->hasFilter() ? tr("The filter hides row %1").arg(row)
+                                                : tr("Row %1 is not in the table").arg(row), 5000);
+        return false;
+    }
+    goToRow(v, at);
+    return true;
 }
 
 void MainWindow::goToRow(QTableView* v, int row) {
@@ -955,6 +970,9 @@ void MainWindow::doFind(bool forward) {
         return;
     }
     if (m->isComputing()) return;        // a find already runs
+    std::vector<int> hidden;
+    for (int c = 0; c < m->columnCount(); ++c) if (v->isColumnHidden(c)) hidden.push_back(c);
+    m->setFindHidden(std::move(hidden));
     QString pat = findEdit_->text();
     if (pat.isEmpty()) { m->clearSearch(); return; }
     QRegularExpression re(pat, QRegularExpression::CaseInsensitiveOption);
@@ -996,6 +1014,7 @@ void MainWindow::jumpToFind(ArrowTableModel* m, QTableView* v,
 
 void MainWindow::onFindReady(ArrowTableModel* m, qint64 matches) {
     syncBusy();
+    if (m == activeModel()) syncFileControls();       // a stream was read to its end
     if (m != activeModel() || m != pendingFindModel_) return;
     pendingFindModel_ = nullptr;
     if (matches == 0) {
@@ -1127,6 +1146,16 @@ QString MainWindow::gridText(ArrowTableModel* m, const SelectionGrid& g, CopyFor
         }
         return t;
     };
+    // Quoted when it would break the row, as spreadsheets write and read it.
+    auto tsv = [](QString t) {
+        if (t.contains(QLatin1Char('\t')) || t.contains(QLatin1Char('\n')) || t.contains(QLatin1Char('\r')) ||
+            t.startsWith(QLatin1Char('"'))) {
+            t.replace(QLatin1String("\""), QLatin1String("\"\""));
+            t = QLatin1Char('"') + t + QLatin1Char('"');
+        }
+        return t;
+    };
+    const bool one = g.rows.size() == 1 && g.cols.size() == 1;       // a cell alone: its text
     auto md = [](QString t) {
         t.replace(QLatin1Char('|'), QLatin1String("\\|"));
         t.replace(QLatin1String("\r\n"), QLatin1String("<br>"));
@@ -1134,7 +1163,7 @@ QString MainWindow::gridText(ArrowTableModel* m, const SelectionGrid& g, CopyFor
         return t;
     };
     auto cell = [&](const QString& t) {
-        return f == CopyFormat::Csv ? csv(t) : f == CopyFormat::Markdown ? md(t) : t;
+        return f == CopyFormat::Csv ? csv(t) : f == CopyFormat::Markdown ? md(t) : one ? t : tsv(t);
     };
     const QString sep = f == CopyFormat::Csv ? QStringLiteral(",")
                       : f == CopyFormat::Markdown ? QStringLiteral(" | ") : QStringLiteral("\t");
@@ -1454,22 +1483,24 @@ QString MainWindow::cellFilterLabel(ArrowTableModel* m, const QList<QModelIndex>
         return QStringLiteral("\u201C%1\u201D").arg(
             fontMetrics().elidedText(QString::fromStdString(vs[0].value), Qt::ElideMiddle, 240));
     }
+    if (vs.size() > kMaxFilterValues) return tr("More than %L1 Values").arg((qulonglong)kMaxFilterValues);
     return tr("%n Values", nullptr, (int)vs.size());
 }
 
-// The distinct values of `cells` (at most 200), nulls once.
+// The distinct values of `cells`, nulls once; one more than kMaxFilterValues
+// when there are more than that.
 std::vector<ValueCount> MainWindow::cellValues(ArrowTableModel* m, const QList<QModelIndex>& cells) {
     std::vector<ValueCount> out;
+    std::unordered_set<std::string> seen;
+    bool null = false;
     ArrowTableModel::SyncReads sync(m);
     for (const QModelIndex& i : cells) {
         bool ok = false;
         ValueCount v = m->filterValue(i.row(), i.column(), &ok);
         if (!ok) continue;
-        const bool dup = std::any_of(out.begin(), out.end(), [&](const ValueCount& o) {
-            return o.null == v.null && o.value == v.value;
-        });
-        if (!dup) out.push_back(v);
-        if (out.size() >= 200) break;
+        if (v.null ? std::exchange(null, true) : !seen.insert(v.value).second) continue;
+        out.push_back(std::move(v));
+        if (out.size() > kMaxFilterValues) break;
     }
     return out;
 }
@@ -1480,6 +1511,11 @@ QString MainWindow::applyCellFilter(ArrowTableModel* m, const QList<QModelIndex>
     if (!m || cells.isEmpty()) return {};
     const std::vector<ValueCount> vs = cellValues(m, cells);
     std::string expr, why;
+    if (vs.size() > kMaxFilterValues) {
+        statusBar()->showMessage(tr("filter: more than %L1 different values selected; select fewer rows")
+                                     .arg((qulonglong)kMaxFilterValues), 6000);
+        return {};
+    }
     if (vs.empty() || !narrow_filter_by_values(activeFilterText(m).toStdString(), *m->schema(),
                                                m->sourceColumn(cells.first().column()), vs,
                                                exclude, &expr, &why)) {
@@ -1580,6 +1616,8 @@ void MainWindow::onRecomputeFinished(ArrowTableModel* m) {
     syncBusy();
     if (const Tab* t = tabOf(m); t && t->waiting) QTimer::singleShot(0, this, [this, m = QPointer(m)] { if (m) applyWaiting(m); });
     if (m != activeModel()) return;
+    syncFileControls();                               // a stream was read to its end
+    if (auto* v = activeView(); v && !v->currentIndex().isValid()) updateDetail({});
     if (m->hasFilter())
         statusBar()->showMessage(tr("filter: %1 / %2 rows  —  %3")
             .arg((qlonglong)m->viewRows())

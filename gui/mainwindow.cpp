@@ -625,8 +625,7 @@ void MainWindow::buildMenus() {
     reloadAct_ = makeAction(tr("&Reload"), QKeySequence(Qt::Key_F5),
         tr("Read the current tab's file again; each tab keeps its filter, sort and columns"),
         [this] {
-            if (const OpenFile* f = activeFile(); f && !reloadFile(f->id) && f->jsonTree)
-                statusBar()->showMessage(tr("A JSON tree is not reloaded; close and open it again"), 4000);
+            if (const OpenFile* f = activeFile()) reloadFile(f->id);
         });
     reloadAct_->setShortcuts({QKeySequence(Qt::Key_F5), QKeySequence(QStringLiteral("Ctrl+R"))});
     typesAct_ = makeAction(tr("Column &Types"), {},
@@ -1087,6 +1086,7 @@ void MainWindow::buildToolbar() {
     lay->setContentsMargins(0, 0, 0, 0);
     lay->setSpacing(6);
     filterEdit_ = new QLineEdit(searchGroup_);
+    filterEdit_->setMaxLength(1 << 24);     // Filter to 10,000 Values; Qt's limit is 32767 characters
     filterEdit_->setPlaceholderText(tr("Filter   e.g.  score > 5 and chrom == \"chr1\""));
     filterEdit_->setClearButtonEnabled(true);
     filterEdit_->setMinimumWidth(160);

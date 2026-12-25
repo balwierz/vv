@@ -86,6 +86,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   made with (it copied `'<sorted FILE>'`), and `:region` works.
 - Terminal viewer: `:100` and `100G` go to the row numbered 100 under a sort or
   a filter too, or say that the filter hides it. `/` skips hidden columns.
+- vvg: another slice of an array keeps the filter and the sort; the rows were
+  unfiltered under a Filter box that showed the filter.
+- vvg: *Filter to* / *Exclude* take up to 10,000 different values, and say so
+  above that; values after the first 200 were left out.
+- vvg: *Go to Row* takes the number in the row header, under a sort or a filter
+  too. It went to the row numbered one less.
+- vvg: *Reload* reads a JSON tree's file again. A find without a match and a
+  canceled filter keep the cursor's row. Copied cells with a line break or a
+  tab are quoted. Find skips hidden columns. The note that a file goes on is
+  taken away once all of it is read, and the Row page is cleared when no row is
+  left. A double click in a plot finds its cell while `obs` is being filtered.
 - Windows: `vv FILE | head` exited with 1 and an error when the reader of the
   pipe stopped early.
 - `--contigs` finds BAM, CRAM, SAM, VCF and BCF by content, whatever the name.

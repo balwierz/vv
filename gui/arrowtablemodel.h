@@ -169,6 +169,8 @@ public:
     // touching the source. The sync findNext (self-test) triggers a synchronous
     // scan first if the results are stale (see findResultsValid).
     void    findAsync(const QRegularExpression& re);
+    // The display columns Find looks in: not the hidden ones.
+    void    setFindHidden(std::vector<int> hidden);
     bool    findResultsValid(const QRegularExpression& re) const;
     qint64  findMatchCount() const { return (qint64)findPos_.size(); }
 
@@ -258,6 +260,11 @@ public:
     QString footer() const;
     QString columnName(int displayCol) const;
     int64_t sourceRowOf(int viewRow) const { return sourceRow(viewRow); }
+    // The view row that shows source row `row` (its number in the row header);
+    // -1 when a filter hides it or it is not there (yet).
+    int     viewRowOf(int64_t row) const;
+    // The last job left the rows as they were: a find, or a canceled job.
+    bool    rowsKept() const { return rowsKept_; }
     // Cell (row, displayCol) as a --filter value: its stored text (not
     // digit-grouped, no format_cell), or null. `ok` is false when the row
     // is not loaded.
@@ -389,6 +396,7 @@ private:
     QVariant  cellNumber(int viewRow, int dispCol) const;
     void      drainStreaming() const;
     void      reseedRowCount();
+    void      noteFullyRead();
     void      rebuildOrder();             // sync: order_ = computeOrderVec(...)
     // Pure computation of the display→source permutation from a filter + sort.
     // Runs on a worker thread for the async path; polls `cancel` between phases
@@ -504,6 +512,8 @@ private:
     uint64_t                              jobId_ = 0;
     std::shared_ptr<std::atomic<bool>>    cancel_;   // the job holds a copy
     bool                                  computing_ = false;
+    bool                                  rowsKept_ = false;
+    std::vector<int>                      findHidden_;   // sorted
     int64_t                               maxViewRows_ = kMaxViewRows;
     Job                                   pendingJob_ = Job::None;
     bool                                  pendingHasFilter_ = false;  // for Job::Order

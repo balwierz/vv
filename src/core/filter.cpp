@@ -1642,6 +1642,7 @@ bool narrow_filter_by_values(const std::string& current, const arrow::Schema& sc
     // The literals, each quoted on its own; nulls apart.
     bool has_null = false;
     std::vector<std::string> lits;
+    std::unordered_set<std::string> seen;
     for (const ValueCount& v : values) {
         if (v.null) { has_null = true; continue; }
         if (!number && !text) {
@@ -1658,7 +1659,7 @@ bool narrow_filter_by_values(const std::string& current, const arrow::Schema& sc
             *why = "this value holds both quote characters; no filter can name it";
             return false;
         }
-        if (std::find(lits.begin(), lits.end(), lit) == lits.end()) lits.push_back(lit);
+        if (seen.insert(lit).second) lits.push_back(lit);
     }
     // Keep: any of the values (alternatives, OR). Drop: none of them (AND).
     std::vector<std::string> atoms;

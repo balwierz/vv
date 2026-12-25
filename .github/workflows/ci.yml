@@ -480,6 +480,7 @@ jobs:
             | grep -qxF 'slice sum=10 then=210 cmd=[vv --tab cube_f --slice 1] reloaded=210'
           VVG_WINTEST=1 VVG_SLICE=-1 ./build-gui/gui/vvg --tab cube_c --slice 1 tests/data/tiny.slices.npz \
             | grep -qxF 'slice sum=210 then=10 cmd=[vv --tab cube_c] reloaded=10'
+          python3 tests/vvg_view_check.py ./build-gui/gui/vvg
           # An embedding's plot: colours by group, by number and by gene (its
           # symbol), a click finds the cell's obs row, also in a sorted obs;
           # the plot comes back after a reload; none on another tab.

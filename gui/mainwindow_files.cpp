@@ -268,13 +268,27 @@ void MainWindow::buildTab(Tab* t, std::unique_ptr<TabularSource> src) {
     // A filter, sort or find resets the model twice (blank, then the new
     // order), and a reset drops the view's cursor. Keep its column: the
     // cursor comes back in it, on the top row, once the job is done.
-    connect(model, &QAbstractItemModel::modelAboutToBeReset, this, [t, view] {
+    connect(model, &QAbstractItemModel::modelAboutToBeReset, this, [t, view, model] {
         const QModelIndex cur = view->currentIndex();
         if (cur.isValid() && !t->keepCol) t->keepCol = cur.column();
+        if (!model->isComputing()) {
+            t->back = cur.isValid() ? std::optional(QPoint(cur.column(), cur.row())) : std::nullopt;
+            t->backTop = view->rowAt(0);
+        }
     });
     connect(model, &QAbstractItemModel::modelReset, this, [this, t, view, model] {
         if (!model->isComputing() && t->cursor) { placePendingCursor(t); return; }
         if (model->isComputing() || !t->keepCol) return;
+        // A find and a canceled job leave the rows: the cursor goes back.
+        if (const auto back = std::exchange(t->back, std::nullopt);
+            back && model->rowsKept() && back->x() < model->columnCount() && back->y() < model->rowCount()) {
+            t->keepCol.reset();
+            view->selectionModel()->setCurrentIndex(model->index(back->y(), back->x()),
+                                                    QItemSelectionModel::ClearAndSelect);
+            if (t->backTop >= 0)
+                view->scrollTo(model->index(t->backTop, back->x()), QAbstractItemView::PositionAtTop);
+            return;
+        }
         const int col = *std::exchange(t->keepCol, std::nullopt);
         if (col < model->columnCount() && model->rowCount() > 0)
             view->selectionModel()->setCurrentIndex(
@@ -839,7 +853,8 @@ void MainWindow::placePendingCursor(Tab* t) {
 // each tab keeps its filter, sort, columns and cursor.
 bool MainWindow::reloadFile(int id) {
     const OpenFile* f = fileById(id);
-    if (!f || f->jsonTree) return false;
+    if (!f) return false;
+    if (f->jsonTree) return reloadJsonTree(id);
     QHash<QString, TabViewState> states;
     for (int i = 0; i < tabs_->count(); ++i)
         if (fileOfTab(i) == id) states.insert(tabs_->label(i), captureViewState(i));
@@ -896,7 +911,7 @@ void MainWindow::checkChangedFiles() {
         // Read again once per state of the file: a read that failed (a
         // file half written) is tried when the file changes once more.
         const auto tried = reloadTried_.constFind(f.id);
-        if (reloadChanged_ && !f.jsonTree && now.size >= 0 &&
+        if (reloadChanged_ && now.size >= 0 &&
             (tried == reloadTried_.cend() || tried->size != now.size || tried->mtime != now.mtime)) {
             reload << f.id;
             continue;
@@ -1683,10 +1698,7 @@ void MainWindow::showCell(EmbeddingView* plot, qint64 cell, bool go) {
     ArrowTableModel* m = t->model;
     const auto place = [this, t, m, cell]() -> bool {
         // Its row in the view: the table may be sorted or filtered.
-        int row = -1;
-        const int n = m->rowCount();
-        if (cell < n && m->sourceRowOf((int)cell) == cell) row = (int)cell;
-        for (int r = 0; row < 0 && r < n; ++r) if (m->sourceRowOf(r) == cell) row = r;
+        const int row = m->viewRowOf(cell);
         if (row < 0) {
             if (activePlot()) updateDetail({});       // not the cell clicked before
             return false;
@@ -1697,15 +1709,24 @@ void MainWindow::showCell(EmbeddingView* plot, qint64 cell, bool go) {
         return true;
     };
     if (go) tabs_->setCurrentIndex(at);
-    if (m->isReady() && !m->isComputing()) {
-        if (!place()) statusBar()->showMessage(tr("The filter of %1 hides this cell").arg(plot->obsTab()), 5000);
-    } else {
-        connect(m, &ArrowTableModel::ready, plot, place, Qt::SingleShotConnection);
+    const auto show = [this, place, name = plot->obsTab()] {
+        if (!place()) statusBar()->showMessage(tr("The filter of %1 hides this cell").arg(name), 5000);
+    };
+    if (m->isReady() && !m->isComputing()) show();
+    else if (!m->isReady()) connect(m, &ArrowTableModel::ready, plot, place, Qt::SingleShotConnection);
+    else {
+        // A filter, sort or find runs: once it is done, or canceled. The last
+        // cell asked for wins.
+        disconnect(cellWait_[0]);
+        disconnect(cellWait_[1]);
+        const auto then = [this, show] { disconnect(cellWait_[0]); disconnect(cellWait_[1]); show(); };
+        cellWait_[0] = connect(m, &ArrowTableModel::recomputeFinished, plot, then);
+        cellWait_[1] = connect(m, &ArrowTableModel::recomputeCanceled, plot, then);
     }
 }
 
 // Open `path` as a JSON tree tab; "" or an error.
-QString MainWindow::openJsonTreeTab(const QString& path, int fileId) {
+QString MainWindow::openJsonTreeTab(const QString& path, int fileId, int at) {
     auto jt = std::make_unique<JsonTab>();
     jt->path = path;
     QString file = path;
@@ -1738,10 +1759,19 @@ QString MainWindow::openJsonTreeTab(const QString& path, int fileId) {
     view->viewport()->installEventFilter(this);   // Ctrl+wheel zooms
     JsonTab* raw = t->json.get();
     const QModelIndex root = raw->model->index(0, 0);
+    connect(view, &QTreeView::expanded, this, [raw](const QModelIndex& i) {
+        constexpr int kMaxOpenPaths = 500;
+        const QString p = raw->model->path(i);
+        if (raw->openPaths.size() < kMaxOpenPaths && !raw->openPaths.contains(p)) raw->openPaths << p;
+    });
+    connect(view, &QTreeView::collapsed, this,
+            [raw](const QModelIndex& i) { raw->openPaths.removeAll(raw->model->path(i)); });
     view->expand(root);
     view->setCurrentIndex(root);
+    raw->curPath = raw->model->path(root);
     connect(view->selectionModel(), &QItemSelectionModel::currentChanged, this,
             [this, raw](const QModelIndex& cur, const QModelIndex&) {
+                raw->curPath = raw->model->path(cur);
                 refreshStatus();
                 if (activeJsonTab() == raw && detail_) updateJsonDetail(raw, cur);
             });
@@ -1754,11 +1784,46 @@ QString MainWindow::openJsonTreeTab(const QString& path, int fileId) {
         if (raw->model->doc().validation() != 0) timer->stop();
     });
     timer->start(300);
-    insertTab(std::move(t), -1, QFileInfo(path).fileName());
-    const int idx = tabs_->count() - 1;
+    insertTab(std::move(t), at, QFileInfo(path).fileName());
+    const int idx = at < 0 ? tabs_->count() - 1 : at;
     tabs_->setTabToolTip(idx, path);
     tabs_->setCurrentIndex(idx);
     return {};
+}
+
+// Read a JSON tree's file again: a new tree in the old one's place, open at
+// the same paths. On an error the old one stays.
+bool MainWindow::reloadJsonTree(int fileId) {
+    int at = -1;
+    for (int i = 0; i < tabs_->count(); ++i)
+        if (const Tab* t = tabAt(i); t->json && t->fileId == fileId) at = i;
+    if (at < 0) return false;
+    const JsonTab* old = tabAt(at)->json.get();
+    const QString path = old->path, cur = old->curPath;
+    const QStringList open = old->openPaths;
+    QWidget* shown = tabs_->currentWidget();
+    const bool wasShown = shown == tabAt(at)->page;
+    if (const QString e = openJsonTreeTab(path, fileId, at + 1); !e.isEmpty()) {
+        statusBar()->showMessage(tr("Not reloaded: %1").arg(e), 6000);
+        return false;
+    }
+    JsonTab* now = tabAt(at + 1)->json.get();
+    closeTab(at, /*keepFile=*/true);
+    for (const QString& p : open)
+        if (const QModelIndex i = findJsonPath(now, p); i.isValid()) now->view->expand(i);
+    if (const QModelIndex i = findJsonPath(now, cur); i.isValid()) {
+        now->view->setCurrentIndex(i);
+        now->view->scrollTo(i);
+    }
+    if (!wasShown)
+        for (int i = 0; i < tabs_->count(); ++i)
+            if (tabAt(i)->page == shown) tabs_->setCurrentIndex(i);
+    stampFile(fileId);
+    changedFiles_.remove(fileId);
+    relabelTabs();
+    syncFileControls();
+    statusBar()->showMessage(tr("Reloaded %1").arg(QFileInfo(path).fileName()), 3000);
+    return true;
 }
 
 QModelIndex MainWindow::findJsonPath(JsonTab* jt, const QString& path) {

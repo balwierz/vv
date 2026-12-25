@@ -103,6 +103,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "embeddingview.h"
@@ -151,7 +152,7 @@ private:
         int         id = 0;
         QString     path;
         FileOptions opts;
-        bool        jsonTree = false;     // a JSON tree tab: nothing to re-open
+        bool        jsonTree = false;     // a JSON tree tab: no format options
         FileFeatures feat;                // which format options it offers
         CramReference cramRef;            // a CRAM: its recorded reference, found or not
         QString     regionNote;           // what its region had to say (take_region_note)
@@ -242,6 +243,7 @@ private:
 
     void gotoRow();
     static void goToRow(QTableView* v, int row);
+    bool goToRowNumber(ArrowTableModel* m, QTableView* v, qint64 row);
 
     static QStringList openNameFilters();
     void openFilesDialog();
@@ -511,6 +513,7 @@ private:
 
     static QList<QModelIndex> cellsForFilter(QTableView* view, const QModelIndex& clicked);
     QString cellFilterLabel(ArrowTableModel* m, const QList<QModelIndex>& cells) const;
+    static constexpr size_t kMaxFilterValues = 10000;
     static std::vector<ValueCount> cellValues(ArrowTableModel* m, const QList<QModelIndex>& cells);
     QString applyCellFilter(ArrowTableModel* m, const QList<QModelIndex>& cells, bool exclude);
 
@@ -521,6 +524,10 @@ private:
         JsonTreeModel* model = nullptr;      // owned by the view's parent chain (deleted with it)
         QTreeView*     view  = nullptr;
         QString        path;
+        // Kept as they change, for a reload: once the file is written over,
+        // the document's bytes are no longer the ones the tree was built on.
+        QString        curPath;
+        QStringList    openPaths;            // expanded items, parents first
         std::unique_ptr<QTemporaryFile> tmp; // a compressed file's decompressed copy
         // Find: a scan of the mapped bytes off the UI thread.
         QFutureWatcher<uint64_t>* finder = nullptr;   // child of the view
@@ -556,6 +563,8 @@ private:
         ArrowTableModel*               model = nullptr;
         std::optional<Waiting>         waiting;
         std::optional<int>             keepCol;           // cursor column across a model reset
+        std::optional<QPoint>          back;              // cursor (column, row) before a job
+        int                            backTop = 0;       // … and the first row on screen
         std::optional<QPair<qint64, int>> cursor;         // row, column to go to once loaded
         std::optional<StatsCache>      stats;             // the Column page's results
         // A JSON tree: its model, document and temporary copy.
@@ -582,6 +591,7 @@ private:
     // The plot's cell in the file's obs tab: its cursor there, its row in
     // the detail dock; `go`: that tab is shown.
     void showCell(EmbeddingView* plot, qint64 cell, bool go);
+    QMetaObject::Connection cellWait_[2];   // showCell waiting for a job
     EmbeddingView* activePlot() const { const Tab* t = activeTab(); return t ? t->plot : nullptr; }
     static QString plotLabel(QString tab) {       // "rna:obsm[X_umap]" → "Plot rna:X_umap"
         tab.chop(1);
@@ -591,7 +601,8 @@ private:
     JsonTab* activeJsonTab() const;
     static bool jsonDocumentPath(const QString& path);
     static QString decompressTo(const QString& path, QTemporaryFile* out);
-    QString openJsonTreeTab(const QString& path, int fileId);
+    QString openJsonTreeTab(const QString& path, int fileId, int at = -1);
+    bool    reloadJsonTree(int fileId);
     QModelIndex findJsonPath(JsonTab* jt, const QString& path);
     void openRecordsTable(JsonTab* jt, const QModelIndex& at);
     void showJsonContextMenu(JsonTab* jt, const QPoint& pos);
@@ -774,6 +785,7 @@ public:
     QString menuReloadForTest(const QString& line);
     void waitIdleForTest();
     QString plotForTest(const QString& steps);
+    QString stepsForTest(const QString& steps);
     int  activeRowsForTest();
     int  builtTabsForTest() const;
     int  tabCountForTest() const { return tabs_->count(); }

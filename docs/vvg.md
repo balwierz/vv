@@ -256,8 +256,8 @@ Command* goes the other way.
 - **Details** (*Ctrl+B*) — the right panel's *Row* tab lists every field of the
   current row; its *Column* tab summarises the cursor's column, and its
   *File* tab says how the file is stored (both below).
-  *View ▸ Columns* shows / hides columns; go to row (*Ctrl+G*); *Ctrl+C* copies
-  the selection as TSV. *View ▸ Smooth Scrolling* (on by default) scrolls by
+  *View ▸ Columns* shows / hides columns; go to row (*Ctrl+G*,
+  the number in the row header); *Ctrl+C* copies the selection as TSV. *View ▸ Smooth Scrolling* (on by default) scrolls by
   pixels; off, by whole rows and columns.
 - **Selection summary** — select two or more cells and the status bar shows
   `Σ 13200.3 · mean 1100.025 · min 0 · max 3200 · 12 numbers` over the

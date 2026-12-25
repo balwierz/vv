@@ -1016,6 +1016,7 @@ void ArrowTableModel::onRecomputeDone(uint64_t id, std::vector<int64_t> result, 
     if (!computing_ || id != jobId_) return;     // finalized, canceled or superseded
     if (cancel_ && cancel_->load()) return;
     meta_ = std::move(meta);
+    rowsKept_ = pendingJob_ == Job::Find;
     if (pendingJob_ == Job::Find) {
         // Install the match list without disturbing the view (order_ unchanged):
         // unblank so rowCount()/data() serve the same rows as before the scan.
@@ -1023,6 +1024,7 @@ void ArrowTableModel::onRecomputeDone(uint64_t id, std::vector<int64_t> result, 
         findPattern_ = pendingRe_.pattern();
         findValid_   = true;
         beginResetModel();
+        noteFullyRead();
         computing_  = false;
         pendingJob_ = Job::None;
         endResetModel();
@@ -1033,6 +1035,7 @@ void ArrowTableModel::onRecomputeDone(uint64_t id, std::vector<int64_t> result, 
     identity_ = !pendingHasFilter_ && result.empty();
     order_ = std::make_shared<std::vector<int64_t>>(std::move(result));
     applied_ = {sortKeys_, filter_, hasFilter_, filterText_};
+    noteFullyRead();
     clearChunkCache();
     invalidateFind();                        // match positions are view-relative
     computing_ = false;
@@ -1041,8 +1044,27 @@ void ArrowTableModel::onRecomputeDone(uint64_t id, std::vector<int64_t> result, 
     emit recomputeFinished((qint64)viewRows());
 }
 
+// A job reads a stream to its end and keeps the rows: all of them are there.
+void ArrowTableModel::noteFullyRead() {
+    if (meta_.totalRows < 0 || !meta_.readStatus.ok()) return;
+    fully_loaded_ = true;
+    loaded_rows_  = meta_.totalRows;
+}
+
+int ArrowTableModel::viewRowOf(int64_t row) const {
+    if (row < 0 || computing_ || loading_) return -1;
+    int64_t at = row;
+    if (!identity_) {
+        const auto it = std::find(order_->begin(), order_->end(), row);
+        if (it == order_->end()) return -1;
+        at = it - order_->begin();
+    }
+    return at < rowCount() ? (int)at : -1;
+}
+
 void ArrowTableModel::cancelRecompute() {
     if (!computing_) return;
+    rowsKept_ = true;
     if (cancel_) cancel_->store(true);       // the job stops at its next chunk
     ++jobId_;                                // and its result is dropped
     beginResetModel();                       // restore the prior view (order_ unchanged)
@@ -1085,8 +1107,20 @@ bool ArrowTableModel::findResultsValid(const QRegularExpression& re) const {
     return findValid_ && findPattern_ == re.pattern();
 }
 
+void ArrowTableModel::setFindHidden(std::vector<int> hidden) {
+    std::sort(hidden.begin(), hidden.end());
+    if (hidden == findHidden_) return;
+    findHidden_ = std::move(hidden);
+    invalidateFind();
+}
+
 std::vector<int> ArrowTableModel::findScanColumns() const {
-    if (!meta_.traits.matrix_tab) return allColumns_;
+    if (!meta_.traits.matrix_tab) {
+        std::vector<int> cols;
+        std::set_difference(allColumns_.begin(), allColumns_.end(), findHidden_.begin(), findHidden_.end(),
+                            std::back_inserter(cols));
+        return cols;
+    }
     if (displayCols_.empty()) return {};
     const auto id = schema_->field(displayCols_[0])->type()->id();
     if (id == arrow::Type::STRING || id == arrow::Type::LARGE_STRING ||
@@ -1100,6 +1134,7 @@ int ArrowTableModel::findColumnName(int from, bool forward) const {
     if (!hasSearch_ || n == 0) return -1;
     for (int k = 1; k <= n; ++k) {
         const int c = (((from + (forward ? k : -k)) % n) + n) % n;
+        if (std::binary_search(findHidden_.begin(), findHidden_.end(), c)) continue;
         if (searchRe_.match(colNames_[(size_t)c]).hasMatch()) return c;
     }
     return -1;
@@ -1262,12 +1297,14 @@ bool ArrowTableModel::changeSlice(int delta, bool absolute, int64_t target) {
     owner_->runSync([core = core_] { core->chunkFirstRow.clear(); });   // source rebuilt
     details_.reset();
     detailsAsked_ = false;
-    order_ = std::make_shared<std::vector<int64_t>>(); identity_ = true; sortKeys_.clear();
-    hasFilter_ = false; filter_ = FilterExpr{};
+    order_ = std::make_shared<std::vector<int64_t>>(); identity_ = true;
+    applied_ = {};                 // canceled, the job below leaves the slice as stored
     invalidateFind();
     schema_ = withSource([](TabularSource& s) { return s.schema(); });
     reseedRowCount();
     endResetModel();
+    // The filter and the sort hold for the slice shown now.
+    if (hasFilter_ || !sortKeys_.empty()) startRecompute();
     return true;
 }
 
