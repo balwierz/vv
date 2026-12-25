@@ -6252,6 +6252,14 @@ assert_eq_file_inline "describe_nan_only" "$(grep '^nans' <<<"$EX_T" | awk '{pri
 assert_eq_file_inline "json_float16" "$("$VV" --json --select half "$EX" | tr -d '\n')" \
     '[{"half": 0.5},{"half": 1.5},{"half": null},{"half": 2},{"half": 3}]'
 
+# --compute: uint64 past int64, and a NaN operand of min / max on either side.
+assert_eq_file_inline "compute_uint64" \
+    "$("$VV" --tsv --no-header --compute 'a=u+0' --compute 'b=u-1' --select a,b "$EX" | tr '\t\n' ',;')" \
+    "1,0;2,1;18446744073709551615,;4,3;9223372036854775808,9223372036854775807;"
+assert_eq_file_inline "compute_min_nan" \
+    "$("$VV" --tsv --no-header -n 1 --compute 'a=min(nans,1)' --compute 'b=min(1,nans)' --compute 'c=max(1,nans,2)' --select a,b,c "$EX" | tr '\t' ',')" \
+    "nan,nan,nan"
+
 # -n shows the first rows of what --tail / --sample keep.
 seq 1 20 | sed '1i v' > "$TMP/seq.csv"
 assert_eq_file_inline "tail_then_n" "$("$VV" --tsv --no-header --tail 5 -n 2 "$TMP/seq.csv" | tr '\n' ' ')" "16 17 "

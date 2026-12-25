@@ -23,8 +23,11 @@
 //
 // A result is int64 when every operand is an integer (integer, date / time
 // and boolean columns, integer literals) and no '/', log or float operand
-// takes part; else float64. Null in, null out; a division by zero, the log
-// of a number <= 0, an int64 overflow and a non-finite float are null.
+// takes part; else float64. An integer result that a uint64 column takes part
+// in and that cannot be negative (no '-', no signed operand) is uint64.
+// Integers are worked out in 128 bits. Null in, null out; a division by zero,
+// the log of a number <= 0, an integer that does not fit the result and a
+// non-finite float are null. min and max of a NaN are NaN.
 // Evaluated per chunk over plain vectors (no arrow::compute: its kernels are
 // dropped by --gc-sections in the static build).
 
@@ -32,9 +35,13 @@ namespace {
 
 enum class Op { Num, Col, Neg, Add, Sub, Mul, Div, Len, Abs, Log10, Log2, Round, Min, Max };
 
+using Int = __int128;
+
 struct Node {
     Op op = Op::Num;
     bool is_int = false;
+    bool nonneg = false;     // an integer that cannot be negative
+    bool wide = false;       // a uint64 column takes part
     int64_t ival = 0;
     double dval = 0;
     std::string name;        // Col / Len: the column as written
@@ -303,7 +310,7 @@ bool resolve(Node& n, const arrow::Schema& schema, std::string* err) {
         return true;
     };
     switch (n.op) {
-        case Op::Num: return true;
+        case Op::Num: n.nonneg = n.is_int && n.ival >= 0; return true;
         case Op::Col:
         case Op::Len: {
             n.col = schema.GetFieldIndex(n.name);
@@ -321,7 +328,7 @@ bool resolve(Node& n, const arrow::Schema& schema, std::string* err) {
                            ", not text or a list";
                     return false;
                 }
-                n.is_int = true;
+                n.is_int = n.nonneg = true;
                 return true;
             }
             if (!int_type(id) && !float_type(id)) {
@@ -330,12 +337,19 @@ bool resolve(Node& n, const arrow::Schema& schema, std::string* err) {
                 return false;
             }
             n.is_int = int_type(id);
+            n.nonneg = arrow::is_unsigned_integer(id) || id == arrow::Type::BOOL;
+            n.wide = id == arrow::Type::UINT64;
             return true;
         }
-        case Op::Neg: case Op::Abs: n.is_int = n.kids[0]->is_int; return true;
+        case Op::Neg: case Op::Abs: case Op::Round:
         case Op::Add: case Op::Sub: case Op::Mul: case Op::Min: case Op::Max:
-            n.is_int = all_int(); return true;
-        case Op::Round: n.is_int = n.kids[0]->is_int; return true;
+            n.is_int = all_int();
+            n.nonneg = n.is_int && n.op != Op::Neg && n.op != Op::Sub;
+            for (const auto& k : n.kids) {
+                n.nonneg = n.nonneg && (k->nonneg || n.op == Op::Abs);
+                n.wide = n.wide || k->wide;
+            }
+            return true;
         case Op::Div: case Op::Log10: case Op::Log2: n.is_int = false; return true;
     }
     return true;
@@ -344,7 +358,7 @@ bool resolve(Node& n, const arrow::Schema& schema, std::string* err) {
 // One node's values over a chunk: ints or doubles, with a validity byte.
 struct Vec {
     bool is_int = false;
-    std::vector<int64_t> i;
+    std::vector<Int>     i;
     std::vector<double>  d;
     std::vector<uint8_t> ok;
 };
@@ -421,9 +435,16 @@ class ComputeSource : public ForwardingSource {
                 size_t r = 0;
                 for (const auto& ch : cols[n.col]->chunks()) {
                     for (int64_t k = 0; k < ch->length(); ++k, ++r) {
-                        if (n.op == Op::Len) v->ok[r] = cell_length(*ch, k, &v->i[r]);
-                        else if (n.is_int)   v->ok[r] = array_value_as_int64(*ch, k, &v->i[r]);
-                        else                 v->ok[r] = array_value_as_double(*ch, k, &v->d[r]);
+                        int64_t x = 0;
+                        if (n.op == Op::Len) v->ok[r] = cell_length(*ch, k, &x);
+                        else if (n.is_int)   v->ok[r] = array_value_as_int64(*ch, k, &x);
+                        else               { v->ok[r] = array_value_as_double(*ch, k, &v->d[r]); continue; }
+                        v->i[r] = x;
+                        const arrow::Array* a; int64_t at;       // a uint64 past int64
+                        if (!v->ok[r] && n.wide && n.op == Op::Col && resolve_dict_cell(*ch, k, &a, &at)) {
+                            v->i[r] = static_cast<const arrow::UInt64Array&>(*a).Value(at);
+                            v->ok[r] = 1;
+                        }
                     }
                 }
                 return;
@@ -440,13 +461,13 @@ class ComputeSource : public ForwardingSource {
             if (!ok) { v->ok[r] = 0; continue; }
             switch (n.op) {
                 case Op::Neg:
-                    if (n.is_int) v->ok[r] = !__builtin_sub_overflow((int64_t)0, k[0].i[r], &v->i[r]);
+                    if (n.is_int) v->ok[r] = !__builtin_sub_overflow((Int)0, k[0].i[r], &v->i[r]);
                     else          v->d[r] = -k[0].d[r];
                     break;
                 case Op::Abs:
                     if (n.is_int) {
-                        v->ok[r] = k[0].i[r] != INT64_MIN;
-                        v->i[r] = v->ok[r] && k[0].i[r] < 0 ? -k[0].i[r] : k[0].i[r];
+                        v->ok[r] = k[0].i[r] >= 0 || !__builtin_sub_overflow((Int)0, k[0].i[r], &v->i[r]);
+                        if (k[0].i[r] >= 0) v->i[r] = k[0].i[r];
                     } else {
                         v->d[r] = std::fabs(k[0].d[r]);
                     }
@@ -478,13 +499,16 @@ class ComputeSource : public ForwardingSource {
                 case Op::Round:
                     if (n.is_int) {
                         // round(int, d < 0): to tens, hundreds, … (half away from zero).
-                        int64_t x = k[0].i[r];
+                        Int x = k[0].i[r];
                         if (n.digits < 0) {
-                            int64_t p = 1;
-                            for (int e = 0; e < -n.digits && p <= INT64_MAX / 10; ++e) p *= 10;
-                            const int64_t q = x / p, rem = x % p;
+                            Int p = 1;
+                            const Int top = ((Int)1 << 126) - 1 + ((Int)1 << 126);
+                            for (int e = 0; e < -n.digits && p <= top / 100; ++e) p *= 10;
+                            const Int q = x / p, rem = x % p;
                             x = q * p;
-                            if (2 * (rem < 0 ? -rem : rem) >= p) x += rem < 0 ? -p : p;
+                            if (2 * (rem < 0 ? -rem : rem) >= p &&
+                                __builtin_add_overflow(x, rem < 0 ? -p : p, &x))
+                                v->ok[r] = 0;
                         }
                         v->i[r] = x;
                     } else {
@@ -496,14 +520,16 @@ class ComputeSource : public ForwardingSource {
                 case Op::Min:
                 case Op::Max:
                     if (n.is_int) {
-                        int64_t m = k[0].i[r];
+                        Int m = k[0].i[r];
                         for (size_t j = 1; j < k.size(); ++j)
                             m = n.op == Op::Min ? std::min(m, k[j].i[r]) : std::max(m, k[j].i[r]);
                         v->i[r] = m;
                     } else {
                         double m = dbl(k[0], r);
-                        for (size_t j = 1; j < k.size(); ++j)
-                            m = n.op == Op::Min ? std::min(m, dbl(k[j], r)) : std::max(m, dbl(k[j], r));
+                        for (size_t j = 1; j < k.size() && !std::isnan(m); ++j) {
+                            const double x = dbl(k[j], r);
+                            m = std::isnan(x) ? x : n.op == Op::Min ? std::min(m, x) : std::max(m, x);
+                        }
                         v->d[r] = m;
                     }
                     break;
@@ -512,13 +538,25 @@ class ComputeSource : public ForwardingSource {
         }
     }
 
-    arrow::Status to_array(const Vec& v, std::shared_ptr<arrow::Array>* out) const {
-        const int64_t n = (int64_t)v.ok.size();
-        if (v.is_int) {
-            arrow::Int64Builder b;
-            ARROW_RETURN_NOT_OK(b.AppendValues(v.i.data(), n, v.ok.data()));
-            return b.Finish(out);
+    static std::shared_ptr<arrow::DataType> result_type(const Node& n) {
+        return !n.is_int ? arrow::float64() : n.wide && n.nonneg ? arrow::uint64() : arrow::int64();
+    }
+    template <typename BuilderT, typename T>
+    static arrow::Status int_array(const Vec& v, std::shared_ptr<arrow::Array>* out) {
+        BuilderT b;
+        ARROW_RETURN_NOT_OK(b.Reserve((int64_t)v.ok.size()));
+        for (size_t r = 0; r < v.ok.size(); ++r) {
+            if (v.ok[r] && v.i[r] >= std::numeric_limits<T>::min() && v.i[r] <= std::numeric_limits<T>::max())
+                b.UnsafeAppend((T)v.i[r]);
+            else
+                b.UnsafeAppendNull();
         }
+        return b.Finish(out);
+    }
+    static arrow::Status to_array(const Vec& v, const arrow::DataType& type, std::shared_ptr<arrow::Array>* out) {
+        const int64_t n = (int64_t)v.ok.size();
+        if (type.id() == arrow::Type::UINT64) return int_array<arrow::UInt64Builder, uint64_t>(v, out);
+        if (type.id() == arrow::Type::INT64)  return int_array<arrow::Int64Builder, int64_t>(v, out);
         arrow::DoubleBuilder b;
         ARROW_RETURN_NOT_OK(b.AppendValues(v.d.data(), n, v.ok.data()));
         return b.Finish(out);
@@ -540,7 +578,7 @@ public:
                 return "--compute: a column named '" + sp.name + "' exists already";
             if (!resolve(*sp.root, *sofar, &err)) return "--compute " + sp.name + ": " + err;
             refs_of(*sp.root, &sp.refs);
-            fields.push_back(arrow::field(sp.name, sp.root->is_int ? arrow::int64() : arrow::float64()));
+            fields.push_back(arrow::field(sp.name, result_type(*sp.root)));
             self->specs_.push_back(std::move(sp));
         }
         self->schema_ = arrow::schema(fields);
@@ -580,7 +618,7 @@ public:
             Vec v;
             eval(*specs_[s].root, cols, n, &v);
             std::shared_ptr<arrow::Array> arr;
-            ARROW_RETURN_NOT_OK(to_array(v, &arr));
+            ARROW_RETURN_NOT_OK(to_array(v, *schema_->field(n_inner_ + (int)s)->type(), &arr));
             cols[(size_t)n_inner_ + s] = std::make_shared<arrow::ChunkedArray>(arr);
         }
         arrow::FieldVector fields;

@@ -1572,9 +1572,11 @@ more. A later one may use an earlier one (`--compute 'len=end-start'
 
 The result is `int64` when every operand is an integer — integer, date /
 time and boolean columns, whole-number literals — and neither `/` nor a log
-takes part; otherwise `float64`. A null operand gives null, and so do a
-division by zero, the log of a number <= 0, an `int64` overflow and a
-non-finite result. A text column in arithmetic is an error (`len()` gives
+takes part; otherwise `float64`. A whole-number result that a `uint64` column
+takes part in and that cannot be negative (`u + 1`, `max(u, 0)`) is `uint64`.
+A null operand gives null, and so do a division by zero, the log of a number
+<= 0, a whole number too large for the result and a non-finite result; `min`
+and `max` of a NaN are NaN. A text column in arithmetic is an error (`len()` gives
 its length), as are an unknown column (with a did-you-mean) and a name
 already in use.
 

@@ -52,6 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   bcftools does; its called allele stays in `AC` and `AN`.
 - `--json` writes half floats as numbers. `--md` escapes `*`, backticks,
   backslashes, `_` at the edge of a word and the `<` of `<DEL>`.
+- `--compute` reads `uint64` values above the `int64` range (they were null); a
+  result that a `uint64` column takes part in and that cannot be negative is
+  `uint64`. `min` and `max` give `nan` when any operand is `nan`, in any order.
 
 ## [1.40.0] - 2026-12-24
 
