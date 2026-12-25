@@ -4034,6 +4034,11 @@ assert_contains "source_header_sam" "$("$VV" --info "$TMP/lineage_sam.parquet")"
 refute_contains "source_header_off" "$("$VV" --info "$TMP/lineage_off.parquet")" "vv."
 sha256_of() { python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; }
 
+# --md formats on several threads and writes in order.
+awk 'BEGIN { print "id|name|x"; for (i = 0; i < 200000; i++) printf "%d|g*%d|%.3f\n", i, i % 37, i / 7 }' > "$TMP/mdt.txt"
+assert_eq_file_inline "md_threads_same" "$("$VV" --md -@ 8 -d '|' "$TMP/mdt.txt" | sha256_of)" \
+    "$("$VV" --md -@ 1 -d '|' "$TMP/mdt.txt" | sha256_of)"
+
 if python3 -c "import pyarrow.parquet" 2>/dev/null; then
     # --parquet gathers small chunks into one row group (50 batches here, whose
     # dictionaries differ); the values, nulls and order are the input's.

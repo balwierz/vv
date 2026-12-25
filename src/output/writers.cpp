@@ -394,23 +394,31 @@ std::string write_markdown(TabularSource& src, const Config& cfg) {
         for (int ci = 0; ci < show_cols; ++ci) buf += "| --- ";
         buf += "|\n";
     }
-    while (auto t = in.next()) {
-        std::vector<ColCursor> cur((size_t)show_cols);
-        for (int ci = 0; ci < show_cols; ++ci) {
-            cur[(size_t)ci].col = t->column(ci).get();
-            cur[(size_t)ci].seek(0);
-        }
-        for (int64_t r = 0; r < t->num_rows(); ++r) {
-            for (ColCursor& c : cur) {
-                const std::string val = cell_to_display_string(*c.arr, c.off);
-                md_append_cell(buf, val == NULL_SYMBOL ? std::string_view() : std::string_view(val));
-                c.next();
-            }
-            buf += "|\n";
-            if (buf.size() > (1 << 20)) { out_write(buf.data(), buf.size()); buf.clear(); }
-        }
-    }
     out_write(buf.data(), buf.size());
+
+    std::vector<int> all((size_t)show_cols);
+    std::iota(all.begin(), all.end(), 0);
+    const int threads = format_threads(*in.schema(), all, effective_threads(cfg));
+    OrderedWriter writer(out_stream(), threads);
+    while (auto t = in.next()) {
+        if (threads > 1) prepare_columns(*t, all);
+        submit_rows(writer, t->num_rows(), show_cols, [t, show_cols](int64_t r0, int64_t r1, std::string& to) {
+            std::vector<ColCursor> cur((size_t)show_cols);
+            for (int ci = 0; ci < show_cols; ++ci) {
+                cur[(size_t)ci].col = t->column(ci).get();
+                cur[(size_t)ci].seek(r0);
+            }
+            for (int64_t r = r0; r < r1; ++r) {
+                for (ColCursor& c : cur) {
+                    const std::string val = cell_to_display_string(*c.arr, c.off);
+                    md_append_cell(to, val == NULL_SYMBOL ? std::string_view() : std::string_view(val));
+                    c.next();
+                }
+                to += "|\n";
+            }
+        });
+    }
+    writer.finish();
     return "";
 }
 
