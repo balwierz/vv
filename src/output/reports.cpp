@@ -381,6 +381,11 @@ std::string print_describe(TabularSource& src, const Config& cfg) {
                 std::snprintf(buf, sizeof buf, "%.17g", v);
             return buf;
         };
+        // Dates and times as the count they store, like their mean.
+        auto json_extreme = [&](const ColumnSummary& c, double v, const std::string& count,
+                                const std::string& text) {
+            return !count.empty() ? count : !c.temporal && !text.empty() ? text : jnum(v);
+        };
         if (cfg.json_array) std::putchar('[');
         for (size_t k = 0; k < stats.size(); ++k) {
             auto& cs = stats[k];
@@ -395,8 +400,8 @@ std::string print_describe(TabularSource& src, const Config& cfg) {
                 if (cs.numeric) std::printf(",\"mean\":null,\"sum\":0");
             } else if (cs.numeric) {
                 std::printf(",\"min\":%s,\"max\":%s,\"mean\":%s,\"sum\":%s",
-                            cs.min_text.empty() ? jnum(cs.min).c_str() : cs.min_text.c_str(),
-                            cs.max_text.empty() ? jnum(cs.max).c_str() : cs.max_text.c_str(),
+                            json_extreme(cs, cs.min, cs.min_count, cs.min_text).c_str(),
+                            json_extreme(cs, cs.max, cs.max_count, cs.max_text).c_str(),
                             jnum(cs.mean).c_str(), jnum(cs.sum).c_str());
             } else {
                 std::printf(",\"min\":"); json_emit_string(cs.s_min);
@@ -456,13 +461,18 @@ std::string print_describe(TabularSource& src, const Config& cfg) {
         auto& cs = stats[k];
         const auto dtype = in.schema()->field((int)k)->type();
         const bool temporal = cs.temporal;
-        auto fmt = [&](double v) { return temporal ? format_temporal_value(v, dtype) : fmt_num(v); };
+        auto fmt = [&](double v) {
+            return std::isnan(v) ? std::string("nan") : temporal ? format_temporal_value(v, dtype) : fmt_num(v);
+        };
+        auto extreme = [&](double v, const std::string& text) {
+            return !text.empty() ? text : std::isnan(v) ? std::string("-") : fmt(v);
+        };
         std::string mn, mx, me;
         if (cs.count == 0) {
             mn = "-"; mx = "-"; me = "-";
         } else if (cs.numeric) {
-            mn = cs.min_text.empty() ? fmt(cs.min) : cs.min_text;
-            mx = cs.max_text.empty() ? fmt(cs.max) : cs.max_text;
+            mn = extreme(cs.min, cs.min_text);
+            mx = extreme(cs.max, cs.max_text);
             me = fmt(cs.mean);
         } else {
             mn = cs.s_min; mx = cs.s_max; me = "";
@@ -472,7 +482,7 @@ std::string print_describe(TabularSource& src, const Config& cfg) {
         if (num_cols) {
             if (!cs.numeric || temporal) r.push_back("");
             else if (!cs.has_std) r.push_back("-");
-            else r.push_back(std::isnan(cs.std) ? "nan" : fmt_num(cs.std));   // not "-nan"
+            else r.push_back(fmt(cs.std));
             for (size_t i = 0; i < cfg.percentiles.size(); ++i) {
                 if (!cs.numeric)                r.push_back("");
                 else if (cs.percentiles.empty()) r.push_back("-");

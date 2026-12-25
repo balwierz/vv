@@ -356,12 +356,16 @@ struct ValueCount {
 struct ColumnSummary {
     std::string name, type;
     bool        numeric  = false;       // numbers, dates, timestamps, decimals
-    bool        temporal = false;       // a date / timestamp (stats are epoch counts)
+    bool        temporal = false;       // a date, timestamp or time of day (stats are its counts)
     int64_t     count = 0;              // non-null values
     int64_t     nulls = 0;              // count + nulls = rows summarised
-    // Numeric. min / max are ±inf when no value converted; mean = sum / count.
+    // Numeric. min / max are NaN when no cell is a number; mean = sum / count.
     double      min = 0, max = 0, mean = 0, sum = 0;
-    std::string min_text, max_text;     // an integer column's, every digit (else "")
+    // min / max of an integer, decimal, date or time column with every digit,
+    // as a cell shows it (else "").
+    std::string min_text, max_text;
+    // The same as the count the column stores: integers, dates and times.
+    std::string min_count, max_count;
     double      std = 0;                // n - 1 denominator; valid when has_std
     bool        has_std = false;        // at least two values
     std::string s_min, s_max;           // non-numeric

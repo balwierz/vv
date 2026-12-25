@@ -22,10 +22,14 @@ struct alignas(128) Acc {
     double      d_max = -std::numeric_limits<double>::infinity();
     long double sum = 0.0L;
     std::string s_min, s_max;
-    // An integer column's extremes: a double rounds past 2^53. uint64 values
-    // are kept with the sign bit flipped, which keeps their order.
+    // The extremes of a column stored as integers (dates and times too): a
+    // double rounds past 2^53. uint64 values are kept with the sign bit
+    // flipped, which keeps their order.
     bool        whole = false, whole_u64 = false;
     int64_t     i_min = INT64_MAX, i_max = INT64_MIN;
+    // A decimal column's, unscaled.
+    bool        decimal = false, decimal_any = false;
+    arrow::Decimal256 dec_min, dec_max;
     // Standard deviation by Welford's update (stable where a sum of squares
     // cancels).
     int64_t     w_n = 0;
@@ -67,8 +71,56 @@ void widen(Acc& a, const arrow::Array& ch) {
         case arrow::Type::UINT16: return widen_by<arrow::UInt16Array>(a, ch);
         case arrow::Type::UINT32: return widen_by<arrow::UInt32Array>(a, ch);
         case arrow::Type::UINT64: return widen_by<arrow::UInt64Array>(a, ch);
+        case arrow::Type::DATE32: return widen_by<arrow::Date32Array>(a, ch);
+        case arrow::Type::DATE64: return widen_by<arrow::Date64Array>(a, ch);
+        case arrow::Type::TIME32: return widen_by<arrow::Time32Array>(a, ch);
+        case arrow::Type::TIME64: return widen_by<arrow::Time64Array>(a, ch);
+        case arrow::Type::TIMESTAMP: return widen_by<arrow::TimestampArray>(a, ch);
+        case arrow::Type::DURATION:  return widen_by<arrow::DurationArray>(a, ch);
         default: return;
     }
+}
+
+// The same for a decimal array.
+template <typename ArrayT, typename DecimalT>
+void widen_decimal_by(Acc& a, const arrow::Array& ch) {
+    const auto& arr = static_cast<const ArrayT&>(ch);
+    for (int64_t r = 0, n = arr.length(); r < n; ++r) {
+        if (arr.IsNull(r)) continue;
+        const arrow::Decimal256 v{DecimalT(arr.GetValue(r))};
+        if (!a.decimal_any || v < a.dec_min) a.dec_min = v;
+        if (!a.decimal_any || v > a.dec_max) a.dec_max = v;
+        a.decimal_any = true;
+    }
+}
+void widen_decimal(Acc& a, const arrow::Array& ch) {
+    if (ch.type_id() == arrow::Type::DECIMAL128)
+        widen_decimal_by<arrow::Decimal128Array, arrow::Decimal128>(a, ch);
+    else if (ch.type_id() == arrow::Type::DECIMAL256)
+        widen_decimal_by<arrow::Decimal256Array, arrow::Decimal256>(a, ch);
+}
+
+// A date, timestamp or time of day given as the count it stores.
+std::string temporal_text(int64_t n, const std::shared_ptr<arrow::DataType>& t) {
+    std::shared_ptr<arrow::Scalar> sc;
+    switch (t->id()) {
+        case arrow::Type::DATE32:    sc = std::make_shared<arrow::Date32Scalar>((int32_t)n); break;
+        case arrow::Type::DATE64:    sc = std::make_shared<arrow::Date64Scalar>(n); break;
+        case arrow::Type::TIMESTAMP: sc = std::make_shared<arrow::TimestampScalar>(n, t); break;
+        case arrow::Type::TIME32:    sc = std::make_shared<arrow::Time32Scalar>((int32_t)n, t); break;
+        case arrow::Type::TIME64:    sc = std::make_shared<arrow::Time64Scalar>(n, t); break;
+        default: return "";
+    }
+    auto arr = arrow::MakeArrayFromScalar(*sc, 1);
+    return arr.ok() ? cell_to_string(**arr, 0) : "";
+}
+
+// Between two neighbouring values, `f` of the way. An infinite one is its own
+// neighbourhood: inf - inf and 0 * inf are no numbers.
+double between(double lo, double hi, double f) {
+    if (f == 0 || lo == hi) return lo;
+    if (std::isinf(lo) && std::isfinite(hi)) return lo;
+    return lo + f * (hi - lo);
 }
 
 }  // namespace
@@ -121,11 +173,14 @@ std::string summarize_columns(TabularSource& src, const SummaryOptions& opt,
         cs.name     = f->name();
         cs.type     = type_label(*f->type());
         cs.numeric  = is_numeric_type(f->type()->id());
-        cs.temporal = cs.numeric && is_date_or_timestamp(*f->type());
+        const auto id = f->type()->id();
+        const bool clock = id == arrow::Type::TIME32 || id == arrow::Type::TIME64;
+        cs.temporal = cs.numeric && (clock || is_date_or_timestamp(*f->type()));
         acc[k].numeric = cs.numeric;
         acc[k].track   = opt.value_counts || !cs.numeric;
-        acc[k].whole     = is_integer_type(f->type()->id());
-        acc[k].whole_u64 = f->type()->id() == arrow::Type::UINT64;
+        acc[k].whole     = is_integer_type(id) || cs.temporal || id == arrow::Type::DURATION;
+        acc[k].whole_u64 = id == arrow::Type::UINT64;
+        acc[k].decimal   = id == arrow::Type::DECIMAL128 || id == arrow::Type::DECIMAL256;
         n_numeric += cs.numeric;
     }
 
@@ -171,6 +226,7 @@ std::string summarize_columns(TabularSource& src, const SummaryOptions& opt,
             for (auto& ch : tbl->column((int)k)->chunks()) {
                 const int64_t len = ch->length();
                 if (a.whole) widen(a, *ch);
+                if (a.decimal) widen_decimal(a, *ch);
                 for (int64_t r = 0; r < len; ++r) {
                     if (ch->IsNull(r)) { a.nulls++; continue; }
                     a.count++;
@@ -245,14 +301,23 @@ std::string summarize_columns(TabularSource& src, const SummaryOptions& opt,
         cs.s_min = std::move(a.s_min);
         cs.s_max = std::move(a.s_max);
         if (cs.numeric) {
-            cs.min  = a.d_min;
-            cs.max  = a.d_max;
+            const auto& type = schema->field(opt.cols[k])->type();
+            // A column of NaN alone has neither.
+            cs.min  = a.d_min <= a.d_max ? a.d_min : std::numeric_limits<double>::quiet_NaN();
+            cs.max  = a.d_min <= a.d_max ? a.d_max : std::numeric_limits<double>::quiet_NaN();
             if (a.whole && a.i_min <= a.i_max) {
                 auto text = [&](int64_t v) {
                     return a.whole_u64 ? std::to_string((uint64_t)v ^ (1ULL << 63)) : std::to_string(v);
                 };
-                cs.min_text = text(a.i_min);
-                cs.max_text = text(a.i_max);
+                cs.min_count = text(a.i_min);
+                cs.max_count = text(a.i_max);
+                cs.min_text = cs.temporal ? temporal_text(a.i_min, type) : cs.min_count;
+                cs.max_text = cs.temporal ? temporal_text(a.i_max, type) : cs.max_count;
+            }
+            if (a.decimal_any) {
+                const int scale = static_cast<const arrow::DecimalType&>(*type).scale();
+                cs.min_text = a.dec_min.ToString(scale);
+                cs.max_text = a.dec_max.ToString(scale);
             }
             cs.sum  = (double)a.sum;
             cs.mean = a.count ? (double)(a.sum / (long double)a.count) : 0;
@@ -272,7 +337,7 @@ std::string summarize_columns(TabularSource& src, const SummaryOptions& opt,
                 const double h = (double)(v.size() - 1) * p / 100.0;
                 const size_t lo = (size_t)std::floor(h);
                 const size_t hi = std::min(lo + 1, v.size() - 1);
-                cs.percentiles.push_back(v[lo] + (h - (double)lo) * (v[hi] - v[lo]));
+                cs.percentiles.push_back(between(v[lo], v[hi], h - (double)lo));
             }
             cs.percentiles_sampled = a.sample_seen > (int64_t)v.size();
             std::vector<double>().swap(v);
@@ -306,14 +371,5 @@ std::string summarize_columns(TabularSource& src, const SummaryOptions& opt,
 }
 
 std::string format_temporal_value(double v, const std::shared_ptr<arrow::DataType>& t) {
-    std::shared_ptr<arrow::Scalar> sc;
-    const int64_t n = (int64_t)std::llround(v);
-    switch (t->id()) {
-        case arrow::Type::DATE32:    sc = std::make_shared<arrow::Date32Scalar>((int32_t)n); break;
-        case arrow::Type::DATE64:    sc = std::make_shared<arrow::Date64Scalar>(n); break;
-        case arrow::Type::TIMESTAMP: sc = std::make_shared<arrow::TimestampScalar>(n, t); break;
-        default: return "";
-    }
-    auto arr = arrow::MakeArrayFromScalar(*sc, 1);
-    return arr.ok() ? cell_to_string(**arr, 0) : "";
+    return std::isfinite(v) ? temporal_text((int64_t)std::llround(v), t) : "";
 }

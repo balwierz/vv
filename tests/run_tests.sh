@@ -6233,6 +6233,22 @@ assert_eq_file_inline "decimal_filter_not_in"   "$(ex_rows 'd38 not in (12345678
 assert_eq_file_inline "decimal_filter_between"  "$(ex_rows 'd5 > 99.985')$(ex_rows 'd5 < -1.495')$(ex_rows 'd5 <= -1.505')" "1 5 3 "
 assert_eq_file_inline "decimal_filter_exponent" "$(ex_rows 'd5 >= 1e2')$(ex_rows 'd5 == 1e-1')$(ex_rows 'd5 < 1e100')" "5 2 1 2 3 4 5 "
 
+# --describe on them, and on infinities, nan only and times of day.
+EX_D=$("$VV" --describe --json --select d38,ts,t64,u,inf,nans "$EX" | python3 -c '
+import json, sys
+for c in json.loads(sys.stdin.read(), parse_float=str):
+    print(c["column"], c["min"], c["max"], c["percentiles"]["25%"], c["percentiles"]["75%"])')
+assert_eq_file_inline "describe_exact_extremes_json" "$EX_D" "$(printf '%s\n' \
+    'd38 -0.05 12345678901234567892.00 9.2592591759259259e+18 1.2345678901234567e+19' \
+    'ts 1700000000123456789 1700000000123456793 1700000000123456768 1700000000123456768' \
+    't64 0 86399999999 1000000 7200000000' \
+    'u 1 18446744073709551615 2 9.2233720368547758e+18' \
+    'inf 1 None 2 None' 'nans None None None None')"
+EX_T=$("$VV" --describe --color=never --select ts,t64,inf,nans "$EX")
+assert_contains "describe_ns_min" "$EX_T" "2023-11-14 22:13:20.123456789  2023-11-14 22:13:20.123456793"
+assert_contains "describe_time64" "$EX_T" "00:00:00.000000                23:59:59.999999"
+assert_eq_file_inline "describe_nan_only" "$(grep '^nans' <<<"$EX_T" | awk '{print $5, $6, $7}')" "- - nan"
+
 # Errors: no genotypes present, and a non-variant file.
 assert_exit_code "gt_stats_sites_only_exits_1" 1 "$VV" --gt-stats "$DATA/tiny.vcf"
 assert_exit_code "gt_stats_non_vcf_exits_1"    1 "$VV" --gt-stats "$DATA/tiny.parquet"

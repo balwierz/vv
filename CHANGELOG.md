@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   matched its neighbours too.
 - `--filter 'AF > 0.05'` on a text column no longer recommends the quoted form,
   which compares text; the `--expand INFO` example filters on `DP`.
+- `--describe`: exact minimum and maximum for decimals, nanosecond timestamps,
+  dates, times and durations; times of day as times; percentiles of a column
+  with infinities (they were `nan`); `-` instead of `inf` / `-inf` for a column
+  of `nan` only. The same in vvg's Column tab.
 
 ## [1.40.0] - 2026-12-24
 
