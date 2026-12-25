@@ -1346,6 +1346,68 @@ static std::string extension_by_content(const std::string& path) {
     return ext;
 }
 
+// Whether text without a telling name is a tab-separated table: after leading
+// `#` lines, every line of the first 256 KiB has the same number of tabs, over
+// two lines or more. R's write.table(sep = "\t") gives the header one column
+// fewer. Lines that start with a tab are indented text, or rows whose first
+// cell is empty: more than half of them is not taken for a table.
+bool looks_like_tab_table(const std::string& path) {
+    auto rf = open_input_file(path);
+    if (!rf.ok()) return false;
+    std::shared_ptr<arrow::io::InputStream> in = *rf;
+    if (!decode_stream(sniff_file_codec(*rf), in, &in).empty() || !decode_utf16(&in).empty()) return false;
+    std::string text(256 << 10, '\0');
+    size_t n = 0;
+    bool   end = false;
+    while (n < text.size() && !end) {
+        auto got = in->Read((int64_t)(text.size() - n), text.data() + n);
+        if (!got.ok()) return false;
+        end = *got == 0;
+        n += (size_t)*got;
+    }
+    text.resize(n);
+    if (sniff_text(text.data(), std::min<size_t>(n, 8192)) != TextSniffResult::Text) return false;
+    if (!end) {                                    // the last line may go on
+        const size_t nl = text.rfind('\n');
+        if (nl == std::string::npos) return false;
+        text.resize(nl + 1);
+    }
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+    std::string_view rest = text;
+    size_t lines = 0, indented = 0, first = 0, tabs = 0;
+    while (!rest.empty()) {
+        const size_t nl = std::min(rest.find('\n'), rest.size());
+        const std::string_view line = rest.substr(0, nl);
+        rest.remove_prefix(std::min(nl + 1, rest.size()));
+        if (lines == 0 && !line.empty() && line[0] == '#' && !rest.empty() &&
+            (line.find('\t') == std::string_view::npos || rest[0] == '#')) continue;
+        const size_t here = (size_t)std::count(line.begin(), line.end(), '\t');
+        if (here == 0) return false;
+        if (lines == 0) first = here;
+        else if (lines == 1) tabs = here;
+        if (lines == 1 ? here != first && here != first + 1 : lines > 1 && here != tabs) return false;
+        ++lines;
+        indented += line[0] == '\t';
+    }
+    return lines >= 2 && indented * 2 <= lines;
+}
+
+static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
+                                    std::unique_ptr<TabularSource>* out, const std::string& as);
+
+// Opens a file whose name says text, or nothing, as the table its content is:
+// a VCF, GFF or SAM by its header line, else tab-separated columns. False when
+// it holds none, or when the table reader refuses it: the caller shows text.
+// text_or_table() names the files this is asked for.
+static bool open_tab_table(const std::string& path, const Config& cfg, std::unique_ptr<TabularSource>* out) {
+    if (!looks_like_tab_table(path)) return false;
+    std::string as = extension_by_content(path);
+    if (as.empty()) as = ".tsv";
+    if (!dispatch_by_kind(path, cfg, out, as).empty()) { out->reset(); return false; }
+    std::fprintf(stderr, "vv: %s: tab-separated columns, read as a table (--text shows it as text)\n", path.c_str());
+    return true;
+}
+
 // `as`: the extension the file is read by, when its name has none that says
 // what it holds (extension_by_content).
 static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
@@ -1893,6 +1955,9 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         // Known text extension. Still sniffed: a `.log` holding a core dump
         // is binary whatever it is called, and the sniff is what keeps the
         // "vv never dumps binary to your terminal" promise true.
+        // A .txt is as often a table; a .log is not, whatever its lines hold.
+        if (as.empty() && !fends_ci(strip_compression_suffix(name), ".log") &&
+            open_tab_table(path, cfg, out)) return "";
         return open_text(path, cfg, out);
     } else {
         // LociSSD v4 "colblock" (magic "LSB1"); a v3 .lociss is Parquet.
@@ -1908,6 +1973,7 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         // refused — deliberately unlike less, which offers to dump it anyway.
         if (const std::string k = msa_kind(path); !k.empty() && k != "afa" && k != "a3m")
             if (open_msa_source(path, cfg, out, k, /*strict=*/true).empty()) return "";
+        if (as.empty() && open_tab_table(path, cfg, out)) return "";
         return open_text(path, cfg, out, !has_no_extension(path));
     }
 

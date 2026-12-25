@@ -171,7 +171,9 @@ when invoked on an .orc file there.
 \fB.txt\fR, \fB.text\fR, \fB.log\fR (plus \fB.gz\fR) \(en plain text.
 Also the fallback for any file no other format claims: an unknown
 extension whose content sniffs as text is shown as text, with a note
-on stderr saying so. Viewed in the interactive TUI like \fBless -SN\fR
+on stderr saying so. A \fB.txt\fR or an unknown extension whose lines all
+have the same number of tabs opens as a table instead (\fB\-\-text\fR
+shows the lines). Viewed in the interactive TUI like \fBless -SN\fR
 \(em a line-number gutter, long lines chopped at the screen edge with
 \fBh\fR / \fBl\fR scrolling sideways and \fB0\fR returning to column 0,
 \fB/\fR search and \fB&\fR filter over the \fBline\fR column, and one tab

@@ -310,6 +310,9 @@ ContextBar::ContextBar(QWidget* parent) : QWidget(parent) {
     contigs_ = toggle(tr("Contigs"), tr("List the reference sequences the header names (name, length) "
                                         "and the assembly, instead of the records"));
     lay->addWidget(contigs_);
+    text_ = toggle(tr("As text"), tr("Show the lines of the file instead of the tab-separated columns "
+                                     "found in it"));
+    lay->addWidget(text_);
 
     // Matrix tabs: one column per gene, or one row per stored value.
     QHBoxLayout* ml = nullptr;
@@ -381,6 +384,7 @@ FileOptions ContextBar::current() const {
         o.perTranscript = a.size() > 1;
     }
     if (contigs_->isVisibleTo(this)) o.contigs = contigs_->isChecked();
+    if (text_->isVisibleTo(this)) o.text = text_->isChecked();
     if (matrixGroup_->isVisibleTo(this) && matrix_->checkedId() >= 0)
         o.matrix = kMatrixLayouts[matrix_->checkedId()];
     return o;
@@ -393,7 +397,8 @@ void ContextBar::setState(const FileFeatures& file, const TabTraits& tab, const 
     error_->hide();
     // Nothing emits while the controls take the file's options.
     const QSignalBlocker b1(regionEdit_), b2(coords_), b3(slop_), b4(pileup_), b5(tagsEdit_),
-                         b6(samples_), b7(gtStats_), b8(expand_), b9(contigs_), b10(matrix_), b11(annotation_);
+                         b6(samples_), b7(gtStats_), b8(expand_), b9(contigs_), b10(matrix_), b11(annotation_),
+                         b12(text_);
 
     FileFeatures::Region region = file.region;
     if (region == FileFeatures::Region::None && file.region_by_columns && tab.coord_columns)
@@ -436,6 +441,8 @@ void ContextBar::setState(const FileFeatures& file, const TabTraits& tab, const 
     annotation_->setVisible(!file.annotations.empty());
     contigs_->setVisible(file.contigs);
     contigs_->setChecked(opts.contigs);
+    text_->setVisible(file.text_table);
+    text_->setChecked(opts.text);
     matrixGroup_->setVisible(tab.matrix_tab);
     for (int i = 0; i < 2; ++i)
         if (opts.matrix == kMatrixLayouts[i]) matrix_->button(i)->setChecked(true);
@@ -479,7 +486,7 @@ void ContextBar::clearState() {
     hint_->clear();
     hint_->hide();
     for (QWidget* w : std::initializer_list<QWidget*>{regionGroup_, alignGroup_, tagsGroup_,
-                                                      samplesGroup_, gtStats_, expand_, annotation_, contigs_,
+                                                      samplesGroup_, gtStats_, expand_, annotation_, contigs_, text_,
                                                       matrixGroup_, sliceGroup_, static_cast<QWidget*>(plot_)})
         w->hide();
     updateVisibility();
@@ -536,7 +543,7 @@ void ContextBar::updateVisibility() {
                      tagsGroup_->isVisibleTo(this) || samplesGroup_->isVisibleTo(this) ||
                      gtStats_->isVisibleTo(this) || expand_->isVisibleTo(this) ||
                      annotation_->isVisibleTo(this) ||
-                     contigs_->isVisibleTo(this) || matrixGroup_->isVisibleTo(this) ||
+                     contigs_->isVisibleTo(this) || text_->isVisibleTo(this) || matrixGroup_->isVisibleTo(this) ||
                      sliceGroup_->isVisibleTo(this) || plot_->isVisibleTo(this);
     setVisible(any);
 }
@@ -576,6 +583,7 @@ QString ContextBar::describeForTest() const {
     if (expand_->isVisibleTo(this)) parts << QStringLiteral("expand");
     if (annotation_->isVisibleTo(this)) parts << QStringLiteral("annotations");
     if (contigs_->isVisibleTo(this)) parts << QStringLiteral("contigs");
+    if (text_->isVisibleTo(this)) parts << QStringLiteral("text");
     if (matrixGroup_->isVisibleTo(this)) parts << QStringLiteral("matrix");
     if (sliceGroup_->isVisibleTo(this)) parts << QStringLiteral("slices");
     if (plot_->isVisibleTo(this)) parts << QStringLiteral("plot");

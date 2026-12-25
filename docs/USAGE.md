@@ -112,7 +112,7 @@ tables that would need horizontal scrolling.
 | NumPy             | `.npz` (archive → a summary tab plus one tab per array), `.npy` (a single array). 1-D renders as a column, 2-D as a table, 3-D+ as 2-D slices of the leading axis, stepped with `[` / `]` and chosen with `:slice N` or `--slice N` (0-based), which exports and reports (`--tsv`, `--describe`, `--count`, …) take too; without it they read slice 0 and say so. An array tab reads a block of rows and the columns shown at a time (a `.npy` is memory-mapped); an array wider than 65,536 columns shows its first 65,536 as a preview, which exports refuse. |
 | Apache ORC        | `.orc`; columnar Hadoop/Hive/Spark format. Each ORC stripe is treated as one chunk for lazy loading. Read via Arrow's ORC adapter — Arrow must be built with `-DARROW_ORC=ON` (the default in the Apache Arrow apt repo, Homebrew `apache-arrow`, and the conda-forge wheel). The AlmaLinux 8 static binary currently ships without ORC support; rebuild from source against a system Arrow with ORC for that platform. |
 | Markdown          | `.md`, `.markdown`, `.mdown`, `.mkd` — CommonMark + GFM (tables, strikethrough, task lists, autolinks) via the vendored [md4c](https://github.com/mity/md4c) parser. Renders the prose body as ANSI on stdout — headings get `g_color.header` styling, bold/italic/strike map to SGR codes, links show as `text (url)` (or via OSC 8 hyperlinks on terminals that advertise them), block quotes get a `▌` lead glyph, lists get `•` / `1.` markers. GFM `\|` tables are pulled out of the prose stream and rendered separately through vv's normal table renderer, complete with column-type inference (so a benchmark column of `121.7` / `1240.3` becomes `double`). Local PNG/JPEG/GIF images render inline on kitty / iTerm2 / WezTerm terminals via their respective graphics protocols; remote URLs, SVGs, and other terminals fall back to a `🖼 [alt-text]` stub. On a terminal the document opens in the interactive viewer: the rendered prose as a text tab (scroll, `/` search, `h` / `l` along long lines) and each GFM table as a further tab (Tab / Shift+Tab); there images show their `[alt-text]` stub and links their URL. A pipe, `-n`, `--tsv` / `--csv` / `--md` or `--no-interactive` print as before. |
-| Plain text        | `.txt`, `.text`, `.log` (plus `.gz`) — and **the fallback for any file no other format claims**: if a file's extension matches nothing and its content is no format vv knows (a binary format by its first bytes, a VCF, GFF or SAM by its header line: those open as what they are), the first 8 KiB are sniffed and, if they look like text, the file is shown as text (with a one-line note on stderr saying so, unless the file has no extension at all — a bare `README` should not nag). The extension list is deliberately short: `.py`, `.c`, `.conf`, `.toml`, `.rst` all reach the same reader through the sniff, and claiming them in `--formats` would advertise vv as a code viewer with no highlighting. Modelled internally as one `utf8` column named `line`, which is why `--filter 'line contains "ERROR"'` is grep and `--count` is `wc -l`. |
+| Plain text        | `.txt`, `.text`, `.log` (plus `.gz`) — and **the fallback for any file no other format claims**: if a file's extension matches nothing and its content is no format vv knows (a binary format by its first bytes, a VCF, GFF or SAM by its header line: those open as what they are), the first 8 KiB are sniffed and, if they look like text, the file is shown as text, or as a table when it is clearly tab-separated ([rules](#which-files-count-as-text)) (with a one-line note on stderr saying so, unless the file has no extension at all — a bare `README` should not nag). The extension list is deliberately short: `.py`, `.c`, `.conf`, `.toml`, `.rst` all reach the same reader through the sniff, and claiming them in `--formats` would advertise vv as a code viewer with no highlighting. Modelled internally as one `utf8` column named `line`, which is why `--filter 'line contains "ERROR"'` is grep and `--count` is `wc -l`. |
 | Sequences (FASTA) | `.fa`, `.fasta`, `.fna`, `.faa`, `.ffn`, `.frn` (plus `.gz`)|
 | Sequencing reads  | `.fq`, `.fastq` (plus `.gz`)                                |
 | Delimited text    | `.tsv`, `.csv` (plus `.gz`)                                 |
@@ -286,7 +286,7 @@ one pass through the file. Search (`/`) follows the filtered view.
 
 ## Plain text (`.txt`, `.log`, and the sniffed fallback)
 
-`vv notes.txt` opens the file in the TUI as a document, not as a table:
+`vv server.log` opens the file in the TUI as a document, not as a table:
 
 ```
   1 2026-07-25 09:14:02 INFO  starting run, 4 threads
@@ -329,13 +329,28 @@ other escape sequence (cursor moves, OSC window-title sets) is dropped whole
 
 ### Which files count as text
 
-1. `.txt`, `.text`, `.log` — plus `.gz`, `.zst`, `.bz2` or `.xz` on any of them.
-2. Otherwise, whatever the extension and magic bytes say (a `.tsv` of prose is
+1. `.log` — plus `.gz`, `.zst`, `.bz2` or `.xz` on it — and anything with
+   `--text`.
+2. `.txt` and `.text`, unless they hold a table: see below.
+3. Otherwise, whatever the extension and magic bytes say (a `.tsv` of prose is
    still a table; a `foo.dat` starting with `PAR1` is still Parquet).
-3. Otherwise the first 8 KiB are sniffed. Text is shown, with a note on stderr
+4. Otherwise the first 8 KiB are sniffed. Text is shown, with a note on stderr
    when the file had an unrecognised extension — `results.dat` used to be an
    error telling you to rename it, so it should not silently become a text
    dump. Extension-less files (`README`, `Makefile`) get no note.
+
+**Tab-separated tables.** A `.txt` file, or one whose extension vv does not
+know, opens as a table when its content is one: every line of the first 256 KiB
+has the same number of tabs, over two lines or more, after any leading `#`
+lines (R's header, one column shorter, counts too). A note on stderr says so;
+`--text` shows the lines instead, as does **As text** in vvg. A file with a
+VCF, GFF or SAM header is read as that format. Other separators need `-d`:
+`vv -d ';' export.txt`.
+
+```console
+$ vv kraken.report
+vv: kraken.report: tab-separated columns, read as a table (--text shows it as text)
+```
 
 Compression is detected by magic rather than by suffix, so `syslog.1.gz` works
 as well as `notes.txt.gz`, and `dump.xz` as well as `notes.txt.xz`. Every text

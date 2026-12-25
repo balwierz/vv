@@ -1753,6 +1753,8 @@ bool compute_columns_read(const std::vector<std::string>& specs, std::vector<std
 bool array_value_as_int64(const arrow::Array& a, int64_t r, int64_t* out);
 
 bool text_ext(const std::string& p);
+// Whether the text at `path` is a tab-separated table (open.cpp).
+bool looks_like_tab_table(const std::string& path);
 
 bool has_no_extension(const std::string& path);
 

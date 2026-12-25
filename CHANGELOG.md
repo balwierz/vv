@@ -12,12 +12,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Several `--filter` options must all hold; the last one used to win.
 - A filter on a list column holds when any of its values matches, as in
   bcftools: `AF > 0.05`, `AD == 0`. It was refused.
+- A `.txt` file, or one with an unknown extension, opens as a table when every
+  line has the same number of tabs (Kraken reports, featureCounts, Excel's
+  Unicode text). `--text` and vvg's *As text* show the lines. `.log` stays text.
+- `Y` in the viewer (copy as a vv command) includes `-d`, `--header` and
+  `--text`.
 
 ### Changed
 - `--expand INFO`: `Integer` and `Float` fields with several values
   (`Number=A`, `R`, `G`, `.`) are lists of numbers, as FORMAT fields are, and
   no longer text. `--tsv` prints `[0.1, 0.2]` for `0.1,0.2`.
 - A filter with an unclosed quote is an error.
+- A number padded with blanks in the first row of a CSV / TSV no longer makes
+  that row the header.
 - `--filter` patterns (`~`, `!~`) run with RE2: a search of GENCODE's
   attributes, 2.2 M rows, takes 0.6 s instead of 14 s, and one of a 300 kb
   sequence 0.01 s instead of minutes. The language is unchanged: lookahead,

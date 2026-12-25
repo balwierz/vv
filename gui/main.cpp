@@ -75,6 +75,7 @@ int main(int argc, char** argv) {
         else if (a == "--pileup")                 view.pileup = true;
         else if (a == "--gt-stats")               view.gtStats = true;
         else if (a == "--contigs")                view.contigs = true;
+        else if (a == "--text")                   view.text = true;
         else if (a == "-h" || a == "--help") {
             std::printf("usage: vvg [options] [file ...]\n"
                         "  --filter EXPR     keep rows matching EXPR (vv's --filter grammar)\n"
@@ -88,7 +89,7 @@ int main(int argc, char** argv) {
                         "  --per-transcript             a row per transcript of --expand CSQ\n"
                         "  --slice N                    slice of a NumPy array of 3+ axes (as in vv)\n"
                         "  --types COL:TYPE,…           CSV / TSV column types (as in vv)\n"
-                        "  --slop N, --tags LIST, --pileup, --gt-stats, --contigs\n"
+                        "  --slop N, --tags LIST, --pileup, --gt-stats, --contigs, --text\n"
                         "                    as in vv\n");
             return 0;
         }

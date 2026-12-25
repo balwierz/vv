@@ -719,6 +719,7 @@ struct FileFeatures {
     bool        contigs = false;       // the header names reference sequences
     bool        variants = false;      // VCF / BCF
     bool        has_samples = false;   // VCF / BCF with sample columns (--samples, --gt-stats)
+    bool        text_table = false;    // read as a table by its content; --text shows it as text
     std::string expand_column;         // packed_column_for(path)
     std::vector<std::string> annotations;  // transcript annotations in INFO: --expand CSQ
     // The format_table() row its extension names ("VCF", "HDF5 / AnnData /

@@ -10,7 +10,7 @@
 
 // The format options of one open file — vv's --region / --coords / --slop /
 // --pileup / --tags / --gt-stats / --contigs / --expand / --samples /
-// --matrix / --types. Each file has its own: a change re-opens only that
+// --matrix / --types / --text. Each file has its own: a change re-opens only that
 // file's tabs.
 struct FileOptions {
     std::string region;
@@ -26,6 +26,7 @@ struct FileOptions {
     std::string samples = "struct";
     std::string matrix = "wide";
     std::string types;                  // --types COL:TYPE,… (CSV / TSV)
+    bool        text = false;           // --text: a table found by content, as text
     // --index: the file's index when it is not beside it (one vvg built in
     // its cache). Looked up when the file opens, not kept in the session.
     std::string index;
@@ -45,7 +46,7 @@ struct FileOptions {
                            {QStringLiteral("reference"), q(reference)},
                            {QStringLiteral("annotation"), q(annotation)},
                            {QStringLiteral("perTranscript"), perTranscript},
-                           {QStringLiteral("types"), q(types)}};
+                           {QStringLiteral("types"), q(types)}, {QStringLiteral("text"), text}};
     }
     static FileOptions fromJson(const QJsonObject& o) {
         FileOptions f;
@@ -67,6 +68,7 @@ struct FileOptions {
         f.matrix  = str("matrix", f.matrix);
         f.reference = str("reference", f.reference);
         f.types   = str("types", f.types);
+        f.text    = o.value(QStringLiteral("text")).toBool(f.text);
         return f;
     }
 
@@ -85,7 +87,8 @@ struct FileOptions {
         c.matrix           = matrix;
         c.index_path       = index;
         c.pileup_ref       = reference;
-        if (!types.empty()) (void)parse_col_types(types, &c.col_types);   // checked when given
+        c.force_text       = text;
+        if (!types.empty() && !text) (void)parse_col_types(types, &c.col_types);   // checked when given
         c.on_bad_row       = "skip";       // a viewer shows the file; the footer counts the rest
         return c;
     }

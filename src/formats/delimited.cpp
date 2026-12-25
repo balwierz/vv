@@ -1303,10 +1303,13 @@ static bool is_leading_zero_int(const std::string& s) {
 
 // True if `s` is a plain decimal / scientific number token (digits, sign, dot,
 // e/E only) that strtod fully consumes — rejects the word-like / hex forms strtod
-// also accepts (nan, inf, 0x…). Shared by the headerless-CSV heuristic and the
+// also accepts (nan, inf, 0x…). Blanks around it do not count, as in Arrow's
+// conversion (a Kraken report pads its percentages). Shared by the headerless-CSV heuristic and the
 // leading-zero pre-scan so both agree on whether row 0 is a header.
-static bool looks_like_plain_number(const std::string& s) {
-    if (s.empty()) return false;
+static bool looks_like_plain_number(const std::string& padded) {
+    const size_t b = padded.find_first_not_of(' ');
+    if (b == std::string::npos) return false;
+    const std::string s = padded.substr(b, padded.find_last_not_of(' ') + 1 - b);
     for (unsigned char c : s)
         if (!std::isdigit(c) && c != '+' && c != '-' &&
             c != '.' && c != 'e' && c != 'E')

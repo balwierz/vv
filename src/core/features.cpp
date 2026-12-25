@@ -140,6 +140,7 @@ FileFeatures file_features(const std::string& path) {
         }
     }
     f.expand_column = packed_column_for(path);
+    if (f.format.empty() || (text_ext(det) && !ext({".log"}))) f.text_table = looks_like_tab_table(path);
     return f;
 }
 

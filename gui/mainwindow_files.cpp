@@ -1550,6 +1550,7 @@ QStringList MainWindow::applyViewOptions(const ViewOptions& o) {
                 FileOptions fo = withQuery(f->opts, o.region, o.ncbi, o.slop, o.pileup, o.tags,
                                            o.gtStats, o.contigs, o.samples, o.matrix);
                 if (!o.types.isEmpty()) fo.types = o.types.toStdString();
+                fo.text = fo.text || o.text;
                 if (!o.expand.isEmpty()) {
                     // INFO / attributes are the Expand button's; the rest are annotations.
                     QStringList keys = o.expand.split(QLatin1Char(','), Qt::SkipEmptyParts);

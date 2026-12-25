@@ -363,6 +363,14 @@ jobs:
           test "$(ctx tests/data/tiny.gtf)" = "region expand"
           test "$(ctx tests/data/tiny.parquet)" = "region"
           test "$(ctx tests/data/tiny.csv)" = "none"
+          # A table found in a .txt by its content can be shown as text.
+          printf 'g\tn\na\t1\nb\t2\n' > "$RUNNER_TEMP/tab.txt"
+          test "$(ctx "$RUNNER_TEMP/tab.txt")" = "text"
+          VVG_WINTEST=1 VVG_EXPORT="$RUNNER_TEMP/tab.tsv" ./build-gui/gui/vvg "$RUNNER_TEMP/tab.txt" >/dev/null 2>&1
+          cmp "$RUNNER_TEMP/tab.txt" "$RUNNER_TEMP/tab.tsv"
+          out=$(VVG_WINTEST=1 VVG_COPYCMD=1 VVG_AFILTER='line contains "a"' ./build-gui/gui/vvg --text "$RUNNER_TEMP/tab.txt" 2>/dev/null)
+          grep -q '^cmd=vv --text ' <<<"$out"
+          grep -q 'afilter .* rows=1' <<<"$out"
           test "$(VVG_TAB=1 ctx tests/data/tiny.h5ad)" = "matrix"
           test "$(VVG_TAB=2 ctx tests/data/tiny.h5ad)" = "none"
           test "$(VVG_TAB=1 ctx tests/data/tiny.slices.npz)" = "slices"

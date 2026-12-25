@@ -458,6 +458,8 @@ renderer; local images are shown inline on kitty / iTerm2 / WezTerm.
 `.txt` `.log` (plain, `.gz`, `.zst`, `.bz2`, `.xz`) and any other file that sniffs as text —
 a `less -SN`-like view with line numbers, sideways scrolling, `/` search and `&`
 filter; ANSI colours in the file are kept. Binary files are refused, not dumped.
+Tab-separated columns in a `.txt` or an unknown extension open as a table
+(`--text` shows the lines).
 
 ![vv: a coloured pipeline log](img/vv/log.svg)
 

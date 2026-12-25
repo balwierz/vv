@@ -42,6 +42,7 @@ Command* goes the other way.
   | BAM / CRAM | Region, *Pileup* (mpileup rows), *Tags* (`NM,AS,RG` → typed columns), *Contigs* |
   | SAM / PAF | Region, *Tags* (SAM also *Contigs*) |
   | VCF / BCF | Region, *Samples* struct / long / text and *GT stats* (with samples), *Expand INFO*, the transcript annotation (`CSQ`, `ANN`, …) as columns or as a row per transcript, *Contigs* |
+  | `.txt` and unknown extensions read as a table by their content | *As text* (the lines of the file) |
   | GFF / GTF | Region, *Expand attributes* |
   | BED, bedGraph, bigWig / bigBed, 2bit, FASTA, Cooler, GenBank | Region |
   | Parquet with chromosome / start / end columns | Region |

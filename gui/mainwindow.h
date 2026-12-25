@@ -486,11 +486,12 @@ public:
     struct ViewOptions {
         QString filter, select, tab, region, tags, samples, matrix, types, expand;
         QStringList sort;   // one --sort per key, "COL[:asc|:desc]"
-        bool ncbi = false, pileup = false, gtStats = false, contigs = false, perTranscript = false;
+        bool ncbi = false, pileup = false, gtStats = false, contigs = false, perTranscript = false,
+             text = false;
         int  slop = 0;
         qint64 slice = -1;  // --slice, -1: not given
         bool session() const {
-            return !region.isEmpty() || !tags.isEmpty() || pileup || gtStats || contigs || slop ||
+            return !region.isEmpty() || !tags.isEmpty() || pileup || gtStats || contigs || text || slop ||
                    !samples.isEmpty() || !matrix.isEmpty() || !types.isEmpty() || !expand.isEmpty();
         }
     };

@@ -472,6 +472,9 @@ std::string shell_quote(const std::string& s) {
 std::string view_command_line(const Config& cfg) {
     std::string w = "vv";
     auto opt = [&](const char* flag, const std::string& v) { w += std::string(" ") + flag + " " + shell_quote(v); };
+    if (cfg.force_text) w += " --text";
+    if (cfg.in_delimiter != 0) opt("-d", cfg.in_delimiter == '\t' ? "tab" : std::string(1, cfg.in_delimiter));
+    if (cfg.header != HeaderMode::Auto) opt("--header", cfg.header == HeaderMode::On ? "on" : "off");
     if (!cfg.tab.empty()) opt("--tab", cfg.tab);
     if (cfg.contigs) {
         w += " --contigs";

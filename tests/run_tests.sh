@@ -7272,6 +7272,32 @@ fi
 printf 'caf\xe9 na\xefve\n' > "$TMP/l1.txt"
 assert_exit_code "text_latin1_accepted" 0 "$VV" "$TMP/l1.txt"
 
+# Tab-separated columns in a .txt or an unknown extension are a table; prose,
+# ragged lines, indented code, one line and a .log are not.
+TB="$TMP/tabbed"; mkdir -p "$TB"
+printf 'g\tn\na\t1\nb\t2\n' > "$TB/a.txt"
+printf '# made by x\n# v2\ng\tn\na\t1\nb\t2\n' > "$TB/c.counts"
+printf 'A\tB\n"a"\t1\t2\n"b"\t3\t4\n' > "$TB/r.txt"
+printf '\xff\xfeg\x00\t\x00n\x00\n\x00a\x00\t\x001\x00\n\x00' > "$TB/u.txt"
+printf ' 0.10\t5\tU\n99.90\t95\tR\n' > "$TB/k.report"
+gzip -c "$TB/a.txt" > "$TB/z.txt.gz"
+for tc in 'a.txt|g,n;a,1;b,2;' 'c.counts|g,n;a,1;b,2;' 'r.txt|index,A,B;a,1,2;b,3,4;' 'u.txt|g,n;a,1;' \
+          'z.txt.gz|g,n;a,1;b,2;' 'k.report|f0,f1,f2;0.1,5,U;99.9,95,R;'; do
+    assert_eq_file_inline "tab_table_found [${tc%%|*}]" \
+        "$("$VV" --tsv "$TB/${tc%%|*}" 2>/dev/null | tr '\t\n' ',;')" "${tc#*|}"
+done
+cp "$DATA/tiny.vcf" "$TB/v.txt"
+assert_eq_file_inline "tab_table_vcf_header" "$("$VV" --tsv "$TB/v.txt" 2>/dev/null | sha256_of)" \
+    "$("$VV" --tsv "$DATA/tiny.vcf" | sha256_of)"
+assert_contains "tab_table_note" "$("$VV" --count "$TB/a.txt" 2>&1 >/dev/null)" "read as a table (--text shows it as text)"
+printf 'a\t1\n\nb\t2\n' > "$TB/blank.txt"; printf 'a\t1\nb\t2\t3\nc\t4\n' > "$TB/ragged.txt"
+printf '\tif x:\n\ty\n' > "$TB/indent.txt"; printf 'key\tvalue\n' > "$TB/one.txt"; cp "$TB/a.txt" "$TB/x.log"
+for t in blank.txt ragged.txt indent.txt one.txt x.log; do
+    "$VV" "$TB/$t" > "$TB/out" 2>/dev/null
+    assert_eq_file_inline "tab_text_stays [$t]" "$(sha256_of < "$TB/out")" "$(sha256_of < "$TB/$t")"
+done
+assert_eq_file_inline "tab_table_text_flag" "$("$VV" --text "$TB/a.txt" 2>/dev/null | sha256_of)" "$(sha256_of < "$TB/a.txt")"
+
 # ── Binary is refused, at both entry points ─────────────────────────────────
 # Deliberately unlike less, which offers to dump it anyway. stdout must be
 # EMPTY, not merely "not the file" — a partial dump of control bytes can leave

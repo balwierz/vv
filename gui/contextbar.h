@@ -98,6 +98,7 @@ private:
     QToolButton*  expand_;
     QComboBox*    annotation_;
     QToolButton*  contigs_;
+    QToolButton*  text_;
     QWidget*      matrixGroup_;
     QButtonGroup* matrix_;
     QWidget*      sliceGroup_;

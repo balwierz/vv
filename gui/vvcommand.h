@@ -21,6 +21,7 @@ struct VvCommandSpec {
     QString     types;                // --types COL:TYPE,…
     bool        gtStats  = false;
     bool        contigs  = false;
+    bool        text     = false;      // --text
     QString     expand;               // --expand (attributes / INFO, CSQ); empty = none
     bool        perTranscript = false;
     QString     samples;              // --samples layout; empty / "struct" = the default
