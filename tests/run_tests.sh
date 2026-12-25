@@ -6317,7 +6317,7 @@ assert_eq_file_inline "compute_min_nan" \
     "nan,nan,nan"
 
 # -n shows the first rows of what --tail / --sample keep.
-seq 1 20 | sed '1i v' > "$TMP/seq.csv"
+{ echo v; seq 1 20; } > "$TMP/seq.csv"
 assert_eq_file_inline "tail_then_n" "$("$VV" --tsv --no-header --tail 5 -n 2 "$TMP/seq.csv" | tr '\n' ' ')" "16 17 "
 assert_eq_file_inline "tail_n_zero" "$("$VV" --tsv --no-header --tail 3 -n 0 "$TMP/seq.csv" | tr '\n' ' ')" "18 19 20 "
 assert_eq_file_inline "sample_then_n" "$("$VV" --tsv --no-header --sample 5 -n 2 "$TMP/seq.csv" | wc -l | tr -d ' ')" "2"
