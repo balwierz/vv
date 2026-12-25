@@ -903,8 +903,11 @@ std::string view_command_line(const Config& cfg);
 // POSIX shell quoting: the word unchanged when it holds only characters no
 // shell treats specially, otherwise in single quotes ('\'' for a quote).
 std::string shell_quote(const std::string& word);
+// With `rows`, the view is cfg's filter, sort and columns applied to them
+// instead of to the file, and cfg.provenance is written as given.
 std::string export_view(const Config& cfg, const std::string& out_path,
-                        ExportFormat format, ExportProgress* progress);
+                        ExportFormat format, ExportProgress* progress,
+                        std::unique_ptr<TabularSource> rows = nullptr);
 
 // ── Genomics header summary ──────────────────────────────────────────────────
 // What a BAM / CRAM / SAM or VCF / BCF header says about the file, read from

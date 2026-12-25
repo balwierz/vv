@@ -1609,6 +1609,14 @@ std::string apply_region_modifiers(Config& cfg) {
     return "";
 }
 
+std::string filter_both(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty()) return a + b;
+    std::string out;
+    for (const auto& l : filter_split_or(a))
+        for (const auto& r : filter_split_or(b)) out += (out.empty() ? "" : " OR ") + l + " AND " + r;
+    return out;
+}
+
 bool narrow_filter_to_value(const std::string& current, const arrow::Schema& schema,
                             int col, const ValueCount& v, std::string* out,
                             std::string* why) {

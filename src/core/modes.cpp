@@ -510,6 +510,9 @@ std::string view_command_line(const Config& cfg) {
         for (const auto& k : cfg.sort_then) sort_key(k.col, k.desc);
     }
     if (!cfg.select_cols.empty()) opt("--select", cfg.select_cols);
+    if (cfg.distinct) w += " --distinct";
+    if (cfg.sample_n > 0) opt("--sample", std::to_string(cfg.sample_n));
+    if (cfg.tail_rows_set) opt("--tail", std::to_string(cfg.tail_rows));
     if (cfg.describe) w += " --describe";
     return w + " " + shell_quote(cfg.path);
 }
@@ -551,7 +554,8 @@ std::string output_conflict(const std::string& in_path, const std::string& out_p
 }
 
 std::string export_view(const Config& cfg_in, const std::string& out_path,
-                        ExportFormat format, ExportProgress* progress) {
+                        ExportFormat format, ExportProgress* progress,
+                        std::unique_ptr<TabularSource> rows) {
     namespace fs = std::filesystem;
     Config cfg = cfg_in;
     if (out_path.empty()) return "no output file";
@@ -575,10 +579,11 @@ std::string export_view(const Config& cfg_in, const std::string& out_path,
     }
     // The view's vv.* keys, as the CLI's --parquet / --arrow write them;
     // taken before the sort below clears the filter.
-    if (format == ExportFormat::Parquet || format == ExportFormat::Arrow) fill_provenance(cfg);
-    else cfg.provenance.clear();
-    std::unique_ptr<TabularSource> src;
-    if (auto err = open_view_source(cfg, &src); !err.empty()) return err;
+    if (format != ExportFormat::Parquet && format != ExportFormat::Arrow) cfg.provenance.clear();
+    else if (!rows) fill_provenance(cfg);
+    std::unique_ptr<TabularSource> src = std::move(rows);
+    if (!src)
+        if (auto err = open_view_source(cfg, &src); !err.empty()) return err;
     add_source_header(cfg, *src);
     if (src->preview_limit().capped())                 // stream a whole matrix
         if (auto full = src->full_matrix()) src = std::move(full);

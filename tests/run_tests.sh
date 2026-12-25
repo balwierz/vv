@@ -6962,6 +6962,9 @@ if [ -n "$TUI_PTY" ]; then
     bg_check tui_view run_with_timeout 200 python3 "$HERE/tui_view_check.py" "$VV" "$(bg_dir tui_view)"
     mkdir -p "$TMP/tui_commands"
     bg_check tui_commands run_with_timeout 300 python3 "$HERE/tui_commands_check.py" "$VV" "$TMP/tui_commands"
+    # Rows built before the viewer opened (two --sort keys, --distinct, --tail),
+    # `:N` under a sort or filter, `/` with a hidden column. All fail on 1.40.0.
+    bg_check tui_made_view run_with_timeout 200 python3 "$HERE/tui_made_view_check.py" "$VV" "$(bg_dir tui_made_view)"
     bg_check tui_markdown run_with_timeout 120 python3 "$HERE/tui_markdown_check.py" "$VV" "$DATA/tiny.md"
 else
     echo "  skip  tui_search_goto_cursor (python3 not found)"

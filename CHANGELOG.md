@@ -81,6 +81,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - MuData: the joint `obsm`, `varm`, `obsp`, `varp` and `uns` get tabs, and
   `--matrix long` applies.
 - NumPy: `float16` arrays are read.
+- Terminal viewer: after `--sort` by several columns, `--distinct`, `--sample`
+  or `--tail`, `:w` writes the rows shown, `Y` copies the options they were
+  made with (it copied `'<sorted FILE>'`), and `:region` works.
+- Terminal viewer: `:100` and `100G` go to the row numbered 100 under a sort or
+  a filter too, or say that the filter hides it. `/` skips hidden columns.
 - Windows: `vv FILE | head` exited with 1 and an error when the reader of the
   pipe stopped early.
 - `--contigs` finds BAM, CRAM, SAM, VCF and BCF by content, whatever the name.

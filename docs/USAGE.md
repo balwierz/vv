@@ -206,7 +206,7 @@ $ vv tests/data/tiny.lociss        # default when stdout is a terminal
 | `Space` / `PgDn` / `b` / `PgUp` | scroll one page                       |
 | `g` / `G`      | top / bottom of file                                    |
 | Ctrl-D / Ctrl-U | half a page down / up                                  |
-| *count* + move | `12j`, `5l`, `3` Space repeat the move; `100G` goes to row 100 |
+| *count* + move | `12j`, `5l`, `3` Space repeat the move; `100G` goes to the row numbered 100 |
 | *N* `%`        | go to N percent of the rows (`50%`: half way)           |
 | `Enter`        | open the detail pane for the cursor's row; in it, `J` / `K` step to the next / previous row |
 | `/` / `?`      | search forward / backward (case-insensitive ECMAScript regex with literal fallback); on a matrix tab, gene (column) names, then row labels |
@@ -228,7 +228,7 @@ $ vv tests/data/tiny.lociss        # default when stdout is a terminal
 | mouse click    | column header → sort by it; cell → put the cursor on it |
 | mouse 2-click  | data row → open detail pane (same as `Enter`)           |
 | Shift + drag   | select text for the OS clipboard (terminal-side)        |
-| `:`            | command line — `:N` (jump to row), `:q` (quit), `:theme NAME`, `:w FILE` (write the view — filter, sort, shown columns — in the format of FILE's extension; `:w!` replaces an existing file), `:region R` (read the file again for region R, in UCSC coordinates, or NCBI ones after `--coords NCBI`; `:region` alone: the whole file) |
+| `:`            | command line — `:N` (the row numbered N), `:q` (quit), `:theme NAME`, `:w FILE` (write the view — filter, sort, shown columns — in the format of FILE's extension; `:w!` replaces an existing file), `:region R` (read the file again for region R, in UCSC coordinates, or NCBI ones after `--coords NCBI`; `:region` alone: the whole file) |
 | `Y`            | copy the `vv` command that reproduces the view (file, tab, region, filter, sort, shown columns) |
 | `m` *letter* / `'` *letter* | mark the cursor's row and column / jump back to it, per tab (marks follow their row through a sort or filter); `''` returns to where the last jump came from |
 | Tab / Shift+Tab| next / previous file tab (when multiple files are opened) |

@@ -888,6 +888,8 @@ bool is_plink_bed(const std::string& path);
 std::string filter_quote_name(const std::string& name);
 
 std::vector<std::string> filter_split_or(const std::string& s);
+// The filter that keeps a row when both `a` and `b` do ("" keeps every row).
+std::string filter_both(const std::string& a, const std::string& b);
 
 bool cell_as_double(const arrow::Table& tbl, int col, int64_t row,
                      double* out);
@@ -1890,6 +1892,10 @@ struct TuiStart {
     std::string      filter;     // --filter text; empty = none
     int              sort_col = -1;   // --sort column's field index; -1 = none
     bool             sort_desc = false;
+    // The first file's rows were built before the viewer opened (--distinct,
+    // --sample, --tail, a --sort by several columns): the options they were
+    // built with, for `Y` and `:region`. Null: the source is the file's.
+    std::shared_ptr<const Config> made;
 };
 
 std::string run_json_viewer(const std::string& file, const std::string& table_path,

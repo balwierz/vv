@@ -761,6 +761,7 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
     // the deduplicated set (`--distinct --count` counts distinct rows, and
     // `--select chrom --distinct` lists distinct chromosomes). Materialises like
     // --sort; it bakes in --select / --filter, so those are cleared inside.
+    const Config asked = cfg;              // before the steps below clear what they applied
     if (cfg.distinct) {
         std::string derr = build_distinct(src, cfg);
         if (!derr.empty() && reread(*src)) return kReread;
@@ -934,6 +935,11 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
         cfg.filter_expr.clear();   // applied during the sort's materialisation
     }
     if (tui_view) {
+        if (cfg.distinct || cfg.sample_n > 0 || cfg.tail_rows > 0 || (!cfg.sort_col.empty() && !tui_sorts)) {
+            auto made = std::make_shared<Config>(asked);
+            if (tui_sorts) { made->sort_col.clear(); made->sort_then.clear(); }   // the viewer's own sort
+            tui_start.made = std::move(made);
+        }
         tui_start.filter = cfg.filter_expr;
         if (tui_sorts) {
             tui_start.sort_col  = sort_field_index(*src->schema(), cfg.sort_col);

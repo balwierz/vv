@@ -169,6 +169,7 @@ class TableTUI {
         std::string                     path;          // file path
         std::string                     label;         // short label for the tab bar
         std::string                     region;        // given with :region
+        std::shared_ptr<const Config>   made;          // TuiStart::made
         bool                            has_region = false;
         bool                            initialised = false;   // setup_for_active_source ran
         // Plain text: the source is one utf8 column of lines, rendered as a
@@ -616,9 +617,16 @@ class TableTUI {
             }
             return cols;
         }
-        for (int i = 0; i < tab_->src_num_cols; ++i) cols.push_back(i);
+        // The shown columns: a match in a hidden one could not be seen.
+        std::vector<bool> shown((size_t)tab_->src_num_cols, false);
+        for (size_t v = 0; v < tab_->virt_src_col.size(); ++v)
+            if (const int sc = tab_->virt_src_col[v]; is_shown((int)v) && sc >= 0 && sc < tab_->src_num_cols)
+                shown[(size_t)sc] = true;
+        for (int i = 0; i < tab_->src_num_cols; ++i)
+            if (shown[(size_t)i]) cols.push_back(i);
         return cols;
     }
+    bool is_shown(int vc) const { return vc >= (int)tab_->col_visible.size() || tab_->col_visible[(size_t)vc]; }
 
     // Matrix tab: the next shown column whose name matches the search, from
     // `from` (inclusive) in the search direction, wrapping once; -1 if none.
@@ -626,7 +634,7 @@ class TableTUI {
         if (tab_->num_cols <= 0) return -1;
         for (int k = 0; k < tab_->num_cols; ++k) {
             int vc = ((from + (forward ? k : -k)) % tab_->num_cols + tab_->num_cols) % tab_->num_cols;
-            if (vc < (int)tab_->col_visible.size() && !tab_->col_visible[vc]) continue;
+            if (!is_shown(vc)) continue;
             if (cell_matches(tab_->col_names[vc], tab_->search_query_lc)) return vc;
         }
         return -1;
@@ -793,7 +801,7 @@ class TableTUI {
                     auto vals = load_row_range(found, lo, hi, true);
                     int hit = -1;
                     for (int c = lo; c < hi && hit < 0; ++c)
-                        if (cell_matches(vals[c], q)) hit = c;
+                        if (is_shown(c) && cell_matches(vals[c], q)) hit = c;
                     if (hit >= 0) { tab_->cur_col = hit; break; }
                 }
             // Bring a match that is off screen to the top of the view.
@@ -2651,50 +2659,30 @@ private:
         return true;
     }
 
-    // The active tab's view as a Config: its file (and tab, for a sheet or
-    // table of a file of several), the committed filter, the sort and the
-    // shown columns. "" or why it cannot be (a stream read once); `note`
-    // names a part of the view that is left out.
-    std::string view_config(Config* out, std::string* note) const {
+    // The filter, sort and shown columns of the active tab as options on
+    // src_. `note` names a part of the view that is left out.
+    void live_view(Config* e, std::string* note) const {
         const TabState& t = *tab_;
-        if (t.path.empty() || t.path == "-" || path_is_pipe(t.path))
-            return "standard input was read once; save it to a file first";
-        Config e = base_cfg_;
-        e.path  = t.path;
-        e.paths = {t.path};
-        // main applied --regions-file and --slop to the region already.
-        e.regions_file.clear();
-        e.slop = 0;
-        e.coords_one_based = false;
-        if (t.has_region) e.region = t.region;
-        e.slice = src_->has_slices() ? src_->slice() : -1;
-        e.tab.clear();
-        // Named unless it is the file's first tab: a later one on screen, or
-        // the one --tab opened.
-        bool named = !base_cfg_.tab.empty() && t.path == base_cfg_.path;
-        for (int i = 0; i < active_tab_ && !named; ++i) named = tabs_[(size_t)i]->path == t.path;
-        if (named) e.tab = t.label;
-        e.filter_expr = tab_->filter_active ? tab_->filter_expr_str : std::string();
-        e.sort_col.clear();
-        e.sort_then.clear();
-        e.sort_desc = false;
+        e->filter_expr = t.filter_active ? t.filter_expr_str : std::string();
+        e->sort_col.clear();
+        e->sort_then.clear();
+        e->sort_desc = false;
         const auto sch = src_->schema();
         // By position where a name is not enough (field_term).
-        if (tab_->sort_col >= 0) {
-            const size_t v = (size_t)tab_->sort_col;
-            const int sc = v < tab_->virt_src_col.size() && tab_->virt_info_key[v].empty()
-                ? tab_->virt_src_col[v] : -1;
-            if (sc >= 0 && sc < sch->num_fields()) e.sort_col = field_term(*sch, sc);
-            e.sort_desc = tab_->sort_desc;
-            if (e.sort_col.empty()) *note = "the sort by an INFO key is left out";
+        if (t.sort_col >= 0) {
+            const size_t v = (size_t)t.sort_col;
+            const int sc = v < t.virt_src_col.size() && t.virt_info_key[v].empty() ? t.virt_src_col[v] : -1;
+            if (sc >= 0 && sc < sch->num_fields()) e->sort_col = field_term(*sch, sc);
+            e->sort_desc = t.sort_desc;
+            if (e->sort_col.empty()) *note = "the sort by an INFO key is left out";
         }
         // The shown columns in their on-screen order (moved with < / >);
         // --select is written unless they are the file's columns in its order.
         std::vector<int> shown;
-        for (size_t v = 0; v < tab_->col_visible.size() && v < tab_->virt_src_col.size(); ++v) {
+        for (size_t v = 0; v < t.col_visible.size() && v < t.virt_src_col.size(); ++v) {
             // An INFO key's column stands for the INFO column.
-            const int sc = tab_->virt_src_col[v];
-            if (tab_->col_visible[v] && sc >= 0 && sc < sch->num_fields() &&
+            const int sc = t.virt_src_col[v];
+            if (t.col_visible[v] && sc >= 0 && sc < sch->num_fields() &&
                 std::find(shown.begin(), shown.end(), sc) == shown.end())
                 shown.push_back(sc);
         }
@@ -2703,9 +2691,64 @@ private:
         for (int sc = 0; sc < sch->num_fields(); ++sc)
             if (std::find(hidden_v.begin(), hidden_v.end(), sch->field(sc)->name()) == hidden_v.end())
                 full.push_back(sc);
-        e.select_cols.clear();
+        e->select_cols.clear();
         if (shown != full)
-            for (int sc : shown) e.select_cols += (e.select_cols.empty() ? "" : ",") + field_term(*sch, sc);
+            for (int sc : shown) e->select_cols += (e->select_cols.empty() ? "" : ",") + field_term(*sch, sc);
+    }
+
+    // The active tab's view as a Config: its file (and tab, for a sheet or
+    // table of a file of several), the committed filter, the sort and the
+    // shown columns. "" or why it cannot be (a stream read once); `note`
+    // names a part of the view that is left out.
+    std::string view_config(Config* out, std::string* note) const {
+        const TabState& t = *tab_;
+        if (t.path.empty() || t.path == "-" || path_is_pipe(t.path))
+            return "standard input was read once; save it to a file first";
+        Config e = t.made ? *t.made : base_cfg_;
+        e.path  = t.path;
+        e.paths = {t.path};
+        // main applied --regions-file and --slop to the region already.
+        e.regions_file.clear();
+        e.slop = 0;
+        e.coords_one_based = false;
+        if (t.has_region) e.region = t.region;
+        if (!t.made) {
+            e.distinct = e.tail_rows_set = false;
+            e.sample_n = e.tail_rows = 0;
+            e.slice = src_->has_slices() ? src_->slice() : -1;
+            e.tab.clear();
+            // Named unless it is the file's first tab: a later one on screen,
+            // or the one --tab opened.
+            bool named = !base_cfg_.tab.empty() && t.path == base_cfg_.path;
+            for (int i = 0; i < active_tab_ && !named; ++i) named = tabs_[(size_t)i]->path == t.path;
+            if (named) e.tab = t.label;
+            live_view(&e, note);
+        } else {
+            // The options its rows were built with, then the view of them.
+            const Config& m = *t.made;
+            if (t.filter_active && (m.sample_n > 0 || m.tail_rows > 0))
+                return std::string("a filter on the rows of ") + (m.sample_n > 0 ? "--sample" : "--tail") +
+                       " has no vv command; :w writes them";
+            live_view(&e, note);
+            e.filter_expr = filter_both(m.filter_expr, e.filter_expr);
+            // Rows built sorted keep that order among the ties of a sort here.
+            std::vector<Config::SortKey> keys;
+            if (!e.sort_col.empty()) keys.push_back({e.sort_col, e.sort_desc});
+            if (!m.sort_col.empty()) keys.push_back({m.sort_col, m.sort_desc});
+            keys.insert(keys.end(), m.sort_then.begin(), m.sort_then.end());
+            if (!keys.empty()) {
+                e.sort_col  = keys[0].col;
+                e.sort_desc = keys[0].desc;
+                e.sort_then.assign(keys.begin() + 1, keys.end());
+            }
+            // --distinct compares the columns of --select: fewer of them would
+            // keep other rows.
+            if (m.distinct) {
+                const bool hidden = std::find(t.col_visible.begin(), t.col_visible.end(), false) != t.col_visible.end();
+                if (hidden) *note = "with the hidden columns, which --distinct compared";
+                if (hidden || e.select_cols.empty()) e.select_cols = m.select_cols;
+            }
+        }
         *out = std::move(e);
         return "";
     }
@@ -2795,14 +2838,23 @@ private:
             }
             Config e;
             std::string note;
-            if (auto err = view_config(&e, &note); !err.empty()) { cmd_err_ = err; return false; }
+            std::unique_ptr<TabularSource> rows;
+            if (const auto* mem = tab_->made ? dynamic_cast<const MemoryTableSource*>(src_) : nullptr) {
+                // Rows built before the viewer opened: written from memory.
+                Config as;
+                if (view_config(&as, &note).empty()) fill_provenance(as);
+                live_view(&e, &note);
+                e.path = tab_->path;
+                e.provenance = std::move(as.provenance);
+                rows = std::make_unique<MemoryTableSource>(*mem);
+            } else if (auto err = view_config(&e, &note); !err.empty()) { cmd_err_ = err; return false; }
             mvprintw(scr_r_ - 1, 0, " Writing %s… ", out.c_str());
             clrtoeol(); refresh();
             ExportProgress prog;
             std::string err;
             {
                 TuiReading reading;
-                err = export_view(e, out, fmt, &prog);
+                err = export_view(e, out, fmt, &prog, std::move(rows));
             }
             if (!err.empty()) {
                 cmd_err_ = err;
@@ -2853,6 +2905,19 @@ private:
             try {
                 int64_t r = std::stoll(c);
                 int64_t tr = total_rows();
+                if (tab_->order_materialized) {
+                    // The row shown under this number: a sort moved it, a
+                    // filter may hide it.
+                    const auto& order = tab_->sort_order;
+                    const int64_t srow = tab_->text_view ? r - 1 : r;
+                    const auto at = std::find(order.begin(), order.end(), srow);
+                    if (at == order.end()) {
+                        cmd_err_ = "row " + c + (tab_->filter_active ? " is hidden by the filter, or past the last row"
+                                                                     : " is past the last row");
+                        return false;
+                    }
+                    r = at - order.begin();
+                }
                 if (tr >= 0 && r >= tr) r = tr - 1;
                 if (r < 0) r = 0;
                 int dl = data_lines();
@@ -3407,6 +3472,10 @@ public:
         for (auto& s : sources) {
             auto t = std::make_unique<TabState>();
             t->path   = s->path();
+            if (start.made && tabs_.empty()) {
+                t->made = start.made;
+                t->path = start.made->path;
+            }
             t->label  = s->tab_label();
             t->source = std::move(s);
             tabs_.push_back(std::move(t));
@@ -3981,6 +4050,7 @@ public:
                 case 'G': case KEY_END:
                     if (counted && ch == 'G') {     // 100G: row 100, as :100
                         execute_cmd(std::to_string(reps));
+                        if (!cmd_err_.empty()) copy_status_ = std::exchange(cmd_err_, std::string());
                         break;
                     }
                     // For streaming sources we must read to EOF before we know
