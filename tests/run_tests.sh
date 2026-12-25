@@ -6299,6 +6299,15 @@ assert_eq_file_inline "expand_gtf_repeated_key_joined" \
 assert_eq_file_inline "expand_gtf_repeated_key_filter" \
     "$("$VV" --count --expand attributes --filter 'tag ~ CCDS' "$TMP/rep.gtf" 2>&1)" "1"
 
+# --pileup: no qualities, and qualities pileup text cannot write, are '~'.
+printf '@SQ\tSN:chr1\tLN:1000\nr1\t0\tchr1\t10\t60\t2M\t*\t0\t0\tAC\tI~\nr2\t16\tchr1\t10\t60\t2M\t*\t0\t0\tAC\t*\n' > "$TMP/q.sam"
+assert_eq_file_inline "pileup_missing_quality" \
+    "$("$VV" --tsv --no-header --pileup --select quals "$TMP/q.sam" 2>&1 | paste -sd'|' -)" "I~|~~"
+printf 'chr1\t5\tA\t4\t.#*,\tI5+?\n' > "$TMP/revdel.mpileup"
+assert_eq_file_inline "decode_pileup_reverse_deletion" \
+    "$("$VV" --tsv --no-header --decode-pileup --select A,del_placeholder,mean_qual "$TMP/revdel.mpileup" 2>&1)" \
+    "$(printf '2\t2\t35')"
+
 # Errors: no genotypes present, and a non-variant file.
 assert_exit_code "gt_stats_sites_only_exits_1" 1 "$VV" --gt-stats "$DATA/tiny.vcf"
 assert_exit_code "gt_stats_non_vcf_exits_1"    1 "$VV" --gt-stats "$DATA/tiny.parquet"

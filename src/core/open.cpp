@@ -1677,9 +1677,9 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
 #endif
         return "";
     } else if (fends_ci(name, ".bam") || fends_ci(name, ".cram") ||
-               (is_sam && !cfg.bam_tags.empty())) {
-        // .sam normally reads through the delimited text reader; with --tags it
-        // is routed here so htslib decodes the aux fields into typed columns.
+               (is_sam && (!cfg.bam_tags.empty() || cfg.pileup))) {
+        // .sam normally reads through the delimited text reader; with --tags or
+        // --pileup it is routed here, so htslib decodes the records.
         if (cfg.pileup) {
             // --pileup: walk the alignments through htslib's bam_plp engine
             // and emit mpileup-style per-base rows instead of alignment

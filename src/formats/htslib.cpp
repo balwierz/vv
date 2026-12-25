@@ -756,10 +756,11 @@ class BamPileupSource : public TabularSource {
             // element — including deletions and reference skips — never '*'.
             // BAM stores Phred directly; pileup format is Phred+33.
             {
-                int q = (p->qpos < p->b->core.l_qseq)
-                            ? bam_get_qual(p->b)[p->qpos] : 0;
-                if (q == 0xff) q = 0;
-                quals += (char)(q + 33);
+                // The highest one it can write is '~' (93), which also stands for
+                // a read without qualities (stored as 255).
+                const int q = (p->qpos < p->b->core.l_qseq)
+                                  ? bam_get_qual(p->b)[p->qpos] : 0;
+                quals += (char)(std::min(q, 93) + 33);
             }
             // Indel description after the current base: inserted bases come
             // from the read, deleted ones from the reference ('N' without -f).
@@ -1730,7 +1731,7 @@ static PileupCounts decode_pileup_cell(const std::string_view bases,
             i += 2; continue;
         }
         if (ch == '$') { ++i; continue; }      // postfix end-of-read marker
-        if (ch == '*') {                        // deletion placeholder
+        if (ch == '*' || ch == '#') {           // deletion placeholder ('#': reverse, --reverse-del)
             ++c.del_placeholder;
             consume_qual(/*count=*/false);       // has a quality char, not a base
             ++i;

@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `uint64`. `min` and `max` give `nan` when any operand is `nan`, in any order.
 - `--expand attributes` on a GTF joins the values of a repeated key
   (`tag "basic"; tag "CCDS"` gives `basic,CCDS`); only the first was shown.
+- `--pileup` writes `~` for base qualities above 93 and for reads without
+  qualities, as samtools does; `--decode-pileup` counts the `#` that
+  `samtools mpileup --reverse-del` writes for a deletion on the reverse strand.
+- `--pileup` works on a SAM file; it was ignored.
 
 ## [1.40.0] - 2026-12-24
 
