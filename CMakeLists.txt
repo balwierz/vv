@@ -454,7 +454,8 @@ option(VV_WITH_RE2 "Run --filter patterns with RE2 when it is found" ON)
 set(RE2_FOUND FALSE)
 set(RE2_LINK "")
 if(VV_WITH_RE2)
-  if(_prefer_static)
+  # The static archive goes with the static Arrow link (_vv_link_common below).
+  if(_prefer_static AND TARGET Arrow::arrow_static)
     find_library(RE2_STATIC NAMES libre2.a PATHS "${_static_libs_dir}" NO_DEFAULT_PATH)
     if(RE2_STATIC AND EXISTS "${_static_libs_dir}/../include/re2/re2.h")
       set(RE2_FOUND TRUE)                      # linked below, with abseil
