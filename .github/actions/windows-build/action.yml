@@ -33,7 +33,7 @@ runs:
         pacboy: >-
           toolchain:p cmake:p ninja:p pkgconf:p
           arrow:p htslib:p hdf5:p sqlite3:p minizip:p expat:p
-          zlib:p xz:p bzip2:p blosc:p qt6-base:p qt6-svg:p
+          zlib:p xz:p bzip2:p blosc:p re2:p qt6-base:p qt6-svg:p
 
     - name: Configure and build
       shell: msys2 {0}

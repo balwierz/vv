@@ -92,7 +92,8 @@ src/core/            annotations (--expand CSQ / ANN, --per-transcript), common 
                      derived (--expand / --flatten / --gt-stats / VCF samples,
                      open_source(); each is a ForwardingSource, which hands
                      everything but the derived columns to the inner source),
-                     rows (RowStream: --select and --filter applied, the one
+                     regex (TextRegex: the patterns of --filter `~`, by RE2 or
+                     std::regex), rows (RowStream: --select and --filter applied, the one
                      row loop of every output and report), open (format dispatch, stdin, datasets),
                      modes (markdown / text / JSON document modes),
                      summary (summarize_columns: --describe / --value-counts /

@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- `--filter` patterns (`~`, `!~`) run with RE2: a search of GENCODE's
+  attributes, 2.2 M rows, takes 0.6 s instead of 14 s, and one of a 300 kb
+  sequence 0.01 s instead of minutes. The language is unchanged: lookahead,
+  backreferences and rare escapes still run with the previous engine. RE2 is
+  a new, optional build dependency (`-DVV_WITH_RE2=OFF` leaves it out).
+
 ## [1.40.1] - 2026-12-25
 
 ### Fixed

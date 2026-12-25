@@ -37,6 +37,7 @@ requirements:
     - xz
     - bzip2
     - blosc
+    - re2
   run:
     - ncurses
 

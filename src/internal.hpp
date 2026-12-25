@@ -887,6 +887,20 @@ bool is_plink_bed(const std::string& path);
 
 std::string filter_quote_name(const std::string& name);
 
+// A pattern of `~` / `!~` (core/regex.cpp): std::regex's ECMAScript over
+// bytes, run by RE2 where that gives the same answer. The constructor throws
+// std::regex_error for a bad pattern. `std_only`: never RE2 (for tests).
+class TextRegex {
+public:
+    explicit TextRegex(const std::string& pattern, bool std_only = false);
+    ~TextRegex();
+    bool search(std::string_view s) const;
+    bool linear() const;                 // RE2 runs it
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
+
 std::vector<std::string> filter_split_or(const std::string& s);
 // The filter that keeps a row when both `a` and `b` do ("" keeps every row).
 std::string filter_both(const std::string& a, const std::string& b);

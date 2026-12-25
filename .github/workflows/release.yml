@@ -281,7 +281,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install dependencies
-        run: brew install cmake apache-arrow htslib ncurses expat minizip hdf5 xz c-blosc qt
+        run: brew install cmake apache-arrow htslib ncurses expat minizip hdf5 xz c-blosc re2 qt
 
       - name: Configure
         # Homebrew's ncurses is keg-only, and Arrow/htslib/... each live under
@@ -341,7 +341,7 @@ jobs:
             echo "were built against. Install them with:"
             echo
             echo '```sh'
-            echo "brew install apache-arrow htslib ncurses expat minizip hdf5"
+            echo "brew install apache-arrow htslib ncurses expat minizip hdf5 xz c-blosc re2"
             echo "brew install qt        # only vvg needs this"
             echo '```'
             echo

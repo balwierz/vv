@@ -6808,6 +6808,13 @@ assert_exit_code "matrix_bad_value" 2 "$VV" --matrix tall "$DATA/tiny.h5ad"
 # file_features / tab_traits (libvvcore): which format options a file and its
 # tabs offer — what vvg shows under the tab bar.
 FC="$(dirname "$VV")/features_check"
+# RE2 and std::regex agree on 16,000 random patterns (those RE2 runs).
+RC="$(dirname "$VV")/regex_check"
+if [ -x "$RC" ]; then
+    bg_check regex_engines_agree run_with_timeout 120 "$RC"
+else
+    echo "  skip  regex_engines_agree ($RC not built)"
+fi
 if [ -x "$FC" ]; then
     FOUT=$("$FC" "$DATA/tiny.bam" "$DATA/tiny.noseq.bam" "$DATA/tiny.samples.bcf" "$DATA/tiny.vcf" \
                  "$DATA/tiny.gtf" "$DATA/tiny.bed.gz" "$DATA/tiny.csv" "$DATA/tiny.parquet" \

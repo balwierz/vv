@@ -953,12 +953,12 @@ static int filter_col_in_table(const FilterAtom& a,
 // Compile-once cache for `~` / `!~`. eval_atom runs per row — recompiling the
 // pattern for every cell would dominate the scan. thread_local because the Qt
 // frontend evaluates filters on a worker thread.
-static const std::regex* filter_regex_for(const std::string& pat) {
-    thread_local std::map<std::string, std::regex> cache;
+static const TextRegex* filter_regex_for(const std::string& pat) {
+    thread_local std::map<std::string, TextRegex> cache;
     auto it = cache.find(pat);
     if (it == cache.end()) {
         try {
-            it = cache.emplace(pat, std::regex(pat, std::regex::ECMAScript)).first;
+            it = cache.try_emplace(pat, pat).first;
         } catch (const std::regex_error&) {
             return nullptr;   // rejected at parse time; belt and braces
         }
@@ -1020,7 +1020,7 @@ static bool op_holds(FilterAtom::Op op, int c) {
 // Atom `a` on row `r` of array `ch` (one chunk of the column). `re`: the
 // compiled pattern of a Match / NotMatch atom.
 static bool eval_cell(const FilterAtom& a, const arrow::Array& ch, int64_t r,
-                      const std::regex* re) {
+                      const TextRegex* re) {
     // Null predicates come first: every other branch treats a null as "no
     // match", which is right for them and wrong here.
     if (a.op == FilterAtom::IsNull)  return  ch.IsNull(r);
@@ -1045,7 +1045,7 @@ static bool eval_cell(const FilterAtom& a, const arrow::Array& ch, int64_t r,
         case FilterAtom::Match:
         case FilterAtom::NotMatch: {
             if (!value_as_view(ch, r, &s) || !re) return false;
-            bool hit = std::regex_search(s.data(), s.data() + s.size(), *re);
+            bool hit = re->search(s);
             return a.op == FilterAtom::Match ? hit : !hit;
         }
         case FilterAtom::Contains:
@@ -1097,7 +1097,7 @@ static bool eval_cell(const FilterAtom& a, const arrow::Array& ch, int64_t r,
     return a.op == FilterAtom::Ne && array_value_as_double(ch, r, &d);
 }
 
-static const std::regex* regex_of(const FilterAtom& a) {
+static const TextRegex* regex_of(const FilterAtom& a) {
     return a.op == FilterAtom::Match || a.op == FilterAtom::NotMatch
         ? filter_regex_for(a.s_lit) : nullptr;
 }
@@ -1262,7 +1262,7 @@ namespace {
 struct BoundAtom {
     const FilterAtom* a;
     int tcol;
-    const std::regex* re;
+    const TextRegex* re;
 };
 
 std::vector<std::vector<BoundAtom>> bind_filter(const arrow::Table& tbl, const FilterExpr& expr,

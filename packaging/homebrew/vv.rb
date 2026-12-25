@@ -19,6 +19,7 @@ class Vv < Formula
   depends_on "htslib"
   depends_on "minizip"
   depends_on "ncurses"
+  depends_on "re2"
   depends_on "xz"
 
   def install

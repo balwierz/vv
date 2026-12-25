@@ -373,6 +373,7 @@ set(VV_CORE_SOURCES
     src/core/filter.cpp   src/core/format_fast.cpp
     src/core/io.cpp       src/core/modes.cpp    src/core/open.cpp
     src/core/platform.cpp src/core/remote.cpp
+    src/core/regex.cpp
     src/core/region.cpp   src/core/rows.cpp     src/core/source.cpp   src/core/summary.cpp
     src/core/sha256.cpp
     src/formats/arrow.cpp     src/formats/cooler.cpp    src/formats/delimited.cpp
@@ -446,6 +447,37 @@ else()
   set(BLOSC_FOUND FALSE)
 endif()
 message(STATUS "blosc      : ${BLOSC_FOUND} ${BLOSC_LIBRARY}")
+# RE2 for the regular expressions of --filter (src/core/regex.cpp), when it is
+# found (the static build links the copy Arrow needs anyway); without it
+# std::regex runs them, many times slower.
+option(VV_WITH_RE2 "Run --filter patterns with RE2 when it is found" ON)
+set(RE2_FOUND FALSE)
+set(RE2_LINK "")
+if(VV_WITH_RE2)
+  if(_prefer_static)
+    find_library(RE2_STATIC NAMES libre2.a PATHS "${_static_libs_dir}" NO_DEFAULT_PATH)
+    if(RE2_STATIC AND EXISTS "${_static_libs_dir}/../include/re2/re2.h")
+      set(RE2_FOUND TRUE)                      # linked below, with abseil
+      target_include_directories(vv PRIVATE "${_static_libs_dir}/../include")
+    endif()
+  else()
+    find_package(re2 CONFIG QUIET)
+    if(TARGET re2::re2)
+      set(RE2_FOUND TRUE)
+      set(RE2_LINK re2::re2)
+    else()
+      pkg_check_modules(RE2_PC QUIET IMPORTED_TARGET re2)
+      if(RE2_PC_FOUND)
+        set(RE2_FOUND TRUE)
+        set(RE2_LINK PkgConfig::RE2_PC)
+      endif()
+    endif()
+  endif()
+endif()
+if(RE2_FOUND)
+  target_compile_definitions(vv PRIVATE VV_HAVE_RE2=1)
+endif()
+message(STATUS "re2        : ${RE2_FOUND} ${RE2_LINK}")
 # DuckDB databases (src/formats/duckdb.cpp), when libduckdb >= 1.5.6 (its
 # stable Arrow export: duckdb_data_chunk_to_arrow) is found. Not part of the
 # static build. Without it .duckdb files are refused with "built without
@@ -581,6 +613,7 @@ else()
       $<$<BOOL:${BZIP2_FOUND}>:${BZIP2_LIBRARIES}>
       $<$<BOOL:${BLOSC_FOUND}>:${BLOSC_LIBRARY}>
       $<$<BOOL:${DUCKDB_FOUND}>:${DUCKDB_LIBRARY}>
+      ${RE2_LINK}
       bigwig
       md4c
       ${SQLITE3_TARGET}
@@ -634,6 +667,14 @@ target_compile_definitions(h5_viewport_check PRIVATE
 target_include_directories(h5_viewport_check PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include $<TARGET_PROPERTY:vv,INCLUDE_DIRECTORIES>)
 target_link_libraries(h5_viewport_check PRIVATE ${_vv_link_common})
+
+# tests/run_tests.sh: --filter patterns by RE2 and by std::regex.
+add_executable(regex_check tests/regex_check.cpp $<TARGET_OBJECTS:vvcore_obj>)
+target_compile_definitions(regex_check PRIVATE
+    VV_CORE_LIB=1 $<TARGET_PROPERTY:vv,COMPILE_DEFINITIONS>)
+target_include_directories(regex_check PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include $<TARGET_PROPERTY:vv,INCLUDE_DIRECTORIES>)
+target_link_libraries(regex_check PRIVATE ${_vv_link_common})
 
 # `--gc-sections` is GNU ld; macOS ld64 strips unused sections by default
 # (via `-dead_strip`, which we don't need to pass explicitly).

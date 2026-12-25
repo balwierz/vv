@@ -223,7 +223,7 @@ Ubuntu 26.04+, where the distro carries them.)
 sudo apt-get install -y \
   cmake g++ git pkg-config \
   libncurses-dev libhts-dev libsqlite3-dev zlib1g-dev \
-  libexpat1-dev libminizip-dev libhdf5-dev liblzma-dev libbz2-dev libblosc-dev
+  libexpat1-dev libminizip-dev libhdf5-dev liblzma-dev libbz2-dev libblosc-dev libre2-dev
 
 sudo apt-get install -y ca-certificates lsb-release wget
 wget https://packages.apache.org/artifactory/arrow/$(lsb_release --id --short | tr 'A-Z' 'a-z')/apache-arrow-apt-source-latest-$(lsb_release --codename --short).deb
@@ -246,7 +246,7 @@ Prebuilt RPMs for the current Fedora are published with each release (see
 # Fedora 43+
 sudo dnf install cmake gcc-c++ git pkgconf-pkg-config \
     libarrow-devel parquet-libs-devel htslib-devel ncurses-devel \
-    hdf5-devel sqlite-devel expat-devel zlib-devel minizip-ng-compat-devel xz-devel bzip2-devel blosc-devel
+    hdf5-devel sqlite-devel expat-devel zlib-devel minizip-ng-compat-devel xz-devel bzip2-devel blosc-devel re2-devel
 
 # Fedora 44+ additionally (Arrow ≥ 21 split the compute kernels out):
 sudo dnf install libarrow-compute-devel
@@ -261,7 +261,7 @@ sudo dnf install epel-release dnf-plugins-core
 sudo dnf config-manager --set-enabled crb     # EL8: --set-enabled powertools
 sudo dnf install cmake gcc-c++ git pkgconf-pkg-config \
     libarrow-devel parquet-libs-devel htslib-devel ncurses-devel \
-    hdf5-devel sqlite-devel expat-devel zlib-devel minizip-devel xz-devel bzip2-devel blosc-devel
+    hdf5-devel sqlite-devel expat-devel zlib-devel minizip-devel xz-devel bzip2-devel blosc-devel re2-devel
 ```
 
 On EL10 minizip is `minizip-ng-compat-devel` instead. **EL8 and EL9 are not
@@ -273,7 +273,7 @@ than the Arrow 20–23 vv is developed against. Use the static tarball.
 See the Arch Linux section above — `htslib` comes from the AUR.
 
 ```sh
-sudo pacman -S --needed base-devel git cmake arrow ncurses zlib xz bzip2 blosc \
+sudo pacman -S --needed base-devel git cmake arrow ncurses zlib xz bzip2 blosc re2 \
                         hdf5 sqlite expat minizip
 paru -S htslib
 ```
@@ -310,7 +310,7 @@ static: install the Homebrew deps below, plus `qt` if you use `vvg`. The full
 test suite (CLI and GUI, offscreen) runs on macOS in CI. To build from source:
 
 ```sh
-brew install cmake apache-arrow htslib ncurses expat minizip hdf5 xz c-blosc
+brew install cmake apache-arrow htslib ncurses expat minizip hdf5 xz c-blosc re2
 ```
 
 Every one of those lives under its own prefix, so **each has to be named**.
@@ -348,7 +348,7 @@ does not build with MSVC), and CI builds and tests them on every push. In the
 
 ```sh
 pacman -S --needed git mingw-w64-ucrt-x86_64-{toolchain,cmake,ninja,pkgconf} \
-  mingw-w64-ucrt-x86_64-{arrow,htslib,hdf5,sqlite3,minizip,expat,zlib,xz,bzip2,blosc} \
+  mingw-w64-ucrt-x86_64-{arrow,htslib,hdf5,sqlite3,minizip,expat,zlib,xz,bzip2,blosc,re2} \
   mingw-w64-ucrt-x86_64-{qt6-base,qt6-svg}
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVV_BUILD_GUI=ON
 cmake --build build
