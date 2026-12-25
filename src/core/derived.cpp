@@ -449,7 +449,13 @@ struct GtInfo { GtClass cls; int an; int ac; };  // an: called alleles, ac: alt
 // Classify one GT string: "0/1", "1|1", "./.", "0", "0/0/1", "1/2" (compound
 // het). Diploid, haploid, and polyploid are all handled; a genotype with no
 // present allele is Missing.
-static GtInfo classify_gt(const std::string& gt) {
+static GtInfo classify_gt(std::string_view gt) {
+    // Nearly every genotype: two one-digit alleles.
+    if (gt.size() == 3 && (gt[1] == '/' || gt[1] == '|') && gt[0] >= '0' && gt[0] <= '9' &&
+        gt[2] >= '0' && gt[2] <= '9') {
+        const int ac = (gt[0] != '0') + (gt[2] != '0');
+        return {ac == 0 ? GtClass::HomRef : ac == 2 && gt[0] == gt[2] ? GtClass::HomAlt : GtClass::Het, 2, ac};
+    }
     GtInfo r{GtClass::Missing, 0, 0};
     bool all_zero = true, all_same_alt = true, missing = false;
     int first_alt = -1;
@@ -458,7 +464,7 @@ static GtInfo classify_gt(const std::string& gt) {
     while (i < n) {
         size_t j = i;
         while (j < n && gt[j] != '/' && gt[j] != '|') ++j;
-        std::string tok = gt.substr(i, j - i);
+        const std::string_view tok = gt.substr(i, j - i);
         i = (j < n) ? j + 1 : n;
         int a = 0;
         const auto num = std::from_chars(tok.data(), tok.data() + tok.size(), a);
@@ -481,7 +487,7 @@ static GtInfo classify_gt(const std::string& gt) {
 }
 
 // Position of the GT sub-field in a FORMAT string ("GT:AD:DP" → 0). -1 if none.
-static int gt_field_index(const std::string& fmt) {
+static int gt_field_index(std::string_view fmt) {
     int idx = 0;
     size_t i = 0, n = fmt.size();
     while (i <= n) {
@@ -496,7 +502,7 @@ static int gt_field_index(const std::string& fmt) {
 
 // The `idx`-th colon-separated sub-field of a sample string ("0/1:5,6:11", 0 →
 // "0/1"). Empty when the field is absent.
-static std::string nth_subfield(const std::string& s, int idx) {
+static std::string_view nth_subfield(std::string_view s, int idx) {
     size_t i = 0, n = s.size();
     int k = 0;
     while (i <= n) {
@@ -506,7 +512,7 @@ static std::string nth_subfield(const std::string& s, int idx) {
         if (j >= n) break;
         i = j + 1; ++k;
     }
-    return std::string();
+    return {};
 }
 
 }  // namespace gtstat
@@ -530,99 +536,96 @@ class GenotypeStatsSource : public ForwardingSource {
         return names[k];
     }
 
+    // One row's counts, over its samples.
+    struct RowStats {
+        int64_t het = 0, hr = 0, ha = 0, miss = 0, ac = 0, an = 0, samples = 0;
+        void add(std::string_view sample, int gi) {
+            const gtstat::GtInfo g = gtstat::classify_gt(gtstat::nth_subfield(sample, gi));
+            switch (g.cls) {
+                case gtstat::GtClass::HomRef:  ++hr;   break;
+                case gtstat::GtClass::Het:     ++het;  break;
+                case gtstat::GtClass::HomAlt:  ++ha;   break;
+                case gtstat::GtClass::Missing: ++miss; break;
+            }
+            ac += g.ac; an += g.an; ++samples;
+        }
+    };
+
     // Compute the kNStat aggregate arrays for one chunk. `col_at` returns the
-    // ChunkedArray in `tbl` for an inner column index.
+    // ChunkedArray in `tbl` for an inner column index. Rows are counted on
+    // Arrow's threads, a block at a time and within it column by column: a
+    // cohort has thousands of sample columns.
     arrow::Status build_stat_arrays(
             const arrow::Table& tbl,
             const std::function<std::shared_ptr<arrow::ChunkedArray>(int)>& col_at,
             std::vector<std::shared_ptr<arrow::Array>>* out) const {
-        int64_t nrows = tbl.num_rows();
-        arrow::Int64Builder  called_b, het_b, hr_b, ha_b, miss_b, ac_b, an_b;
-        arrow::DoubleBuilder af_b, cr_b;
-
-        // Row-major access to the source columns via a flat cache.
-        auto cell = [](const std::shared_ptr<arrow::ChunkedArray>& c, int64_t r) {
-            // ChunkedArray row lookup.
-            int64_t rr = r;
-            for (const auto& ch : c->chunks()) {
-                if (rr < ch->length())
-                    return ch->IsNull(rr) ? std::string() : cell_to_string(*ch, rr);
-                rr -= ch->length();
-            }
-            return std::string();
+        const int64_t nrows = tbl.num_rows();
+        bool threads = true;
+        const auto flat = [&](int c, std::shared_ptr<arrow::Array>* a) {
+            const auto col = col_at(c);
+            if (col->num_chunks() == 1) *a = col->chunk(0);
+            else if (nrows > 0) { ARROW_ASSIGN_OR_RAISE(*a, arrow::Concatenate(col->chunks())); }
+            threads = threads && col->type()->id() == arrow::Type::STRING;
+            return arrow::Status::OK();
         };
-        std::shared_ptr<arrow::ChunkedArray> fs, fmt;
-        std::vector<std::shared_ptr<arrow::ChunkedArray>> samp;
-        if (collapsed_) fs = col_at(fs_col_);
+        std::shared_ptr<arrow::Array> fs, fmt;
+        arrow::ArrayVector samp(samp_cols_.size());
+        if (collapsed_) ARROW_RETURN_NOT_OK(flat(fs_col_, &fs));
         else {
-            fmt = col_at(fmt_col_);
-            for (int c : samp_cols_) samp.push_back(col_at(c));
+            ARROW_RETURN_NOT_OK(flat(fmt_col_, &fmt));
+            for (size_t k = 0; k < samp.size(); ++k) ARROW_RETURN_NOT_OK(flat(samp_cols_[k], &samp[k]));
         }
+        // A cell's text, empty for a null; `tmp` holds it when the column is
+        // not of plain strings.
+        const auto cell = [](const arrow::Array& a, int64_t r, std::string* tmp) -> std::string_view {
+            if (a.IsNull(r)) return {};
+            if (a.type_id() == arrow::Type::STRING) return static_cast<const arrow::StringArray&>(a).GetView(r);
+            *tmp = cell_to_string(a, r);
+            return *tmp;
+        };
 
-        std::vector<std::string> sample_gts;
-        for (int64_t r = 0; r < nrows; ++r) {
-            std::string fmt_s;
-            sample_gts.clear();
+        std::vector<RowStats> rows((size_t)nrows);
+        constexpr int64_t kBlock = 256;
+        ARROW_RETURN_NOT_OK(arrow::internal::OptionalParallelFor(threads, (int)((nrows + kBlock - 1) / kBlock), [&](int b) {
+            const int64_t r0 = b * kBlock, r1 = std::min(nrows, r0 + kBlock);
+            std::string tmp;
             if (collapsed_) {
-                const std::string blob = cell(fs, r);
-                // FORMAT<TAB>S1<TAB>S2...
-                size_t i = 0, n = blob.size(); bool first = true;
-                while (i <= n) {
-                    size_t j = i;
-                    while (j < n && blob[j] != '\t') ++j;
-                    std::string tok = blob.substr(i, j - i);
-                    if (first) { fmt_s = tok; first = false; }
-                    else       sample_gts.push_back(std::move(tok));
-                    if (j >= n) break;
-                    i = j + 1;
-                }
-            } else {
-                fmt_s = cell(fmt, r);
-                for (auto& sc : samp) sample_gts.push_back(cell(sc, r));
-            }
-
-            int gi = gtstat::gt_field_index(fmt_s);
-            int n_samp = (int)sample_gts.size();
-            int64_t het = 0, hr = 0, ha = 0, miss = 0, ac = 0, an = 0;
-            if (gi < 0) {
-                // No GT field this row: every sample counts as missing.
-                miss = n_samp;
-            } else {
-                for (const auto& s : sample_gts) {
-                    gtstat::GtInfo g = gtstat::classify_gt(gtstat::nth_subfield(s, gi));
-                    switch (g.cls) {
-                        case gtstat::GtClass::HomRef:  ++hr;   break;
-                        case gtstat::GtClass::Het:     ++het;  break;
-                        case gtstat::GtClass::HomAlt:  ++ha;   break;
-                        case gtstat::GtClass::Missing: ++miss; break;
+                for (int64_t r = r0; r < r1; ++r) {
+                    // FORMAT<TAB>S1<TAB>S2...
+                    std::string_view blob = cell(*fs, r, &tmp);
+                    size_t tab = blob.find('\t');
+                    const int gi = gtstat::gt_field_index(blob.substr(0, tab));
+                    while (tab != std::string_view::npos) {
+                        blob.remove_prefix(tab + 1);
+                        tab = blob.find('\t');
+                        rows[(size_t)r].add(blob.substr(0, tab), gi);
                     }
-                    ac += g.ac; an += g.an;
                 }
+                return arrow::Status::OK();
             }
-            int64_t called = hr + het + ha;
-            ARROW_RETURN_NOT_OK(called_b.Append(called));
-            ARROW_RETURN_NOT_OK(het_b.Append(het));
-            ARROW_RETURN_NOT_OK(hr_b.Append(hr));
-            ARROW_RETURN_NOT_OK(ha_b.Append(ha));
-            ARROW_RETURN_NOT_OK(miss_b.Append(miss));
-            ARROW_RETURN_NOT_OK(ac_b.Append(ac));
-            ARROW_RETURN_NOT_OK(an_b.Append(an));
-            if (an > 0) ARROW_RETURN_NOT_OK(af_b.Append((double)ac / (double)an));
-            else        ARROW_RETURN_NOT_OK(af_b.AppendNull());
-            if (n_samp > 0) ARROW_RETURN_NOT_OK(cr_b.Append((double)called / (double)n_samp));
-            else            ARROW_RETURN_NOT_OK(cr_b.AppendNull());
+            int gi[kBlock];
+            for (int64_t r = r0; r < r1; ++r) gi[r - r0] = gtstat::gt_field_index(cell(*fmt, r, &tmp));
+            for (const auto& s : samp)
+                for (int64_t r = r0; r < r1; ++r) rows[(size_t)r].add(cell(*s, r, &tmp), gi[r - r0]);
+            return arrow::Status::OK();
+        }));
+
+        arrow::Int64Builder  counts[7];
+        arrow::DoubleBuilder af_b, cr_b;
+        for (auto& b : counts) ARROW_RETURN_NOT_OK(b.Reserve(nrows));
+        for (const RowStats& s : rows) {
+            const int64_t called = s.hr + s.het + s.ha;
+            const int64_t v[7] = {called, s.het, s.hr, s.ha, s.miss, s.ac, s.an};
+            for (int k = 0; k < 7; ++k) counts[k].UnsafeAppend(v[k]);
+            if (s.an > 0) ARROW_RETURN_NOT_OK(af_b.Append((double)s.ac / (double)s.an));
+            else          ARROW_RETURN_NOT_OK(af_b.AppendNull());
+            if (s.samples > 0) ARROW_RETURN_NOT_OK(cr_b.Append((double)called / (double)s.samples));
+            else               ARROW_RETURN_NOT_OK(cr_b.AppendNull());
         }
         out->resize(kNStat);
-        ARROW_RETURN_NOT_OK(called_b.Finish(&(*out)[0]));
-        ARROW_RETURN_NOT_OK(het_b.Finish(&(*out)[1]));
-        ARROW_RETURN_NOT_OK(hr_b.Finish(&(*out)[2]));
-        ARROW_RETURN_NOT_OK(ha_b.Finish(&(*out)[3]));
-        ARROW_RETURN_NOT_OK(miss_b.Finish(&(*out)[4]));
-        ARROW_RETURN_NOT_OK(ac_b.Finish(&(*out)[5]));
-        ARROW_RETURN_NOT_OK(an_b.Finish(&(*out)[6]));
+        for (int k = 0; k < 7; ++k) ARROW_RETURN_NOT_OK(counts[k].Finish(&(*out)[(size_t)k]));
         ARROW_RETURN_NOT_OK(af_b.Finish(&(*out)[7]));
-        ARROW_RETURN_NOT_OK(cr_b.Finish(&(*out)[8]));
-        return arrow::Status::OK();
+        return cr_b.Finish(&(*out)[8]);
     }
 
 public:
