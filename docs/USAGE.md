@@ -1585,7 +1585,7 @@ gene_name	len
 RBFOX1	2473539
 RBFOX1	2471657
 CNTNAP2	2304997
-$ vv variants.vcf --expand INFO --compute 'maf=min(AF, 1-AF)' --filter 'maf > 0.01'
+$ vv cohort.vcf.gz --gt-stats --compute 'maf=min(AF, 1-AF)' --filter 'maf > 0.01'
 $ vv reads.bam --compute 'qlen=len(SEQ)' --value-counts qlen
 ```
 
@@ -1619,15 +1619,18 @@ columns it shows and the ones its expressions read.
 ## `--expand COL` (VCF `INFO`, GFF / GTF `attributes`)
 
 ```sh
-$ vv variants.vcf --expand INFO --filter 'DP > 100' --select CHROM,POS,DP
+$ vv variants.vcf --expand INFO --filter 'DP > 100 and AF > 0.05' --select CHROM,POS,DP,AF
 $ vv gencode.gtf  --expand attributes --select feature,gene_name,gene_type
 ```
 
 Unpacks a packed `key=value` column into one column per key, so the keys
 work everywhere a column works (filter, select, sort, export). A key that a GTF
 record repeats (`tag "basic"; tag "CCDS";`) gives `basic,CCDS`. VCF keys are
-typed from the `##INFO` declarations (`Number=A/R/G/.` keys such as `AD` and
-`PL` stay text: one value per allele). GFF / GTF declares nothing, so the keys
+typed from the `##INFO` declarations: `Integer` and `Float` keys with
+`Number=1` are numbers, those with any other `Number` (`A`, `R`, `G`, `.`: one
+value per allele, …) lists of them, as FORMAT fields are. `--tsv` and `--csv`
+print a list as `[0.1, 0.2]`, and a filter on one holds when any value matches.
+Text keys (`CLNSIG`, `CSQ`) stay text. GFF / GTF declares nothing, so the keys
 come from the first chunk — a `-n` preview and a full scan can differ in the
 column set. The raw column is kept and existing column positions do not move.
 The interactive viewer and vvg expand `INFO` by default.

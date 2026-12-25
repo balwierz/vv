@@ -877,7 +877,7 @@ if [ -f "$DATA/tiny.samples.bcf" ]; then
     # them (the INFO AF was taken for a third sample: n_called 3, AN 5).
     assert_eq_file_inline "gt_stats_ignores_expanded_columns" \
         "$("$VV" --expand INFO --gt-stats --tsv --no-header --select AF,n_called,AN,AF_gt "$SB" | head -1 | tr '\t' ,)" \
-        "0.5,2,4,0.75"
+        "[0.5],2,4,0.75"
 fi
 # Missing values: "./." stays a genotype, "." a null key, a lone "." a null
 # sample, a record's undeclared key (XX) is dropped, trailing keys may be
@@ -3958,6 +3958,20 @@ assert_contains "filter_paren_open" "$("$VV" --count --filter '(id == 1' "$FL2" 
 assert_contains "filter_paren_close" "$("$VV" --count --filter 'id == 1)' "$FL2" 2>&1)" "a ')' without its '('"
 assert_contains "filter_columns_of_two_kinds" "$("$VV" --count --filter 'id == s' "$FL2" 2>&1)" "do not compare"
 assert_contains "filter_quote_unterminated" "$("$VV" --count --filter 's == "x' "$FL2" 2>&1)" "unterminated string"
+
+# INFO fields with a value per allele are lists of numbers.
+printf '%s\n' '##fileformat=VCFv4.2' '##INFO=<ID=AF,Number=A,Type=Float,Description="f">' \
+    '##INFO=<ID=AD,Number=R,Type=Integer,Description="d">' '##INFO=<ID=CLN,Number=.,Type=String,Description="c">' \
+    > "$TMP/multi.vcf"
+printf '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n1\t10\t.\tA\tC,G\t.\t.\tAF=0.01,0.2;AD=9,1,4;CLN=x,y\n1\t20\t.\tA\tC\t.\t.\tAF=.,0.01;AD=7,0\n1\t30\t.\tA\tC\t.\t.\tAF=.\n' >> "$TMP/multi.vcf"
+assert_eq_file_inline "info_lists_tsv" \
+    "$("$VV" --expand INFO --tsv --no-header --select POS,AF,AD,CLN "$TMP/multi.vcf" | tr '\t\n' '|/')" \
+    "10|[0.01, 0.2]|[9, 1, 4]|x,y/20|[∅, 0.01]|[7, 0]|/30|||/"
+assert_eq_file_inline "info_lists_filter" \
+    "$("$VV" --expand INFO --tsv --no-header --select POS --filter 'AF > 0.05 or AD == 0' "$TMP/multi.vcf" | tr '\n' ' ')" "10 20 "
+assert_eq_file_inline "info_lists_json" \
+    "$("$VV" --expand INFO --ndjson --select AF "$TMP/multi.vcf" | tr -d ' ' | paste -sd' ' -)" \
+    '{"AF":[0.01,0.2]} {"AF":[null,0.01]} {"AF":null}'
 
 rm -f "$KW"
 

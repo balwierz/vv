@@ -560,10 +560,9 @@ keys behave like any other column, so
 and the Parquet / Arrow writers all see them.
 .IP
 For VCF the key set and their types come from the \fB##INFO=<...>\fR
-declarations, which needs no data scan. A key declared
-\fBNumber=A\fR/\fBR\fR/\fBG\fR/\fB.\fR (\fBAD\fR, \fBPL\fR, …) holds one
-value per allele or genotype, so it stays text rather than being typed numeric
-and coming back null.
+declarations, which needs no data scan. A numeric key declared
+\fBNumber=A\fR/\fBR\fR/\fBG\fR/\fB.\fR (\fBAF\fR, \fBAD\fR, …) holds one
+value per allele or genotype and is a list of numbers; text keys stay text.
 .IP
 GFF/GTF declares nothing, so the keys are taken from the first chunk in
 first-seen order, capped at 256. A repeated key (gencode repeats \fBtag\fR)

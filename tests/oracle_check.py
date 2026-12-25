@@ -290,6 +290,42 @@ def nested_filters_as_python(rng):
         same(ok("--tsv", "--no-header", "--select", "row", "--filter", expr, file).split(), want, expr)
 
 
+@case(needs=("bcftools",))
+def info_lists_as_bcftools(rng):
+    """A comparison of a multi-value INFO field holds when any value's does."""
+    lines = ["##fileformat=VCFv4.2", "##contig=<ID=chr1>",
+             '##INFO=<ID=AF,Number=A,Type=Float,Description="x">',
+             '##INFO=<ID=AC,Number=A,Type=Integer,Description="x">',
+             '##INFO=<ID=RC,Number=R,Type=Integer,Description="x">',
+             '##INFO=<ID=AN,Number=1,Type=Integer,Description="x">',
+             "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"]
+    for i in range(400):
+        k = rng.randint(1, 3)
+        info = ["AN=%d" % rng.randint(1, 9)]
+        if rng.random() < 0.9:
+            info.append("AF=" + ",".join("%g" % rng.choice([0.5, 0.25, 0.125, 0.75, 1]) for _ in range(k)))
+        if rng.random() < 0.9:
+            info.append("AC=" + ",".join(str(rng.randint(0, 9)) for _ in range(k)))
+        if rng.random() < 0.9:
+            info.append("RC=" + ",".join(str(rng.randint(0, 9)) for _ in range(k + 1)))
+        lines.append("chr1\t%d\t.\tA\t%s\t.\t.\t%s" % (i + 1, ",".join("CGT"[:k]), ";".join(info)))
+    with open(path("i.vcf"), "w", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+    for _ in range(40):
+        c, op = rng.choice(["AF", "AC", "RC", "AN"]), rng.choice(list(OPS))
+        v = rng.choice([0.5, 0.25, 0.75]) if c == "AF" else rng.randint(0, 9)
+        c2, op2, v2 = rng.choice(["AC", "RC"]), rng.choice(list(OPS)), rng.randint(0, 9)
+        word = rng.choice(["and", "or"])
+        vv = "(%s %s %s %s %s %s %s) and POS > 20" % (c, op, v, word, c2, op2, v2)
+        # bcftools takes an absent field as different from every value.
+        test = lambda c, op, v: "(INFO/%s%s%s%s)" % (c, op, v, ' && INFO/%s!="."' % c if op == "!=" else "")
+        bcf = "(%s %s %s) && POS>20" % (test(c, op, v), "&&" if word == "and" else "||", test(c2, op2, v2))
+        out = subprocess.run(["bcftools", "query", "-i", bcf, "-f", "%POS\n", path("i.vcf")],
+                             capture_output=True, text=True, check=True).stdout.split()
+        got = ok("--expand", "INFO", "--tsv", "--no-header", "--select", "POS", "--filter", vv, path("i.vcf")).split()
+        same(got, out, vv)
+
+
 @case(needs=("pyarrow",))
 def filters_exact_numbers(rng):
     """Integers past 2^53 and past int64, float16 / float32, subnormals, and a

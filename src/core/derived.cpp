@@ -53,22 +53,21 @@ bool looks_like_kv_list(const std::string& s) {
            (s.find('=') != std::string::npos || s.find('"') != std::string::npos);
 }
 
-// Parse VCF ##INFO=<ID=X,Number=...,Type=T,Description="..."> header lines.
-// Returns (ID, Arrow type) pairs in file order. Type maps VCF types to Arrow:
-//   Integer → INT64, Float → DOUBLE, Flag → BOOL, everything else → STRING.
-std::vector<std::pair<std::string, arrow::Type::type>>
-parse_vcf_info_headers(const std::vector<std::string>& preamble) {
-    std::vector<std::pair<std::string, arrow::Type::type>> out;
-    const std::string prefix = "##INFO=<";
-    for (auto& line : preamble) {
-        if (line.rfind(prefix, 0) != 0 || line.empty() || line.back() != '>') continue;
-        std::string body = line.substr(prefix.size(), line.size() - prefix.size() - 1);
-        std::string id, type, number;
+// The declarations `##INFO=<ID=X,Number=N,Type=T,Description="…">` (or
+// ##FORMAT) of a VCF header, in file order; an ID's first one counts.
+struct VcfDecl { std::string id, type, number; };
+static std::vector<VcfDecl> parse_vcf_decls(const std::vector<std::string>& preamble, const std::string& prefix) {
+    std::vector<VcfDecl> out;
+    std::unordered_set<std::string> seen;
+    for (const auto& line : preamble) {
+        if (line.rfind(prefix, 0) != 0 || line.back() != '>') continue;
+        const std::string body = line.substr(prefix.size(), line.size() - prefix.size() - 1);
+        VcfDecl d;
         size_t i = 0, n = body.size();
         while (i < n) {
             size_t ke = body.find('=', i);
             if (ke == std::string::npos) break;
-            std::string k = body.substr(i, ke - i);
+            const std::string k = body.substr(i, ke - i);
             size_t vs = ke + 1, ve;
             std::string v;
             if (vs < n && body[vs] == '"') {
@@ -82,25 +81,30 @@ parse_vcf_info_headers(const std::vector<std::string>& preamble) {
                 v = body.substr(vs, ve - vs);
                 i = (ve < n) ? ve + 1 : n;
             }
-            if (k == "ID")     id = v;
-            if (k == "Type")   type = v;
-            if (k == "Number") number = v;
+            if (k == "ID") d.id = v; else if (k == "Type") d.type = v; else if (k == "Number") d.number = v;
         }
-        if (id.empty()) continue;
-        // Number is load-bearing: A / R / G / . mean "one value per allele /
-        // per genotype / variable", so a declared Integer like AD or PL holds
-        // "12,4" per record. Typing that INT64 makes every value null. Only
-        // Number=1 (or a Flag, which has none) gets a scalar Arrow type.
-        const bool scalar = (number == "1" || number.empty());
-        arrow::Type::type t = arrow::Type::STRING;
-        if      (type == "Flag")               t = arrow::Type::BOOL;
-        else if (!scalar)                      t = arrow::Type::STRING;
-        else if (type == "Integer")            t = arrow::Type::INT64;
-        else if (type == "Float")              t = arrow::Type::DOUBLE;
-        out.emplace_back(std::move(id), t);
+        if (!d.id.empty() && seen.insert(d.id).second) out.push_back(std::move(d));
     }
     return out;
 }
+
+// The column type of a declared field. Number=1 is one value; any other one
+// (A, R, G, ., n: per allele, per genotype, variable) a list of them. Text is
+// not split: a String such as CSQ has separators of its own.
+static std::shared_ptr<arrow::DataType> vcf_value_type(const VcfDecl& d, bool scalar) {
+    const auto one = d.type == "Integer" ? arrow::int64() : d.type == "Float" ? arrow::float64() : arrow::utf8();
+    return scalar || one->id() == arrow::Type::STRING ? one : arrow::list(one);
+}
+
+std::vector<std::pair<std::string, std::shared_ptr<arrow::DataType>>>
+parse_vcf_info_headers(const std::vector<std::string>& preamble) {
+    std::vector<std::pair<std::string, std::shared_ptr<arrow::DataType>>> out;
+    for (const auto& d : parse_vcf_decls(preamble, "##INFO=<"))
+        out.emplace_back(d.id, d.type == "Flag" ? arrow::boolean()
+                                                : vcf_value_type(d, d.number == "1" || d.number.empty()));
+    return out;
+}
+
 bool parse_float_text(const std::string& s, double* out) {
     NumberLiteral v;
     if (parse_number(s, &v)) { *out = v.as_double(); return true; }
@@ -129,7 +133,7 @@ class ExpandedSource : public ForwardingSource {
     int                             src_col_ = -1;   // the packed column
     bool                            declared_ = false;   // keys from ##INFO, not from the cells
     std::vector<std::string>        keys_;           // appended, in order
-    std::vector<arrow::Type::type>  types_;
+    std::vector<std::shared_ptr<arrow::DataType>> types_;
 
     // The arrays of the keys `ks` (indices into keys_, no repeats) from the
     // packed strings of a chunk. Each cell is parsed once, for all of them.
@@ -139,8 +143,7 @@ class ExpandedSource : public ForwardingSource {
         std::vector<std::unique_ptr<arrow::ArrayBuilder>> b(n);
         std::unordered_map<std::string_view, size_t> slot;
         for (size_t k = 0; k < n; ++k) {
-            ARROW_RETURN_NOT_OK(arrow::MakeBuilder(arrow::default_memory_pool(),
-                                                   arrow_type_for_id(types_[(size_t)ks[k]]), &b[k]));
+            ARROW_RETURN_NOT_OK(arrow::MakeBuilder(arrow::default_memory_pool(), types_[(size_t)ks[k]], &b[k]));
             ARROW_RETURN_NOT_OK(b[k]->Reserve(packed.length()));
             slot.emplace(keys_[(size_t)ks[k]], k);
         }
@@ -167,7 +170,7 @@ class ExpandedSource : public ForwardingSource {
                     }
                 }
                 for (size_t k = 0; k < n; ++k)
-                    ARROW_RETURN_NOT_OK(append_kv(b[k].get(), types_[(size_t)ks[k]], val[k]));
+                    ARROW_RETURN_NOT_OK(append_kv(b[k].get(), types_[(size_t)ks[k]]->id(), val[k]));
             }
         }
         out->resize(n);
@@ -187,6 +190,19 @@ class ExpandedSource : public ForwardingSource {
                 double d;
                 if (!val || !parse_float_text(*val, &d)) return b->AppendNull();
                 return static_cast<arrow::DoubleBuilder*>(b)->Append(d);
+            }
+            case arrow::Type::LIST: {    // comma-separated; "." alone: no value
+                if (!val || val->empty() || *val == ".") return b->AppendNull();
+                auto* lb = static_cast<arrow::ListBuilder*>(b);
+                const auto element = lb->value_builder()->type()->id();
+                ARROW_RETURN_NOT_OK(lb->Append());
+                for (size_t i = 0; i <= val->size();) {
+                    const size_t j = std::min(val->find(',', i), val->size());
+                    const std::string one = val->substr(i, j - i);
+                    ARROW_RETURN_NOT_OK(append_kv(lb->value_builder(), element, &one));
+                    i = j + 1;
+                }
+                return arrow::Status::OK();
             }
             default:                     // a flag-like key without a value is ""
                 return val ? static_cast<arrow::StringBuilder*>(b)->Append(*val) : b->AppendNull();
@@ -217,8 +233,7 @@ public:
         // header, which is authoritative and cheap. GFF/GTF declares nothing,
         // so the keys come from the first chunk — see the caveat in --help:
         // a `-n 10` preview and a full scan CAN disagree on the schema.
-        std::vector<std::pair<std::string, arrow::Type::type>> decl =
-            parse_vcf_info_headers(inner->preamble_below());
+        auto decl = parse_vcf_info_headers(inner->preamble_below());
         if (decl.empty())
             decl = parse_vcf_info_headers(inner->preamble_above());
 
@@ -276,7 +291,7 @@ public:
                             if (seen.insert(kv.first).second &&
                                 (int)self->keys_.size() < kMaxExpandKeys) {
                                 self->keys_.push_back(kv.first);
-                                self->types_.push_back(arrow::Type::STRING);
+                                self->types_.push_back(arrow::utf8());
                             }
                         }
                     }
@@ -292,7 +307,7 @@ public:
         for (size_t k = 0; k < self->keys_.size(); ++k) {
             std::string nm = self->keys_[k];
             if (in_schema->GetFieldIndex(nm) >= 0) nm += "_" + col_name;
-            fields.push_back(arrow::field(nm, arrow_type_for_id(self->types_[k])));
+            fields.push_back(arrow::field(nm, self->types_[k]));
         }
         self->schema_ = arrow::schema(fields);
         self->inner_  = std::move(inner);
@@ -749,40 +764,11 @@ struct FmtDef { std::string id; FmtKind kind; };
 
 static std::vector<FmtDef> parse_vcf_format_headers(const std::vector<std::string>& preamble) {
     std::vector<FmtDef> out;
-    const std::string prefix = "##FORMAT=<";
-    for (const auto& line : preamble) {
-        if (line.rfind(prefix, 0) != 0 || line.back() != '>') continue;
-        const std::string body = line.substr(prefix.size(), line.size() - prefix.size() - 1);
-        std::string id, type, number;
-        size_t i = 0, n = body.size();
-        while (i < n) {
-            size_t ke = body.find('=', i);
-            if (ke == std::string::npos) break;
-            const std::string k = body.substr(i, ke - i);
-            size_t vs = ke + 1, ve;
-            std::string v;
-            if (vs < n && body[vs] == '"') {
-                ve = body.find('"', vs + 1);
-                if (ve == std::string::npos) break;
-                v = body.substr(vs + 1, ve - vs - 1);
-                i = (ve + 1 < n) ? ve + 2 : n;
-            } else {
-                ve = body.find(',', vs);
-                if (ve == std::string::npos) ve = n;
-                v = body.substr(vs, ve - vs);
-                i = (ve < n) ? ve + 1 : n;
-            }
-            if (k == "ID") id = v; else if (k == "Type") type = v; else if (k == "Number") number = v;
-        }
-        if (id.empty()) continue;
-        bool dup = false;
-        for (const auto& d : out) dup |= d.id == id;
-        if (dup) continue;
-        const bool scalar = number == "1";
-        FmtKind kind = FmtKind::Str;
-        if (type == "Integer") kind = scalar ? FmtKind::Int : FmtKind::IntList;
-        else if (type == "Float") kind = scalar ? FmtKind::Float : FmtKind::FloatList;
-        out.push_back({id, kind});
+    for (const auto& d : parse_vcf_decls(preamble, "##FORMAT=<")) {
+        const auto t = vcf_value_type(d, d.number == "1");
+        const bool list = t->id() == arrow::Type::LIST;
+        out.push_back({d.id, d.type == "Integer" ? (list ? FmtKind::IntList : FmtKind::Int)
+                           : d.type == "Float"   ? (list ? FmtKind::FloatList : FmtKind::Float) : FmtKind::Str});
     }
     return out;
 }

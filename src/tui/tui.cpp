@@ -2324,8 +2324,7 @@ class TableTUI {
     }
 
     // Narrow the live filter to the value under the sheet's cursor: `col ==
-    // value` (or `col is null`), ANDed into every OR branch of the current
-    // filter. Returns false, with freq_note_ saying why, when it cannot.
+    // value` (or `col is null`), ANDed to the current filter. Returns false, with freq_note_ saying why, when it cannot.
     bool apply_freq_filter() {
         if (freq_cursor_ < 0 || freq_cursor_ >= (int)freq_rows_.size()) return false;
         const FreqEntry& e = freq_rows_[freq_cursor_];
@@ -3543,7 +3542,7 @@ public:
             for (int ci = 0; ci < tab_->src_num_cols; ++ci)
                 if (src.schema()->field(ci)->name() == "INFO") { info_col_idx = ci; break; }
         }
-        std::vector<std::pair<std::string, arrow::Type::type>> info_fields;
+        std::vector<std::pair<std::string, std::shared_ptr<arrow::DataType>>> info_fields;
         if (info_col_idx >= 0)
             info_fields = parse_vcf_info_headers(src.preamble_below());
 
@@ -3570,8 +3569,8 @@ public:
                     v_names.push_back(k);
                     v_src.push_back(sc);
                     v_info.push_back(k);
-                    v_types.push_back(t);
-                    v_is_bool.push_back(t == arrow::Type::BOOL);
+                    v_types.push_back(t->id());
+                    v_is_bool.push_back(t->id() == arrow::Type::BOOL);
                 }
             } else {
                 auto f = src.schema()->field(sc);
@@ -3597,7 +3596,10 @@ public:
                 tab_->col_types_str[vc] = type_label(*src.schema()->field(tab_->virt_src_col[vc])
                                                     ->type());
             } else {
-                tab_->col_types_str[vc] = arrow_type_for_id(v_types[vc])->ToString();
+                for (const auto& [k, t] : info_fields)
+                    if (k == tab_->virt_info_key[vc])
+                        tab_->col_types_str[vc] = t->id() == arrow::Type::LIST   // fits the 16 columns below
+                            ? "list<" + type_label(*t->field(0)->type()) + ">" : type_label(*t);
             }
         }
 

@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   bcftools: `AF > 0.05`, `AD == 0`. It was refused.
 
 ### Changed
+- `--expand INFO`: `Integer` and `Float` fields with several values
+  (`Number=A`, `R`, `G`, `.`) are lists of numbers, as FORMAT fields are, and
+  no longer text. `--tsv` prints `[0.1, 0.2]` for `0.1,0.2`.
 - A filter with an unclosed quote is an error.
 - `--filter` patterns (`~`, `!~`) run with RE2: a search of GENCODE's
   attributes, 2.2 M rows, takes 0.6 s instead of 14 s, and one of a 300 kb

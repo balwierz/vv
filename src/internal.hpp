@@ -1712,7 +1712,10 @@ parse_kv_list(const std::string& s);
 
 bool looks_like_kv_list(const std::string& s);
 
-std::vector<std::pair<std::string, arrow::Type::type>>
+// The INFO fields a VCF header declares: Integer / Float with Number=1 as
+// int64 / double, with any other Number as a list of them, Flag as bool, the
+// rest as text.
+std::vector<std::pair<std::string, std::shared_ptr<arrow::DataType>>>
 parse_vcf_info_headers(const std::vector<std::string>& preamble);
 
 bool is_expanded_source(const TabularSource& src);
