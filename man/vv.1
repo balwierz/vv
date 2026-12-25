@@ -691,8 +691,10 @@ and \fB\-\-filter\fR. Percentiles are exact up to 16 million values
 in all (shared by the numeric columns, at least 1024 each); a column
 with more is summarised from a uniform random sample of that size and
 its percentiles print as \fB~\fR\fIvalue\fR (\fBpercentiles_sampled\fR
-in JSON). Currently scans the data; doesn't yet read
-Parquet's per-row-group statistics. Add \fB\-\-json\fR (array) or
+in JSON and TSV). Currently scans the data; doesn't yet read
+Parquet's per-row-group statistics. \fB\-\-tsv\fR / \fB\-\-csv\fR print a
+row per column with every digit, \fB\-\-md\fR a Markdown table. Add
+\fB\-\-json\fR (array) or
 \fB\-\-ndjson\fR (one object per line) for machine-readable stats
 (integers exact, floats round-trippable, strings JSON-escaped;
 numeric columns omit \fBdistinct\fR and add \fBsum\fR, \fBstd\fR and

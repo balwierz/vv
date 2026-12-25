@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A `.txt` file, or one with an unknown extension, opens as a table when every
   line has the same number of tabs (Kraken reports, featureCounts, Excel's
   Unicode text). `--text` and vvg's *As text* show the lines. `.log` stays text.
+- `--describe --tsv` / `--csv` print a row per column with every digit, and
+  `--describe --md` a Markdown table. The three printed the aligned table.
 - `Y` in the viewer (copy as a vv command) includes `-d`, `--header` and
   `--text`.
 

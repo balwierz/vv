@@ -1016,8 +1016,15 @@ Pandas-style per-column summary over every row (`-n N` limits it to the
 first N). Numeric columns get min / max / mean, the standard deviation and
 percentiles; string columns get the distinct count (capped at 16). Dates and
 timestamps show their min / max / mean / percentiles as dates. Respects
-`--select` and `--filter`; `--json` / `--ndjson` give the same numbers
-machine-readable (`sum`, `std`, `percentiles: {"25%": …}`).
+`--select` and `--filter`. `--tsv` / `--csv` give the same as a table with a row
+per column and every digit (`column`, `type`, `count`, `nulls`, `min`, `max`,
+`mean`, `sum`, `std`, the percentiles, `percentiles_sampled`, `distinct`),
+`--json` / `--ndjson` as an object per column (`percentiles: {"25%": …}`), and
+`--md` as a Markdown table.
+
+```console
+$ vv --describe --tsv genes.parquet | vv - --sort nulls:desc
+```
 
 * **Std** divides by n − 1, as R's `sd()` and pandas' `std()`.
 * **Percentiles** interpolate linearly between the two nearest values (R's
@@ -1027,8 +1034,8 @@ machine-readable (`sum`, `std`, `percentiles: {"25%": …}`).
 * **Memory.** Percentiles need the values themselves: up to 16 million
   values in all are kept (128 MiB, shared by the numeric columns, at least
   1024 each). A column with more is summarised from a uniform random sample
-  of that size, and its percentiles show as `~value` (`"percentiles_sampled":
-  true` in JSON). Count, nulls, min, max, mean and std never use the sample;
+  of that size, and its percentiles show as `~value` (`percentiles_sampled` is
+  `true` in JSON and TSV). Count, nulls, min, max, mean and std never use the sample;
   min and max of an integer column show every digit.
 
 ## `--stats` (Parquet-only)

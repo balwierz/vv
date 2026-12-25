@@ -620,6 +620,8 @@ inline constexpr const char kExportCanceled[] = "canceled";
 // the separator, a double quote or a line break.
 std::string csv_field_text(const std::string& val, char sep);
 void write_csv_field(const std::string& val, char sep);
+// `| ` and the text `s`, escaped, as a Markdown table cell (writers.cpp).
+void md_append_cell(std::string& out, std::string_view s);
 
 // ── Cell text for the exporters (core/format_fast.cpp) ───────────────────────
 // cell_to_string()'s text appended to a buffer, with the switch on the type

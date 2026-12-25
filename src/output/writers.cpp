@@ -342,7 +342,7 @@ std::string write_delimited(TabularSource& src, const Config& cfg) {
 // Characters Markdown would act on are escaped where it would: `*`, `` ` ``
 // and `\` anywhere, `_` at the edge of a word (gene_id needs none), `<`
 // before what could open a tag (<DEL>), `&` before an entity.
-static void md_append_cell(std::string& out, std::string_view s) {
+void md_append_cell(std::string& out, std::string_view s) {
     const auto word = [](unsigned char c) { return std::isalnum(c) || c >= 0x80; };
     out += "| ";
     for (size_t i = 0; i < s.size(); ++i) {

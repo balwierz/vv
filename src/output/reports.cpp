@@ -434,6 +434,56 @@ std::string print_describe(TabularSource& src, const Config& cfg) {
         return "";
     }
 
+    // --tsv / --csv / --delimiter: a row per column, with the numbers as an
+    // export writes them (shortest text that reads back as the same value).
+    if (cfg.delimiter) {
+        const char sep = cfg.delimiter;
+        std::vector<std::string> f = {"column", "type", "count", "nulls", "min", "max", "mean", "sum", "std"};
+        for (double p : cfg.percentiles) f.push_back(pct_label(p));
+        if (!cfg.percentiles.empty()) f.push_back("percentiles_sampled");
+        f.push_back("distinct");
+        const size_t width = f.size();
+        auto line = [&] {
+            for (size_t i = 0; i < f.size(); ++i) {
+                if (i) std::putchar(sep);
+                if (!f[i].empty()) write_csv_field(f[i], sep);
+            }
+            std::putchar('\n');
+        };
+        if (!cfg.no_header) line();
+        for (size_t k = 0; k < stats.size(); ++k) {
+            const ColumnSummary& cs = stats[k];
+            const auto dtype = in.schema()->field((int)k)->type();
+            auto num = [&](double v, bool single = false) {
+                if (cs.temporal) return std::isnan(v) ? std::string() : format_temporal_value(v, dtype);
+                char buf[40];
+                return std::string(buf, exact_float_chars(v, single, buf));
+            };
+            auto extreme = [&](double v, const std::string& text) {
+                return !text.empty() ? text : std::isnan(v) ? std::string()
+                                     : num(v, dtype->id() == arrow::Type::FLOAT);
+            };
+            f = {cs.name, cs.type, std::to_string(cs.count), std::to_string(cs.nulls)};
+            f.resize(width);
+            if (!cs.numeric) {
+                if (cs.count > 0) { f[4] = cs.s_min; f[5] = cs.s_max; }
+                f[width - 1] = cs.distinct < 0 ? ">16" : std::to_string(cs.distinct);
+            } else if (cs.count > 0) {
+                f[4] = extreme(cs.min, cs.min_text);
+                f[5] = extreme(cs.max, cs.max_text);
+                f[6] = num(cs.mean);
+                if (!cs.temporal) {
+                    f[7] = num(cs.sum);
+                    if (cs.has_std) f[8] = num(cs.std);
+                }
+                for (size_t i = 0; i < cs.percentiles.size(); ++i) f[9 + i] = num(cs.percentiles[i]);
+                if (!cs.percentiles.empty()) f[width - 2] = cs.percentiles_sampled ? "true" : "false";
+            }
+            line();
+        }
+        return "";
+    }
+
     // Pretty-print
     auto fmt_num = [](double v) -> std::string {
         char buf[32];
@@ -494,6 +544,19 @@ std::string print_describe(TabularSource& src, const Config& cfg) {
         rows.push_back(std::move(r));
     }
 
+    if (cfg.md) {                          // the same table in Markdown
+        auto line = [](const std::vector<std::string>& cells) {
+            std::string l;
+            for (const auto& c : cells) md_append_cell(l, c);
+            std::printf("%s|\n", l.c_str());
+        };
+        line(head);
+        std::string rule = "|";
+        for (size_t i = 0; i < n_out; ++i) rule += right(i) ? " ---: |" : " --- |";
+        std::printf("%s\n", rule.c_str());
+        for (const auto& r : rows) line(r);
+        return "";
+    }
     std::vector<int> w(n_out);
     for (size_t i = 0; i < n_out; ++i) {
         w[i] = width(head[i]);

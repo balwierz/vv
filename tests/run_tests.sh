@@ -2383,6 +2383,17 @@ if [ -f "$DATA/tiny.v4.lociss" ]; then
     assert_eq_file_inline "count_region"     "$("$VV" --count -r chr1:0-160 "$DATA/tiny.v4.lociss")" "2"
 fi
 
+# --describe --tsv / --csv / --md: a row per column.
+assert_eq_file_inline "describe_tsv" "$("$VV" --describe --tsv --select Chr,Start --percentiles 50 "$DATA/tiny.parquet" | tr '\t\n' ',;')" \
+    "column,type,count,nulls,min,max,mean,sum,std,50%,percentiles_sampled,distinct;Chr,string,20,0,chr1,chr2,,,,,,2;Start,int64,20,0,100,11100,4800,96000,3278.317925560703,4600,false,;"
+assert_eq_file_inline "describe_csv_no_header" \
+    "$("$VV" --describe --csv --no-header --percentiles '' --select Tags "$DATA/tiny.parquet")" \
+    'Tags,list<element: string>,20,0,[TF],[promoter],,,,5'
+assert_eq_file_inline "describe_csv_dates" "$(printf 'd\n2024-01-01\n2024-01-03\n\n' > "$TMP/dd.csv"; "$VV" --describe --csv --no-header --percentiles 50 "$TMP/dd.csv")" \
+    "d,date32[day],2,0,2024-01-01,2024-01-03,2024-01-02,,,2024-01-02,false,"
+assert_eq_file_inline "describe_md" "$("$VV" --describe --md --percentiles '' --select Chr "$DATA/tiny.parquet" | tail -1)" \
+    "| Chr | string | 20 | 0 | chr1 | chr2 |  | 2 |"
+
 # --describe --json / --ndjson: machine-readable per-column stats. Validate with
 # python's json parser + spot-check exact numeric min/max (not %.6g-rounded).
 if command -v python3 >/dev/null 2>&1; then
