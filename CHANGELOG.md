@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   GENCODE's GFF3 gives 9 row groups instead of 495, a bigWig 52 instead of
   1,642, and the files are 6 to 26 % smaller. A conversion holds up to one
   such group more in memory (GENCODE: 318 MB instead of 193).
+- `--fingerprint` uses the processor's SHA-256 instructions (x86 SHA-NI,
+  ARMv8): 1.1 s instead of 4.0 s for a 2.2 M-row table.
 - `--md` formats on several threads: 1.9 s instead of 6.4 s for 2.2 M rows.
 
 ## [1.40.1] - 2026-12-25

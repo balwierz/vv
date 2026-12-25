@@ -4079,6 +4079,21 @@ FPC=$("$VV" --fingerprint "$TMP/fp.parquet" 2>&1)
 assert_contains "fingerprint_recorded_matches" "$FPC" "matches the vv.fingerprint it records"
 assert_contains "fingerprint_recorded_info" "$("$VV" --info "$TMP/fp.parquet")" \
     "vv.fingerprint: sha256:$(awk 'NR==1 {print $1}' <<<"$FPC")"
+# The processor's SHA-256 instructions and the portable code (VV_SHA256=portable)
+# give the digests of an independent one, for texts that end anywhere in a block.
+SHA_DIR="$TMP/sha"; mkdir -p "$SHA_DIR"
+python3 - "$SHA_DIR" <<'PYEOF'
+import hashlib, sys
+for n in list(range(1, 131)) + [1000, 300007]:
+    text = b"a\n" + b"x" * n + b"\n"
+    open(f"{sys.argv[1]}/{n}.tsv", "wb").write(text)
+    print(hashlib.sha256(text).hexdigest(), file=open(f"{sys.argv[1]}/want", "a", newline="\n"))
+PYEOF
+SHA_FILES=(); for n in $(seq 1 130) 1000 300007; do SHA_FILES+=("$SHA_DIR/$n.tsv"); done
+assert_eq_file_inline "sha256_blocks" \
+    "$("$VV" --fingerprint "${SHA_FILES[@]}" | awk '{print $1}')" "$(cat "$SHA_DIR/want")"
+assert_eq_file_inline "sha256_blocks_portable" \
+    "$(VV_SHA256=portable "$VV" --fingerprint "${SHA_FILES[@]}" | awk '{print $1}')" "$(cat "$SHA_DIR/want")"
 "$VV" --fingerprint --count "$DATA/tiny.csv" >/dev/null 2>&1
 assert_eq_file_inline "fingerprint_clash_exit" "$?" "2"
 "$VV" --fingerprint "$DATA/tiny.csv" --arrow "$TMP/fp2.arrow" >/dev/null 2>&1

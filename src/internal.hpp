@@ -588,7 +588,6 @@ public:
     void update(const void* data, size_t n);
     std::string hex();
 private:
-    void block(const unsigned char* p);
     uint32_t      h_[8];
     unsigned char buf_[64];
     size_t        fill_  = 0;
