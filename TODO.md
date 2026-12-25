@@ -47,6 +47,13 @@ Deferred until a file needs them (owner's decision, 2026-10-07).
 - mzTab (proteomics / metabolomics): the MTD / PRT / PSM / SML sections
   as tabs.
 - Galaxy `.dat` / Galaxy archive — niche but visible.
+- Juicer Hi-C maps (`.hic`): vv reads Cooler and refuses `.hic` as binary.
+  A reader needs the versioned header and footer (v6 to v9 differ), zlib
+  blocks in three cell encodings, and the normalisation vectors; `hictk`
+  converts to `.cool` / `.mcool` meanwhile.
+- Avro (`.avro`): refused as binary. Arrow C++ has no Avro reader, so it
+  needs a schema-driven row decoder (records, unions, logical types) with
+  the deflate, snappy and zstd block codecs.
 
 Valid input that is read in part, or shown in a form that is not useful:
 
