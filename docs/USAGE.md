@@ -1474,7 +1474,8 @@ chr1	1000	1200	peak_2	0.2	1200
 Reservoir sampling of N rows uniformly without replacement, from the rows
 `--filter` keeps, shown in source order. Reads the whole source but holds
 only the sampled rows. Combines with every view / export mode, and with the
-reports: `--sample 1000 --describe` summarises those rows.
+reports: `--sample 1000 --describe` summarises those rows. `-n` then shows
+the first rows of the sample.
 
 ## `--tail N`
 
@@ -1486,6 +1487,7 @@ chr2	7100	7200	0.95	[promoter, TF]
 ```
 
 The last N rows instead of the first N, through any active `--filter`.
+`-n M` then shows the first M of them.
 Combines with every view / export mode and with `--describe`, `--count` and
 `--value-counts`, which then report on those rows. Parquet and ORC read only the
 trailing row groups / stripes (and, to count the total, the rest — with

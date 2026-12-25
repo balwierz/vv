@@ -167,8 +167,8 @@ int emit_text_stream(TabularSource& src, const Config& cfg) {
     // knows; anything else (stdin) is treated as newline-terminated.
     const bool final_newline = text_final_newline(src);
 
-    // --tail keeps a bounded ring of the last N lines; everything else
-    // streams straight out.
+    // --tail keeps a bounded ring of the last N lines (of which -n prints the
+    // first); everything else streams straight out.
     const bool tail = cfg.tail_rows_set && cfg.tail_rows > 0;
     std::deque<std::string> ring;
     int64_t limit = (cfg.head_rows_set && cfg.head_rows > 0)
@@ -202,11 +202,12 @@ int emit_text_stream(TabularSource& src, const Config& cfg) {
         }
     }
     if (tail) {
-        for (size_t i = 0; i < ring.size(); ++i) {
+        const size_t show = (size_t)std::min<int64_t>((int64_t)ring.size(), limit);
+        for (size_t i = 0; i < show; ++i) {
             out_write(ring[i].data(), ring[i].size());
-            if (i + 1 < ring.size()) out_putc('\n');
+            if (i + 1 < show) out_putc('\n');
         }
-        if (!ring.empty() && final_newline) out_putc('\n');
+        if (show > 0 && (show < ring.size() || final_newline)) out_putc('\n');
     } else if (emitted > 0) {
         // The newline after the final line: present unless the file itself
         // ended without one AND we printed all the way to the end.

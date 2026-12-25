@@ -6249,6 +6249,14 @@ assert_contains "describe_ns_min" "$EX_T" "2023-11-14 22:13:20.123456789  2023-1
 assert_contains "describe_time64" "$EX_T" "00:00:00.000000                23:59:59.999999"
 assert_eq_file_inline "describe_nan_only" "$(grep '^nans' <<<"$EX_T" | awk '{print $5, $6, $7}')" "- - nan"
 
+# -n shows the first rows of what --tail / --sample keep.
+seq 1 20 | sed '1i v' > "$TMP/seq.csv"
+assert_eq_file_inline "tail_then_n" "$("$VV" --tsv --no-header --tail 5 -n 2 "$TMP/seq.csv" | tr '\n' ' ')" "16 17 "
+assert_eq_file_inline "tail_n_zero" "$("$VV" --tsv --no-header --tail 3 -n 0 "$TMP/seq.csv" | tr '\n' ' ')" "18 19 20 "
+assert_eq_file_inline "sample_then_n" "$("$VV" --tsv --no-header --sample 5 -n 2 "$TMP/seq.csv" | wc -l | tr -d ' ')" "2"
+seq 1 20 > "$TMP/seq.log"
+assert_eq_file_inline "text_tail_then_n" "$("$VV" --tail 5 -n 2 "$TMP/seq.log" | tr '\n' ' ')" "16 17 "
+
 # Errors: no genotypes present, and a non-variant file.
 assert_exit_code "gt_stats_sites_only_exits_1" 1 "$VV" --gt-stats "$DATA/tiny.vcf"
 assert_exit_code "gt_stats_non_vcf_exits_1"    1 "$VV" --gt-stats "$DATA/tiny.parquet"

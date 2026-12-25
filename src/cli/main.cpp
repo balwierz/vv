@@ -790,7 +790,7 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
         if (!err.empty() && reread(*src)) return kReread;
         if (!err.empty()) { report(cfg.path, err); return 1; }
         cfg.filter_expr.clear();
-        cfg.head_rows = 0; cfg.head_rows_set = false;  // sample IS the row set
+        if (!cfg.head_rows_set) cfg.head_rows = 0;     // all of them, or -n's
     }
 
     // --tail N: keep only the last N rows. Like --sample, this fully
@@ -812,7 +812,7 @@ static int run_modes(Config cfg, const ModeCtx& ctx, Reread* rr) {
         if (was_text)
             if (auto* m = dynamic_cast<MemoryTableSource*>(src.get())) m->mark_text();
         cfg.filter_expr.clear();
-        cfg.head_rows = 0; cfg.head_rows_set = false;
+        if (!cfg.head_rows_set) cfg.head_rows = 0;
     }
 
     // --describe: per-column statistics.

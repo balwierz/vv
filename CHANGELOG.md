@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   dates, times and durations; times of day as times; percentiles of a column
   with infinities (they were `nan`); `-` instead of `inf` / `-inf` for a column
   of `nan` only. The same in vvg's Column tab.
+- `-n` with `--tail` or `--sample` shows the first rows of what they keep; it
+  was ignored.
 
 ## [1.40.0] - 2026-12-24
 
