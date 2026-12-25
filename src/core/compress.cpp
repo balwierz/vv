@@ -185,7 +185,77 @@ private:
 };
 #endif
 
+// UTF-16 text (after its byte-order mark) as UTF-8; an unpaired surrogate is
+// U+FFFD.
+class Utf16Stream : public DecodeStream {
+public:
+    Utf16Stream(std::shared_ptr<arrow::io::InputStream> src, bool big)
+        : DecodeStream(std::move(src)), big_(big) {}
+protected:
+    arrow::Status step(uint8_t* dst, size_t room, size_t* produced) override {
+        size_t n = 0;
+        while (n < room) {
+            if (pos_out_ < pending_.size()) { dst[n++] = (uint8_t)pending_[pos_out_++]; continue; }
+            pending_.clear(); pos_out_ = 0;
+            if (in_pos_ == in_len_) {
+                if (!src_eof_) break;
+                if (have_byte_) return arrow::Status::IOError("UTF-16: the text ends inside a character");
+                if (!high_) { eof_ = true; break; }
+                high_ = 0;
+                put(0xFFFD);
+                continue;
+            }
+            const uint8_t b = in_[in_pos_++];
+            if (!have_byte_) { first_ = b; have_byte_ = true; continue; }
+            have_byte_ = false;
+            const uint32_t u = big_ ? (uint32_t)first_ << 8 | b : (uint32_t)b << 8 | first_;
+            const bool low = u >= 0xDC00 && u < 0xE000;
+            if (high_ && low) { put(0x10000 + ((high_ - 0xD800) << 10) + (u - 0xDC00)); high_ = 0; continue; }
+            if (high_) { put(0xFFFD); high_ = 0; }
+            if (u >= 0xD800 && u < 0xDC00) high_ = u;
+            else put(low ? 0xFFFD : u);
+        }
+        *produced = n;
+        return arrow::Status::OK();
+    }
+private:
+    void put(uint32_t c) {
+        if (c < 0x80) pending_ += (char)c;
+        else if (c < 0x800) { pending_ += (char)(0xC0 | c >> 6); pending_ += (char)(0x80 | (c & 63)); }
+        else {
+            if (c < 0x10000) pending_ += (char)(0xE0 | c >> 12);
+            else { pending_ += (char)(0xF0 | c >> 18); pending_ += (char)(0x80 | (c >> 12 & 63)); }
+            pending_ += (char)(0x80 | (c >> 6 & 63));
+            pending_ += (char)(0x80 | (c & 63));
+        }
+    }
+    bool big_, have_byte_ = false;
+    uint8_t first_ = 0;
+    uint32_t high_ = 0;
+    std::string pending_;
+    size_t pos_out_ = 0;
+};
+
 }  // namespace
+
+std::string decode_utf16(std::shared_ptr<arrow::io::InputStream>* in) {
+    std::string mark;
+    while (mark.size() < 4) {              // UTF-32 starts with UTF-16's mark
+        auto b = (*in)->Read(4 - (int64_t)mark.size());
+        if (!b.ok()) return b.status().ToString();
+        if ((*b)->size() == 0) break;
+        mark += (*b)->ToString();
+    }
+    const bool le = mark.rfind("\xFF\xFE", 0) == 0 && mark != std::string("\xFF\xFE\0\0", 4);
+    const bool be = mark.rfind("\xFE\xFF", 0) == 0;
+    if (le || be) {
+        mark.erase(0, 2);
+        *in = std::make_shared<Utf16Stream>(std::make_shared<PrependInputStream>(std::move(mark), *in), be);
+    } else {
+        *in = std::make_shared<PrependInputStream>(std::move(mark), *in);
+    }
+    return "";
+}
 
 std::string decode_stream(StreamCodec c, std::shared_ptr<arrow::io::InputStream> in,
                           std::shared_ptr<arrow::io::InputStream>* out) {

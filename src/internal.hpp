@@ -1295,6 +1295,8 @@ const char* codec_label(StreamCodec c);           // "gzip", "zstd", "bzip2", "x
 bool has_compression_suffix(const std::string& path);    // .gz .bgz .zst .zstd .xz .bz2
 std::string strip_compression_suffix(const std::string& path);
 // `in` decoded with codec `c` (None: `in` itself). "" or an error.
+// Text that starts with a UTF-16 byte-order mark is replaced by its UTF-8 form.
+std::string decode_utf16(std::shared_ptr<arrow::io::InputStream>* in);
 std::string decode_stream(StreamCodec c, std::shared_ptr<arrow::io::InputStream> in,
                           std::shared_ptr<arrow::io::InputStream>* out);
 // Open `path` and decode it by its magic bytes; *codec gets the codec found.
@@ -1572,9 +1574,10 @@ std::vector<std::unique_ptr<TabularSource>> workbook_siblings(const TabularSourc
 // Multiple sequence alignments (src/formats/msa.cpp): Stockholm, Clustal,
 // PHYLIP, NEXUS, MSF, A2M / A3M, aligned FASTA. `kind` ("stockholm",
 // "clustal", "phylip", "nexus", "msf", "a3m", "afa") or "" to decide by
-// msa_kind() and then the extension.
+// msa_kind() and then the extension.  `strict`: a name that does not say PHYLIP needs
+// sequences of the declared length.
 std::string open_msa_source(const std::string& path, const Config& cfg, std::unique_ptr<TabularSource>* out,
-                            std::string kind = {});
+                            std::string kind = {}, bool strict = false);
 // UCSC MAF (src/formats/maf.cpp): a .maf that starts with "##maf", streamed,
 // a row per "s" line.
 std::string open_maf_source(const std::string& path, const Config& cfg, std::unique_ptr<TabularSource>* out);

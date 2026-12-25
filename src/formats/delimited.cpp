@@ -1622,10 +1622,13 @@ class DelimitedSource : public TabularSource {
             return "Cannot open '" + path + "': " + maybe_raw.status().ToString();
         auto raw = maybe_raw.ValueOrDie();
         std::shared_ptr<arrow::io::InputStream> input = raw;
-        if (is_gz) {   // "is_gz" == the stream is compressed; the codec is in its magic.
-            if (auto e = decode_stream(sniff_file_codec(raw), raw, &input); !e.empty())
+        // The first bytes say whether and how it is compressed, not the name:
+        // bgzip leaves a file called x.gff, a download drops the .gz.
+        if (const StreamCodec codec = sniff_file_codec(raw); is_gz || codec != StreamCodec::None) {
+            if (auto e = decode_stream(codec, raw, &input); !e.empty())
                 return "'" + path + "': " + e;
         }
+        if (auto e = decode_utf16(&input); !e.empty()) return "'" + path + "': " + e;
         *raw_out   = raw;
         *input_out = std::make_shared<Utf8InputStream>(std::move(input), std::move(utf8));
         return "";
@@ -2169,7 +2172,7 @@ public:
             if (!err.empty()) return err;
         }
         // A full scan of a bgzip file: decode it on the parse threads too.
-        if (is_gz && self->parse_threads_ > 1 && !is_remote_url(path) && file_is_bgzf(path)) {
+        if (self->parse_threads_ > 1 && !is_remote_url(path) && file_is_bgzf(path)) {
             auto bg = BgzfInputStream::Open(path, self->parse_threads_);
             if (bg.ok()) input = std::make_shared<Utf8InputStream>(*bg, self->utf8_);
         }

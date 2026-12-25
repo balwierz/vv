@@ -966,6 +966,22 @@ for c in "550-560|del dup inv cnv both multi" "108-110|del dup inv cnv both neg 
         "$("$VV" --tsv --no-header -r "chr1:$w" "$RS/sv.vcf" 2>/dev/null | cut -f3 | tr '\n' ' ' | sed 's/ $//')" "$want"
 done
 
+# Compression is told from the first bytes, not from the name.
+for f in tiny.vcf tiny.bed; do
+    cp "$DATA/$f.gz" "$RS/packed.${f##*.}"
+    assert_eq_file_inline "compressed_without_suffix [$f]" \
+        "$("$VV" --tsv "$RS/packed.${f##*.}" 2>&1)" "$("$VV" --tsv "$DATA/$f")"
+done
+
+# ENCODE names under every compression suffix.
+printf 'chr1\t10\t20\tp1\t5\t.\t1.5\t2.5\t3.5\t4\n' > "$RS/p.narrowPeak"
+bzip2 -kc "$RS/p.narrowPeak" > "$RS/p.narrowPeak.bz2" 2>/dev/null
+gzip -c "$RS/p.narrowPeak" > "$RS/p.narrowPeak.bgz"
+for f in p.narrowPeak p.narrowPeak.bgz p.narrowPeak.bz2; do
+    [ -s "$RS/$f" ] || continue
+    assert_contains "narrowpeak_names [$f]" "$("$VV" --list-columns "$RS/$f" 2>&1)" "signalValue"
+done
+
 
 # bigBed / bigWig — autoSql expansion + range queries.
 if [ -f "$DATA/tiny.bb" ]; then
@@ -6945,6 +6961,19 @@ assert_contains "text_utf16_names_iconv" "$U16_ERR" "iconv -f UTF-16"
 printf '\xff\xfe\x00\x00h\x00\x00\x00' > "$TMP/u32.txt"
 U32_ERR=$("$VV" "$TMP/u32.txt" 2>&1 >/dev/null || true)
 assert_contains "text_utf32_names_iconv" "$U32_ERR" "iconv -f UTF-32"
+# A UTF-16 table (Excel's "Unicode text") is read, from a file and a pipe.
+for c in "utf-16-le|fffe" "utf-16-be|feff"; do
+    IFS='|' read -r enc bom <<<"$c"
+    python3 -c "import sys; sys.stdout.buffer.write(bytes.fromhex('$bom') + 'gene\tn\n\u017b\u00f3\t3\n\U0001F600\t4\n'.encode('$enc'))" > "$TMP/u16.tsv"
+    U16_WANT=$(printf 'gene\tn\n\xc5\xbb\xc3\xb3\t3\n\xf0\x9f\x98\x80\t4')
+    assert_eq_file_inline "utf16_table [$enc]" "$("$VV" --tsv "$TMP/u16.tsv" 2>&1)" "$U16_WANT"
+    assert_eq_file_inline "utf16_table_stdin [$enc]" "$("$VV" --tsv - < "$TMP/u16.tsv" 2>&1)" "$U16_WANT"
+done
+# Two numbers on the first line are not enough for PHYLIP.
+printf '3 4\n5 6\n7 8\n9 10\n' > "$TMP/pairs.xyz"
+assert_eq_file_inline "phylip_not_number_pairs" "$("$VV" "$TMP/pairs.xyz" 2>&1 | grep -c identity)" "0"
+printf '2 8\nseqA  ACGTACGT\nseqB  ACG-ACGT\n' > "$TMP/aln.xyz"
+assert_contains "phylip_by_content" "$("$VV" --tsv "$TMP/aln.xyz" 2>&1)" "identity"
 # A UTF-8 BOM is text, and must be tested before the NUL rule fires.
 printf '\xef\xbb\xbfbom then text\n' > "$TMP/bom.txt"
 assert_exit_code "text_utf8_bom_accepted" 0 "$VV" "$TMP/bom.txt"

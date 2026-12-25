@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `-r` on a VCF without an index: a `<DEL>`, `<DUP>`, `<INV>` or `<CNV>` with
   `SVLEN` and no `END` covers its length, and an `END` before `POS` is
   ignored, as with an index.
+- A compressed text file is told by its first bytes: a bgzipped GFF or VCF
+  without `.gz` in its name gave wrong rows or a parse error. ENCODE peak
+  columns keep their names under `.bgz`, `.zst`, `.xz` and `.bz2`.
+- UTF-16 tables with a byte-order mark are read, from files and pipes.
+- A file of number pairs with an unknown extension could open as a PHYLIP
+  alignment.
 
 ## [1.40.0] - 2026-12-24
 

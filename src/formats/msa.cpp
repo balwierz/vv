@@ -199,7 +199,7 @@ std::string parse_clustal(const Lines& lines, Msa* m) {
 // several lines) or interleaved (names on the first block only), with strict
 // 10-character names or relaxed ones ended by a blank. Each reading is tried
 // and the first that gives every sequence nchar characters is taken.
-std::string parse_phylip(const Lines& lines, Msa* m) {
+std::string parse_phylip(const Lines& lines, Msa* m, bool strict_len) {
     Lines body;
     int64_t ntax = -1, nchar = -1;
     for (const std::string& raw : lines) {
@@ -248,6 +248,13 @@ std::string parse_phylip(const Lines& lines, Msa* m) {
         }
         for (const Row& r : rows) ok = ok && (int64_t)r.seq.size() == nchar;
         if (ok || attempt == 3) {
+            // Two numbers on a line start many a table: a file that does not
+            // say it is PHYLIP must hold sequences of the length given.
+            if (strict_len && ok)
+                for (const Row& r : rows)
+                    ok = ok && std::none_of(r.seq.begin(), r.seq.end(),
+                                            [](unsigned char c) { return std::isdigit(c); });
+            if (!ok && strict_len) return "the sequences do not have the length the first line gives";
             if (!ok) {   // none fits: the relaxed interleaved reading, as is
                 rows.clear();
                 li = 0;
@@ -410,10 +417,10 @@ std::string parse_fasta(const Lines& lines, bool a3m, Msa* m) {
     return "";
 }
 
-std::string parse(const std::string& kind, const Lines& lines, Msa* m) {
+std::string parse(const std::string& kind, const Lines& lines, Msa* m, bool strict = false) {
     if (kind == "stockholm") { m->format = "Stockholm";     return parse_stockholm(lines, m); }
     if (kind == "clustal")   { m->format = "Clustal";       return parse_clustal(lines, m); }
-    if (kind == "phylip")    { m->format = "PHYLIP";        return parse_phylip(lines, m); }
+    if (kind == "phylip")    { m->format = "PHYLIP";        return parse_phylip(lines, m, strict); }
     if (kind == "nexus")     { m->format = "NEXUS";         return parse_nexus(lines, m); }
     if (kind == "msf")       { m->format = "MSF";           return parse_msf(lines, m); }
     if (kind == "a3m")       { m->format = "A2M / A3M";     return parse_fasta(lines, true, m); }
@@ -641,7 +648,7 @@ bool fasta_is_aligned(const std::string& path) {
 }
 
 std::string open_msa_source(const std::string& path, const Config& /*cfg*/, std::unique_ptr<TabularSource>* out,
-                            std::string kind) {
+                            std::string kind, bool strict) {
     if (kind.empty()) kind = msa_kind(path);
     if (kind.empty()) {   // by extension, for a file whose start says nothing
         static const std::pair<const char*, const char*> kByExt[] = {
@@ -661,7 +668,7 @@ std::string open_msa_source(const std::string& path, const Config& /*cfg*/, std:
     Lines lines;
     read_lines(in, &lines);
     Msa m;
-    if (auto e = parse(kind, lines, &m); !e.empty()) return e;
+    if (auto e = parse(kind, lines, &m, strict); !e.empty()) return e;
     Built b = build(m);
     auto tabs = std::make_shared<std::vector<Tab>>();
     tabs->push_back({b.alignment, "alignment", b.footer});

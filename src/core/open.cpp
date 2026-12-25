@@ -1511,6 +1511,9 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         input = std::make_shared<PrependInputStream>(std::move(sniff), input);
         if (auto e = decode_stream(comp, input, &input); !e.empty()) return e;
 
+        if (!cfg.force_text)
+            if (auto e = decode_utf16(&input); !e.empty()) return e;
+
         // Binary refusal, at the second entry point. Piped binary used to
         // reach Arrow's CSV reader, which echoed the raw bytes back inside a
         // parse error ("Expected 2 columns, got 1: Mu\xef\xbf\xbdm…") —
@@ -1905,7 +1908,7 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         // An alignment that says so in its first line, else text. Binary is
         // refused — deliberately unlike less, which offers to dump it anyway.
         if (const std::string k = msa_kind(path); !k.empty() && k != "afa" && k != "a3m")
-            if (open_msa_source(path, cfg, out, k).empty()) return "";
+            if (open_msa_source(path, cfg, out, k, /*strict=*/true).empty()) return "";
         return open_text(path, cfg, out, !has_no_extension(path));
     }
 
@@ -2003,12 +2006,12 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
     // now that the schema is materialised.
     if (dk == DelimKind::BED) {
         BedVariant bv = BedVariant::None;
-        if      (fends_ci(name, ".narrowPeak") || fends_ci(name, ".narrowPeak.gz")) bv = BedVariant::NarrowPeak;
-        else if (fends_ci(name, ".broadPeak")  || fends_ci(name, ".broadPeak.gz"))  bv = BedVariant::BroadPeak;
-        else if (fends_ci(name, ".gappedPeak") || fends_ci(name, ".gappedPeak.gz")) bv = BedVariant::GappedPeak;
-        else if (fends_ci(name, ".bedGraph")   || fends_ci(name, ".bedGraph.gz")
-              || fends_ci(name, ".bg")         || fends_ci(name, ".bg.gz"))         bv = BedVariant::BedGraph;
-        else if (fends_ci(name, ".tagAlign")   || fends_ci(name, ".tagAlign.gz"))   bv = BedVariant::TagAlign;
+        const std::string plain = strip_compression_suffix(name);
+        if      (fends_ci(plain, ".narrowPeak")) bv = BedVariant::NarrowPeak;
+        else if (fends_ci(plain, ".broadPeak"))  bv = BedVariant::BroadPeak;
+        else if (fends_ci(plain, ".gappedPeak")) bv = BedVariant::GappedPeak;
+        else if (fends_ci(plain, ".bedGraph") || fends_ci(plain, ".bg")) bv = BedVariant::BedGraph;
+        else if (fends_ci(plain, ".tagAlign"))   bv = BedVariant::TagAlign;
         if (bv != BedVariant::None) delimited_apply_bed_variant(*src, bv);
     }
     // Decode per input chunk, preserving the streaming frontier and head reads.
