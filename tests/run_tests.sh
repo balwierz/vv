@@ -1835,6 +1835,13 @@ assert_eq_file_inline "rds_list_structure" "$("$VV" --tsv "$DATA/tiny.list.rds")
 for f in ascii native nocomp; do
     assert_eq_file_inline "rds_format_$f" "$("$VV" --tsv "$DATA/tiny.$f.rds" | tr '\t\n' ',;')" "a,b;1,x;2,y;3,;"
 done
+# A matrix or data-frame column is one column per column of its own, named as
+# as.data.frame() does; table() and tapply() results carry their labels.
+CL="$DATA/tiny.columns.rds"
+assert_eq_file_inline "rds_matrix_columns" "$("$VV" --tab '$frame' --tsv "$CL" | tr '\t\n' ',;')" \
+    "g,z.p,z.q,s,m.1,m.2,n.b,n.c;a,1,4,-1,1.5,4,7,x;b,2,5,0,2,5,8,y;c,3,6,1,3,6,9,z;"
+assert_eq_file_inline "rds_table_labels" "$("$VV" --tab '$counts' --tsv "$CL" | tr '\t\n' ',;')" "index,value;x,2;y,1;"
+assert_eq_file_inline "rds_tapply_labels" "$("$VV" --tab '$means' --tsv "$CL" | tr '\t\n' ',;')" "index,value;u,2;v,2;"
 NE="$DATA/tiny.nested.rds"
 assert_eq_file_inline "rds_nested_tabs" "$("$VV" --list-tabs "$NE" | tr '\n' ' ')" \
     'structure $df $inner$m $inner$when $env$counts $ranges $big $z $bytes $seq $chars '

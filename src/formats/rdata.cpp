@@ -424,8 +424,27 @@ const Value* dense_values(const State& st, const Value* v) {
 
 // Build a data frame / DFrame table: columns of `cols` (named by `names`),
 // `rows` rows, row names as an index column.
-arrow::Result<std::shared_ptr<arrow::Table>> frame_table(const std::vector<const Value*>& cols,
-                                                         const std::vector<std::string>& names, int64_t rows,
+int64_t df_rows(const Value* df, std::vector<std::string>* row_names);
+// `cols` with the columns of a data frame that is itself a column in its
+// place, named outer.inner.
+void flatten_frames(const std::vector<const Value*>& cols, const std::vector<std::string>& names, int64_t rows,
+                    const std::string& prefix, int depth, std::vector<const Value*>* out,
+                    std::vector<std::string>* out_names) {
+    for (size_t k = 0; k < cols.size(); ++k) {
+        const std::string nm = prefix + (k < names.size() && !names[k].empty() ? names[k] : "V" + std::to_string(k + 1));
+        std::vector<std::string> rn;
+        if (is_data_frame(cols[k]) && depth < 8 && !cols[k]->items.empty() && df_rows(cols[k], &rn) == rows) {
+            flatten_frames(std::vector<const Value*>(cols[k]->items.begin(), cols[k]->items.end()),
+                           str_vec(cols[k]->attr("names")), rows, nm + ".", depth + 1, out, out_names);
+        } else {
+            out->push_back(cols[k]);
+            out_names->push_back(nm);
+        }
+    }
+}
+
+arrow::Result<std::shared_ptr<arrow::Table>> frame_table(const std::vector<const Value*>& given,
+                                                         const std::vector<std::string>& given_names, int64_t rows,
                                                          const std::vector<std::string>& row_names,
                                                          std::string* note) {
     arrow::FieldVector fields;
@@ -437,10 +456,37 @@ arrow::Result<std::shared_ptr<arrow::Table>> frame_table(const std::vector<const
     }
     std::vector<std::unique_ptr<Value>> own;
     std::vector<std::string> dropped;
+    std::vector<const Value*> cols;
+    std::vector<std::string> names;
+    flatten_frames(given, given_names, rows, "", 0, &cols, &names);
     for (size_t k = 0; k < cols.size(); ++k) {
         const Value* c = cols[k];
-        const std::string nm = k < names.size() && !names[k].empty() ? names[k] : "V" + std::to_string(k + 1);
+        const std::string& nm = names[k];
         if (is_rle(c)) c = expand_rle(c, &own);
+        // A matrix column (scale(x), cbind(a, b)) is one column per matrix
+        // column, named as as.data.frame() does: z.1, z.2, or z.a, z.b.
+        int64_t nr = 0, nc = 0;
+        if (c && c->is_atomic() && dims2(c->attr("dim"), &nr, &nc) && nr == rows && nc > 0 &&
+            nc <= kMaxMatrixCols && c->length() == nr * nc) {
+            std::vector<std::string> rn, cn;
+            dimnames(c->attr("dimnames"), &rn, &cn);
+            arrow::ArrayVector parts;
+            for (int64_t m = 0; m < nc; ++m) {
+                auto a = to_array(c, m * nr, nr);
+                if (!a.ok()) break;
+                parts.push_back(*a);
+            }
+            if ((int64_t)parts.size() == nc) {
+                for (int64_t m = 0; m < nc; ++m) {
+                    const bool named = (int64_t)cn.size() == nc && !cn[(size_t)m].empty();
+                    fields.push_back(arrow::field(
+                        named ? nm + "." + cn[(size_t)m] : nc == 1 ? nm : nm + "." + std::to_string(m + 1),
+                        parts[(size_t)m]->type()));
+                    arrays.push_back(parts[(size_t)m]);
+                }
+                continue;
+            }
+        }
         if (!c || is_matrix(c) || is_data_frame(c) || is_dframe(c) || c->type == rser::S4SXP ||
             (!c->is_atomic() && c->type != rser::VECSXP) || c->length() != rows) {
             dropped.push_back(nm);
@@ -656,6 +702,10 @@ arrow::Result<std::shared_ptr<arrow::Table>> build(const State& st, const Tab& t
         }
         case Tab::Vector: {
             std::vector<std::string> names = str_vec(v->attr("names"));
+            // table(x) and other one-dimensional arrays keep theirs in dimnames.
+            if (const Value* dn = v->attr("dimnames");
+                names.empty() && dn && dn->type == rser::VECSXP && dn->items.size() == 1)
+                names = str_vec(dn->items[0]);
             std::vector<const Value*> cols{v};
             const std::string col = !t.object.empty() && t.label == t.object ? t.object : "value";
             ARROW_ASSIGN_OR_RAISE(out, frame_table(cols, {col}, v->length(), names, &note));

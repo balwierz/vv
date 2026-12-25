@@ -86,6 +86,15 @@ dsp <- pack(forceSymmetric(as(full, "unpackedMatrix"), "U"))
 dtp <- pack(triu(as(full, "unpackedMatrix")))
 save(dsC_U, dsC_L, dsR, dsT, dtC, dtT, dsy, dsp, dtp, file = "tiny.triangles.RData")
 
+# Matrix and data-frame columns, and one-dimensional tables.
+fr <- data.frame(g = c("a", "b", "c"))
+fr$z <- cbind(p = 1:3, q = 4:6)
+fr$s <- scale(c(1, 2, 3))
+fr$m <- matrix(c(1.5, 2, 3, 4, 5, 6), 3)
+fr$n <- data.frame(b = 7:9, c = c("x", "y", "z"))
+saveRDS(list(frame = fr, counts = table(c("x", "y", "x")), means = tapply(c(1, 2, 3), c("u", "v", "u"), mean)),
+        "tiny.columns.rds", version = 2)
+
 counts <- sparseMatrix(i = c(1, 2, 2, 4, 5, 6, 3), j = c(1, 1, 2, 3, 3, 4, 5), x = c(3, 1, 7, 2, 5, 4, 6),
                        dims = c(6, 5), dimnames = list(paste0("gene", 1:6), paste0("cell", 1:5)))
 so <- CreateSeuratObject(counts = counts, project = "toy")

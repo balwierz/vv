@@ -72,6 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - xlsx: number formats of conditional formatting no longer turn numbers into
   dates. ODS: a cell keeps its line breaks and repeated spaces, and a comment
   is not part of its text.
+- R: matrix and data-frame columns of a data frame are shown as `z.1`, `z.2` or
+  `z.name`, as R prints them; `table()` and `tapply()` results show their labels.
 - `--contigs` finds BAM, CRAM, SAM, VCF and BCF by content, whatever the name.
 
 ## [1.40.0] - 2026-12-24
