@@ -48,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   from itself), and vvg's export and copied command and the terminal viewer's
   `:w` and `Y` keep each in its place. `--sort 3-3` names a column by position,
   as `--select` does.
+- `--gt-stats` counts a genotype with one missing allele (`./1`) as missing, as
+  bcftools does; its called allele stays in `AC` and `AN`.
 
 ## [1.40.0] - 2026-12-24
 

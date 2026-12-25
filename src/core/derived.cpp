@@ -439,17 +439,18 @@ struct GtInfo { GtClass cls; int an; int ac; };  // an: called alleles, ac: alt
 // present allele is Missing.
 static GtInfo classify_gt(const std::string& gt) {
     GtInfo r{GtClass::Missing, 0, 0};
-    bool all_zero = true, all_same_alt = true;
+    bool all_zero = true, all_same_alt = true, missing = false;
     int first_alt = -1;
     size_t i = 0, n = gt.size();
+    if (n > 0 && (gt[0] == '/' || gt[0] == '|')) i = 1;   // VCF 4.4: the first allele's phasing
     while (i < n) {
         size_t j = i;
         while (j < n && gt[j] != '/' && gt[j] != '|') ++j;
         std::string tok = gt.substr(i, j - i);
         i = (j < n) ? j + 1 : n;
-        if (tok == "." || tok.empty()) continue;      // a missing allele
         int a = 0;
-        try { a = std::stoi(tok); } catch (...) { continue; }
+        const auto num = std::from_chars(tok.data(), tok.data() + tok.size(), a);
+        if (num.ec != std::errc() || num.ptr != tok.data() + tok.size()) { missing = true; continue; }
         ++r.an;
         if (a != 0) all_zero = false;
         if (a > 0) {
@@ -458,7 +459,9 @@ static GtInfo classify_gt(const std::string& gt) {
             else if (a != first_alt) all_same_alt = false;
         }
     }
-    if (r.an == 0)                          r.cls = GtClass::Missing;
+    // One missing allele makes the genotype missing (./1), as in bcftools'
+    // F_MISSING; the allele that was called still counts in AC and AN.
+    if (r.an == 0 || missing)               r.cls = GtClass::Missing;
     else if (all_zero)                      r.cls = GtClass::HomRef;
     else if (r.ac == r.an && all_same_alt)  r.cls = GtClass::HomAlt;
     else                                    r.cls = GtClass::Het;

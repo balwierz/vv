@@ -1390,9 +1390,9 @@ a **fixed** set that answers the usual questions:
 | `n_het` | heterozygous samples (`0/1`, and compound het `1/2`) |
 | `n_hom_ref` | homozygous-reference samples (`0/0`) |
 | `n_hom_alt` | homozygous-alternate samples (`1/1`, `2/2`, …) |
-| `n_missing` | samples with a missing genotype (`./.`) |
-| `AC` | alternate-allele count (non-reference alleles across all samples) |
-| `AN` | allele number (total called alleles; `2 × n_called` for diploid) |
+| `n_missing` | samples with a missing genotype (`./.`), or one with a missing allele (`./1`), as bcftools' `F_MISSING` counts them |
+| `AC` | alternate-allele count (non-reference alleles across all samples, the called one of `./1` too) |
+| `AN` | allele number (total called alleles; `2 × n_called` for diploid without `./1`) |
 | `AF` | alternate-allele frequency, `AC / AN` (null when `AN = 0`) |
 | `call_rate` | `n_called / samples` |
 

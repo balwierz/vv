@@ -6266,6 +6266,15 @@ assert_eq_file_inline "sort_by_position" "$("$VV" --tsv --no-header --sort 3-3:d
 assert_eq_file_inline "sort_by_first_of_name" "$("$VV" --tsv --no-header --sort x:desc "$TMP/dup.csv" | cut -f1 | tr '\n' ' ')" "3 2 1 "
 assert_exit_code "sort_position_out_of_range" 1 "$VV" --tsv --sort 9-9 "$TMP/dup.csv"
 
+# A genotype with one missing allele is missing; its called allele counts.
+{
+    printf '##fileformat=VCFv4.4\n##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">\n'
+    printf '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC\tD\n'
+    printf 'chr1\t20\t.\tA\tG\t.\tPASS\t.\tGT\t./1\t0|1\t/1/1\t0/.\n'
+} > "$TMP/half.vcf"
+assert_eq_file_inline "gt_stats_half_calls" "$("$VV" --tsv --no-header --gt-stats \
+    --select n_called,n_het,n_hom_ref,n_hom_alt,n_missing,AC,AN "$TMP/half.vcf" | tr '\t' ,)" "2,1,0,1,2,4,6"
+
 # Errors: no genotypes present, and a non-variant file.
 assert_exit_code "gt_stats_sites_only_exits_1" 1 "$VV" --gt-stats "$DATA/tiny.vcf"
 assert_exit_code "gt_stats_non_vcf_exits_1"    1 "$VV" --gt-stats "$DATA/tiny.parquet"

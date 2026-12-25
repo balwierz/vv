@@ -809,7 +809,9 @@ how many samples the file holds \(en the alternative, one column per
 sample per FORMAT field, is unusable for a cohort. Each sample's genotype
 is classified from its \fBGT\fR sub-field; diploid, haploid, and
 multi-allelic (a \fB1/2\fR compound heterozygote) calls are all handled,
-and a \fB./.\fR call is missing. The columns are numeric, so
+and a \fB./.\fR call is missing, as is one with a missing allele
+(\fB./1\fR; the called allele still counts in \fBAC\fR and \fBAN\fR).
+The columns are numeric, so
 \fB\-\-filter 'AF > 0.05 and call_rate > 0.9'\fR and \fB\-\-sort AC:desc\fR
 work on them. Streaming, so a cohort VCF larger than memory still
 previews.
