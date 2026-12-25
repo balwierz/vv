@@ -97,6 +97,8 @@ tables that would need horizontal scrolling.
 | PLINK             | `.bim`, `.fam`, `.pvar`, `.psam` (plus `.gz` / `.zst` / `.bz2` / `.xz`). `.bim` and `.fam` have no header row and are named with PLINK 2's columns: `CHROM ID CM POS ALT REF` (allele 1 is `ALT`, as plink2 reads it) and `FID IID PAT MAT SEX PHENO1`; a space-separated `.fam` (PLINK 1) is read too. `.pvar` / `.psam` take their `#CHROM` / `#FID` / `#IID` header line, and without one use the `.bim` / `.fam` order. The genotypes — a PLINK 1 `.bed`, recognised by its magic bytes `6c 1b`, or a PLINK 2 `.pgen` — are binary and refused with the command that exports them: `plink2 --bfile NAME --export vcf bgz --out NAME` (`--pfile` for `.pgen`). A text BED is unaffected. |
 | Sparse matrices   | `.mtx`, `.mtx.gz` — MatrixMarket coordinate files (Cell Ranger / STARsolo `matrix.mtx.gz`, `scipy.io.mmwrite`, R `Matrix::writeMM`). One row per stored entry: `row`, `col`, `value` (no `value` for a `pattern` matrix), indices 0-based like `scipy.io.mmread`. The footer shows the shape and entry count. Only `coordinate` + `general` symmetry is read; symmetric (one triangle stored) and dense `array` files are refused, and an out-of-range index or an entry count that disagrees with the size line is an error. A 10x Genomics / STARsolo matrix directory (`matrix.mtx(.gz)` + `barcodes.tsv(.gz)` + `features.tsv(.gz)` or v2 `genes.tsv`) opens as `matrix`, `features` and `barcodes` tabs; the matrix entries stream with `feature_id`, `feature_name`, `feature_type` and `barcode` appended, so `vv filtered_feature_bc_matrix/ --filter 'feature_name == "CD74"'` works. A shape that fits neither orientation of the sidecars is an error. |
 | Sequence alignments | `.bam`, `.cram`, `.sam`, `.sam.gz`, `.paf` / `.paf.gz`. `--tags` surfaces optional aux tags as typed columns (see [`--tags`](#--tags-list-bam--cram--sam-aux-tags)). |
+| Pairwise alignments | `.psl`, `.pslx` (BLAT, UCSC tools; with or without the `psLayout` header) and `.chain` (UCSC, liftOver), compressed too. A chain file has two tabs: `chains` (the fields as in the file, plus the number of blocks and aligned bases) and `blocks` (each ungapped block at its 0-based half-open position on both forward strands). |
+| Picard / GATK     | `.interval_list` (compressed too): `chrom start end strand name`, 1-based with both ends included. Metrics files of any name, found by their first line (`## htsjdk.samtools.metrics…`): tabs `metrics` and `histogram`. |
 | Variant calls     | `.vcf`, `.vcf.gz`, `.bcf` (with `.csi` / `.tbi` for range queries) |
 | Genome annotation | `.gff`, `.gff3`, `.gtf` (plus `.gz`)                        |
 | Genomic intervals | `.bed`, `.bed.gz`                                           |
@@ -746,10 +748,11 @@ Supported sources:
 * **tabix-indexed text**: `.vcf.gz`, `.bed.gz`, `.gff.gz`, `.tsv.gz`
   (requires a `.tbi`);
 * **unindexed text** — BED and its peak / signal variants, VCF, GFF / GTF,
-  SAM, PAF and mpileup, plain or gzipped: the whole file is read and each
+  SAM, PAF, PSL, chain, Picard interval lists and mpileup, plain or gzipped:
+  the whole file is read and each
   line kept when it overlaps a window by tabix's rules (VCF spans `POS` plus
   the `REF` length or `INFO` `END=`, SAM `POS` plus the `CIGAR`'s reference
-  length, PAF the target span). stderr notes `no tabix index; -r reads the
+  length, PAF, PSL and chain the target span). stderr notes `no tabix index; -r reads the
   whole file`. A CSV / TSV names its coordinate columns only in its header,
   so it still needs a tabix index (or use `--filter`);
 * **BCF**: requires `.csi` / `.tbi` from `bcftools index`;

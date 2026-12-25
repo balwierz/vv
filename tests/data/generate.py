@@ -3256,4 +3256,37 @@ pq.write_table(pa.table({
     "half": pa.array(np.array([0.5, 1.5, float("nan"), 2, 3], dtype=np.float16)),
 }), HERE / "tiny.exact.parquet", version="2.6")
 
+# Picard's interval list and metrics file; a PSL and a chain file with the same
+# two alignments, the second with the query reversed.
+def _text(name, text):
+    with open(HERE / name, "w", newline="\n") as f:
+        f.write(text)
+_text("tiny.interval_list",
+      "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chrX\tLN:500\n"
+      "@PG\tID:1\tPN:BedToIntervalList\tCL:BedToIntervalList -I t.bed\n"
+      "chr1\t101\t200\t+\ttarget_1\nchr1\t301\t400\t-\t007\nchrX\t1\t50\t+\ttarget_3\n")
+_text("tiny.picard_metrics.txt",
+      "## htsjdk.samtools.metrics.StringHeader\n# CollectInsertSizeMetrics --INPUT a.bam --OUTPUT m.txt\n"
+      "## htsjdk.samtools.metrics.StringHeader\n# Started on: Mon Dec 07 10:00:00 CET 2026\n\n"
+      "## METRICS CLASS\tpicard.analysis.InsertSizeMetrics\n"
+      "MEDIAN_INSERT_SIZE\tMEAN_INSERT_SIZE\tSTANDARD_DEVIATION\tREAD_PAIRS\tPAIR_ORIENTATION\tSAMPLE\n"
+      "310\t318.401532\t75.1\t52007\tFR\t\n187\t201\t?\t12\tRF\t\n\n"
+      "## HISTOGRAM\tjava.lang.Integer\ninsert_size\tAll_Reads.fr_count\n"
+      "308\t401\n309\t398\n310\t417\n\n")
+_text("tiny.chain",
+      "##matrix=axtChain 16 91 -114 -31 -123\n"
+      "chain 4900 chr1 1000 + 100 200 chr2 900 + 50 145 1\n40 10 5\n50\n\n"
+      "chain 1200 chrX 500 + 10 60 chr3 300 - 20 80 2\n10 0 10\n20 5 5\n15\n\n")
+import gzip as _gzip
+with open(HERE / "tiny.chain.gz", "wb") as f:
+    f.write(_gzip.compress((HERE / "tiny.chain").read_bytes(), mtime=0))
+_text("tiny.psl",
+      "psLayout version 3\n\n"
+      "match\tmis- \trep. \tN's\tQ gap\tQ gap\tT gap\tT gap\tstrand\tQ        \tQ   \tQ    \tQ  \t"
+      "T        \tT   \tT    \tT  \tblock\tblockSizes \tqStarts\t tStarts\n"
+      "     \tmatch\tmatch\t   \tcount\tbases\tcount\tbases\t      \tname     \tsize\tstart\tend\t"
+      "name     \tsize\tstart\tend\tcount\n" + "-" * 80 + "\n"
+      "90\t0\t0\t0\t1\t5\t1\t10\t+\tchr2\t900\t50\t145\tchr1\t1000\t100\t200\t2\t40,50,\t50,95,\t100,150,\n"
+      "45\t0\t0\t0\t2\t15\t1\t5\t-\tchr3\t300\t220\t280\tchrX\t500\t10\t60\t3\t10,20,15,\t20,40,65,\t10,20,45,\n")
+
 print("done; files in", HERE)

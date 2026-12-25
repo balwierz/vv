@@ -103,6 +103,10 @@ expect=(
   "$f/signal.wig.gz"            application/x-compressed-wiggle
   "$f/hits.m8"                  text/x-blast-tabular
   "$f/hits.m8.gz"               application/x-compressed-blast-tabular
+  "$data/tiny.interval_list"    text/x-interval-list
+  "$data/tiny.psl"              text/x-psl
+  "$data/tiny.chain"            text/x-chain
+  "$data/tiny.chain.gz"         application/x-compressed-chain
   "$data/tiny.gb"               text/x-genbank
   "$f/plasmid.gbff"             text/x-genbank
   "$f/plasmid.gbff.gz"          application/x-compressed-genbank

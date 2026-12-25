@@ -1,0 +1,7 @@
+@HD	VN:1.6	SO:coordinate
+@SQ	SN:chr1	LN:1000
+@SQ	SN:chrX	LN:500
+@PG	ID:1	PN:BedToIntervalList	CL:BedToIntervalList -I t.bed
+chr1	101	200	+	target_1
+chr1	301	400	-	007
+chrX	1	50	+	target_3

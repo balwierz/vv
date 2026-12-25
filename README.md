@@ -39,6 +39,8 @@ More screenshots, one per format: **[docs/formats.md](docs/formats.md)**.
 | GFF / GTF | `.gff` `.gff3` `.gtf` | [screens](docs/formats.md#gff--gtf) |
 | FASTA / FASTQ | `.fa` `.fasta` `.fna` `.faa` `.ffn` `.frn` `.fq` `.fastq` | [screens](docs/formats.md#fasta--fastq) |
 | bigWig / bigBed / 2bit, wiggle | `.bw` `.bigWig` `.bb` `.bigBed` `.2bit` `.wig` | [screens](docs/formats.md#bigwig--bigbed--2bit--wig) |
+| Picard interval lists and metrics | `.interval_list`, metrics files of any name | [screens](docs/formats.md#picard-interval-lists-and-metrics) |
+| UCSC chain (liftOver), PSL | `.chain` `.psl` `.pslx` | [screens](docs/formats.md#chain-and-psl) |
 | samtools mpileup | `.pileup` `.mpileup` `.pile` | [notes](docs/formats.md#mpileup) |
 | BLAST / DIAMOND tabular | `.m8` `.blast6` `.outfmt6` | [notes](docs/formats.md#blast--diamond-tabular) |
 | PLINK, BEDPE, pairs, GCT, MAF | `.bim` `.fam` `.pvar` `.psam` `.bedpe` `.pairs` `.gct` `.maf` | [notes](docs/formats.md#plink-and-tsv-layouts) |

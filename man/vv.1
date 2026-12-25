@@ -214,6 +214,22 @@ for chromosome-scale references; use \fBtwoBitToFa\fR for that.
 .IP \(bu 2
 \fB.paf\fR, \fB.paf.gz\fR \(en minimap2 pairwise alignments
 .IP \(bu 2
+\fB.psl\fR, \fB.pslx\fR (and \fB.gz\fR) \(en BLAT / UCSC alignments, with or
+without the \fBpsLayout\fR header; \fB\-r\fR selects on the target
+.IP \(bu 2
+\fB.chain\fR (and \fB.gz\fR) \(en UCSC chains (liftOver files): a
+\fBchains\fR tab with the fields as in the file and the number of blocks and
+aligned bases, and a \fBblocks\fR tab with each ungapped block at its
+0-based half-open position on the forward strand of both genomes.
+\fB\-r\fR selects on the target
+.IP \(bu 2
+\fB.interval_list\fR (and \fB.gz\fR) \(en Picard interval lists: chrom, start,
+end (1-based, both included), strand, name after a SAM header
+.IP \(bu 2
+Picard, GATK and fgbio metrics files, whatever their name (found by the
+first line, \fB## htsjdk.samtools.metrics\fR): tabs \fBmetrics\fR and
+\fBhistogram\fR
+.IP \(bu 2
 \fB.bedpe\fR, \fB.pairs\fR, \fB.gct\fR, \fB.maf\fR \(en tab-separated
 layouts with their own headers: BEDPE (no header row; named \fBchrom1\fR
 \fBstart1\fR \fBend1\fR \fBchrom2\fR \fBstart2\fR \fBend2\fR \fBname\fR

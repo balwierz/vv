@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `--describe --tsv` / `--csv` print a row per column with every digit, and
   `--describe --md` a Markdown table. The three printed the aligned table.
 - SQLite views open as tabs after the tables.
+- Picard interval lists (`.interval_list`) and the metrics files of Picard, GATK
+  and fgbio, which are found by their first line whatever their name: tabs
+  `metrics` and `histogram`.
+- UCSC chain files (`.chain`): tabs `chains` and `blocks`, the blocks with their
+  positions on both genomes. PSL alignments (`.psl`, `.pslx`).
 - `Y` in the viewer (copy as a vv command) includes `-d`, `--header` and
   `--text`.
 

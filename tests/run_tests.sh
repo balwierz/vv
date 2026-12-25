@@ -4952,6 +4952,68 @@ PYEOF
     assert_contains "sqlite_view_broken_note" "$("$VV" --list-tabs "$SQV" 2>&1 >/dev/null)" "SQLite view 'broken'"
 fi
 
+# Picard interval lists: 1-based closed, told from SAM by their columns.
+assert_eq_file_inline "interval_list_rows" "$("$VV" --csv "$DATA/tiny.interval_list" | tr '\n' ';')" \
+    "chrom,start,end,strand,name;chr1,101,200,+,target_1;chr1,301,400,-,007;chrX,1,50,+,target_3;"
+for t in chr1:99-100=0 chr1:100-101=1 chr1:200-300=0 chr1:399-400=1 X=1 chr1:150-310=2; do
+    assert_eq_file_inline "interval_list_region_${t%=*}" "$("$VV" --count -r "${t%=*}" "$DATA/tiny.interval_list" 2>/dev/null)" "${t#*=}"
+done
+cp "$DATA/tiny.interval_list" "$TMP/ivl.sam"; cp "$DATA/tiny.interval_list" "$TMP/ivl_no_name"
+for f in ivl.sam ivl_no_name; do
+    assert_eq_file_inline "interval_list_by_content_$f" "$("$VV" --count --filter 'name == "007"' "$TMP/$f")" "1"
+done
+assert_eq_file_inline "interval_list_stdin" "$("$VV" --count - < "$DATA/tiny.interval_list")" "3"
+assert_eq_file_inline "interval_list_contigs" "$("$VV" --contigs --csv --no-header "$DATA/tiny.interval_list" | tr '\n' ';')" "chr1,1000;chrX,500;"
+head -4 "$DATA/tiny.interval_list" > "$TMP/none.interval_list"
+assert_eq_file_inline "interval_list_empty" "$("$VV" --csv "$TMP/none.interval_list")" "chrom,start,end,strand,name"
+printf 'chr1\t1\t2\t+\n' >> "$TMP/none.interval_list"
+assert_exit_code "interval_list_short_row" 1 "$VV" --csv "$TMP/none.interval_list"
+
+# Picard metrics, by content: a tab per table, "?" and empty cells null.
+MET="$DATA/tiny.picard_metrics.txt"
+assert_eq_file_inline "metrics_tabs" "$("$VV" --list-tabs "$MET" | tr '\n' ';')" "metrics;histogram;"
+assert_eq_file_inline "metrics_rows" "$("$VV" --csv --no-header "$MET" | tr '\n' ';')" "310,318.401532,75.1,52007,FR,;187,201,,12,RF,;"
+assert_eq_file_inline "metrics_histogram" "$("$VV" --tab histogram --csv "$MET" | tr '\n' ';')" \
+    "insert_size,All_Reads.fr_count;308,401;309,398;310,417;"
+assert_contains "metrics_typed" "$("$VV" --schema "$MET")" "STANDARD_DEVIATION  double"
+gzip -c "$MET" > "$TMP/a.insert_size_metrics.gz"; cp "$MET" "$TMP/a.insert_size_metrics"
+for f in a.insert_size_metrics a.insert_size_metrics.gz; do
+    assert_eq_file_inline "metrics_any_name_$f" "$("$VV" --count "$TMP/$f")" "2"
+done
+assert_eq_file_inline "metrics_stdin" "$("$VV" --count - < "$MET")" "2"
+assert_eq_file_inline "metrics_text" "$("$VV" --text "$MET" | head -1)" "## htsjdk.samtools.metrics.StringHeader"
+printf '## htsjdk.samtools.metrics.StringHeader\n# X\n' > "$TMP/none_metrics.txt"
+assert_exit_code "metrics_none" 1 "$VV" --count "$TMP/none_metrics.txt"
+
+# Chains: the fields as in the file; blocks on the forward strand, as
+# chainToPslBasic places them.
+CH="$DATA/tiny.chain"
+assert_eq_file_inline "chain_tabs" "$("$VV" --list-tabs "$CH" | tr '\n' ';')" "chains;blocks;"
+assert_eq_file_inline "chain_rows" "$("$VV" --csv "$CH" | tr '\n' ';')" \
+    "score,tName,tSize,tStrand,tStart,tEnd,qName,qSize,qStrand,qStart,qEnd,id,blocks,aligned;4900,chr1,1000,+,100,200,chr2,900,+,50,145,1,2,90;1200,chrX,500,+,10,60,chr3,300,-,20,80,2,3,45;"
+assert_eq_file_inline "chain_blocks" "$("$VV" --tab blocks --csv --no-header "$CH" | tr '\n' ';')" \
+    "chr1,100,140,chr2,50,90,+,40,1,1;chr1,150,200,chr2,95,145,+,50,1,2;chrX,10,20,chr3,270,280,-,10,2,1;chrX,20,40,chr3,240,260,-,20,2,2;chrX,45,60,chr3,220,235,-,15,2,3;"
+assert_eq_file_inline "chain_gz" "$("$VV" --count "$CH.gz")" "2"
+assert_eq_file_inline "chain_stdin" "$("$VV" --count - < "$CH")" "2"
+assert_eq_file_inline "chain_region" "$("$VV" --count -r chr1:140-150 "$CH"; "$VV" --tab blocks --count -r chr1:140-150 "$CH"; "$VV" --tab blocks --count -r X:19-21 "$CH" 2>/dev/null)" "$(printf '1\n0\n2')"
+head -3 "$CH" > "$TMP/cut.chain"
+assert_exit_code "chain_truncated" 1 "$VV" --count "$TMP/cut.chain"
+printf 'chain 1 a 10 + 0 5 b 10 + 0 5 1\n6\n' > "$TMP/long.chain"
+assert_contains "chain_past_end" "$("$VV" --count "$TMP/long.chain" 2>&1)" "line 2: the blocks go past the end of the chain at line 1"
+# PSL: with its header, without, with a bin column, as pslx.
+PSL="$DATA/tiny.psl"
+tail -2 "$PSL" > "$TMP/bare.psl"
+sed 's/^/585	/' "$TMP/bare.psl" > "$TMP/bin.psl"
+sed 's/$/	ac,gt,	ac,gt,/' "$TMP/bare.psl" > "$TMP/seq.pslx"
+for f in "$PSL" "$TMP/bare.psl" "$TMP/bin.psl" "$TMP/seq.pslx"; do
+    assert_eq_file_inline "psl_$(basename "$f")" "$("$VV" --csv --no-header --select tName,tStart,qStart,strand,qStarts "$f" | tr '\n' ';')" \
+        'chr1,100,50,+,"50,95,";chrX,10,220,-,"20,40,65,";'
+    assert_eq_file_inline "psl_region_$(basename "$f")" "$("$VV" --count -r chrX:59-70 "$f" 2>/dev/null)" "1"
+done
+assert_eq_file_inline "psl_stdin" "$("$VV" --count - < "$PSL")" "2"
+cp "$PSL" "$TMP/psl_out.txt"
+assert_eq_file_inline "psl_by_content" "$("$VV" --count "$TMP/psl_out.txt")" "2"
+
 # SQLite identifier quoting: a table named a"b (embedded double quote) must be
 # read, not produce the malformed/injectable SQL `"a"b"`. Exercises the PRAGMA,
 # the SELECT * and the lazy COUNT(*) — all of which quote the table name.

@@ -13,6 +13,8 @@ build prints. Flags and options are covered in the [manual](USAGE.md).
 [FASTA / FASTQ](#fasta--fastq) ·
 [bigWig / bigBed / 2bit / WIG](#bigwig--bigbed--2bit--wig) ·
 [mpileup](#mpileup) ·
+[Picard interval lists and metrics](#picard-interval-lists-and-metrics) ·
+[chain and PSL](#chain-and-psl) ·
 [BLAST / DIAMOND tabular](#blast--diamond-tabular) ·
 [PLINK and TSV layouts](#plink-and-tsv-layouts)<br>
 **Single cell and matrices** —
@@ -139,6 +141,42 @@ multi-sample file gets `depth_i` / `bases_i` / `quals_i` per sample. `vv
 x.bam --pileup -f ref.fa` produces the same rows from a BAM / CRAM.
 
 Try: `vv sample.mpileup.gz -r chr1:1000-2000` · `vv reads.bam --pileup -f ref.fa -r chr17:43045000-43045100`.
+
+## Picard interval lists and metrics
+
+`.interval_list` — a SAM header, then `chrom start end strand name`, 1-based
+with both ends included. `-r` and `--contigs` work; a list named `.sam` or
+without an extension is told from a SAM file by its five columns.
+
+Metrics files of Picard, GATK and fgbio (`CollectInsertSizeMetrics`,
+`MarkDuplicates`, `CollectHsMetrics`, …) are found by their first line, so the
+name does not matter: `dup_metrics.txt`, `sample.alignment_summary_metrics`.
+The `METRICS CLASS` table is one tab, the `HISTOGRAM` another; Picard's `?`
+(not a finite number) is an empty cell. `--text` shows the file as it is.
+
+![vv: insert size metrics and their histogram](img/vv/picard-metrics.svg)
+
+Try: `vv dup_metrics.txt` · `vv --tab histogram --tsv insert_size_metrics.txt` ·
+`vv -r chr17 targets.interval_list`.
+
+## chain and PSL
+
+`.chain` (UCSC, the files liftOver takes) — tab `chains` has a row per chain:
+the header line's fields as in the file, then the number of `blocks` and of
+`aligned` bases. Tab `blocks` has a row per ungapped block with its place on
+both genomes, 0-based half-open and on the forward strand also where the query
+is reversed.
+
+`.psl` `.pslx` (BLAT, UCSC tools) — one row per alignment, with or without the
+`psLayout` header; the `bin` column of a UCSC table dump and the sequences of a
+`.pslx` are kept.
+
+`-r` selects on the target (`tName`) in both.
+
+![vv: the blocks of a chain file](img/vv/chain.svg)
+
+Try: `vv hg38ToHg19.over.chain.gz` ·
+`vv --tab blocks -r chr17:43044295-43125483 hg38ToHg19.over.chain.gz`.
 
 ## BLAST / DIAMOND tabular
 

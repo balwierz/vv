@@ -557,4 +557,34 @@ with open(os.path.join(out, "signal.wig"), "w") as f:
     for k in range(60):
         f.write("%.2f\n" % max(0.0, 2 + 6 * __import__("math").sin(k / 6) + R.gauss(0, 0.7)))
 
+# ── Picard metrics and a liftOver chain ─────────────────────────────────────
+with open(os.path.join(out, "insert_size_metrics.txt"), "w") as f:
+    f.write("## htsjdk.samtools.metrics.StringHeader\n"
+            "# CollectInsertSizeMetrics --INPUT reads.bam --OUTPUT insert_size_metrics.txt --Histogram_FILE h.pdf\n"
+            "## htsjdk.samtools.metrics.StringHeader\n# Started on: Mon Dec 07 10:12:44 CET 2026\n\n"
+            "## METRICS CLASS\tpicard.analysis.InsertSizeMetrics\n"
+            "MEDIAN_INSERT_SIZE\tMODE_INSERT_SIZE\tMEAN_INSERT_SIZE\tSTANDARD_DEVIATION\tREAD_PAIRS\tPAIR_ORIENTATION\n"
+            "362\t349\t367.411853\t88.204417\t41209377\tFR\n"
+            "214\t187\t231.904412\t102.337801\t18442\tRF\n\n"
+            "## HISTOGRAM\tjava.lang.Integer\ninsert_size\tAll_Reads.fr_count\tAll_Reads.rf_count\n")
+    for k in range(100, 800):
+        peak = __import__("math").exp(-((k - 362) / 125) ** 2)
+        f.write("%d\t%d\t%d\n" % (k, 186000 * peak + R.randint(0, 900), 80 * peak + R.randint(0, 9)))
+with open(os.path.join(out, "hg38ToHg19.over.chain"), "w") as f:
+    for cid, (tn, tsize, ts, qn, qsize, qs, strand) in enumerate([
+            ("chr17", 83257441, 60000, "chr17", 81195210, 10000, "+"),
+            ("chr17", 83257441, 43000000, "chr17_ctg5_hap1", 1680828, 200000, "-")], 1):
+        blocks = [(R.randint(20, 90000), R.choice([0, 0, 1, 4, 37]), R.choice([0, 1, 2, 12, 310])) for _ in range(40)]
+        size = R.randint(500, 9000)
+        t, q = (sum(b[0] + b[j] for b in blocks) + size for j in (1, 2))
+        q = min(q, qsize - qs) if q > qsize - qs else q
+        if q != sum(b[0] + b[2] for b in blocks) + size:
+            blocks = [(b[0] // 4, b[1], b[2]) for b in blocks]
+            t, q = (sum(b[0] + b[j] for b in blocks) + size for j in (1, 2))
+        f.write("chain %d %s %d + %d %d %s %d %s %d %d %d\n"
+                % (t * 94, tn, tsize, ts, ts + t, qn, qsize, strand, qs, qs + q, cid))
+        for b in blocks:
+            f.write("%d\t%d\t%d\n" % b)
+        f.write("%d\n\n" % size)
+
 print(out)

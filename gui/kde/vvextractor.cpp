@@ -62,6 +62,12 @@ public:
             QStringLiteral("application/x-compressed-wiggle"),
             QStringLiteral("text/x-blast-tabular"),
             QStringLiteral("application/x-compressed-blast-tabular"),
+            QStringLiteral("text/x-chain"),
+            QStringLiteral("application/x-compressed-chain"),
+            QStringLiteral("text/x-psl"),
+            QStringLiteral("application/x-compressed-psl"),
+            QStringLiteral("text/x-interval-list"),
+            QStringLiteral("application/x-compressed-interval-list"),
             QStringLiteral("application/x-pod5"),
             // Read whole at open; vv_within_plugin_budget() caps their size.
             // Not the compressed GenBank / EMBL types (the cap is on the

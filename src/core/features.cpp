@@ -78,6 +78,7 @@ FileFeatures file_features(const std::string& path) {
     const bool bcf  = fends_ci(path, ".bcf");
     const bool vcf  = ext({".vcf"});
     const bool paf  = ext({".paf"});
+    const bool ivl  = ext({".interval_list", ".psl", ".pslx"});
     const bool gff  = ext({".gff", ".gff3", ".gtf"});
     const bool bed  = ext({".bed", ".narrowPeak", ".broadPeak", ".gappedPeak", ".bedGraph", ".bg",
                            ".tagAlign"}) && !(fends_ci(det, ".bed") && is_plink_bed(path));
@@ -98,7 +99,7 @@ FileFeatures file_features(const std::string& path) {
             f.region = FileFeatures::Region::NeedsIndex;
             f.region_hint = "a region needs an index: bcftools index " + quoted;
         }
-    } else if (vcf || gff || bed || sam || paf || pile) {
+    } else if (vcf || gff || bed || sam || paf || pile || ivl) {
         // Without a tabix index the reader scans the whole file for the
         // region (region.cpp RegionScanStream).
         f.region = FileFeatures::Region::Ready;
@@ -114,7 +115,7 @@ FileFeatures file_features(const std::string& path) {
             f.region = FileFeatures::Region::NeedsIndex;
             f.region_hint = "a region needs an index: samtools faidx " + quoted;
         }
-    } else if (ext({".bb", ".bigBed", ".bw", ".bigWig", ".2bit"}, false) || ext({".wig"}) ||
+    } else if (ext({".bb", ".bigBed", ".bw", ".bigWig", ".2bit"}, false) || ext({".wig", ".chain"}) ||
                ext({".cool", ".mcool", ".scool", ".lociss"}, false) ||
                ext({".gb", ".gbk", ".gbff", ".genbank", ".embl"})) {
         f.region = FileFeatures::Region::Ready;
@@ -164,12 +165,12 @@ LocusColumns locus_columns(const arrow::Schema& schema, const std::string& forma
         return -1;
     };
     l.chrom = find({"Chr", "chrom", "Chrom", "CHROM", "#CHROM", "chr", "Chromosome", "chromosome",
-                    "RNAME", "seqname", "seqid", "contig", "tname", "seqnames"});
+                    "RNAME", "seqname", "seqid", "contig", "tname", "tName", "seqnames"});
     l.start = find({"[Beg", "start", "Start", "chromStart", "POS", "pos", "Position", "position",
-                    "begin", "Begin", "tstart", "txStart"});
-    l.end   = find({"End)", "end", "End", "chromEnd", "stop", "Stop", "chromStop", "tend", "txEnd"});
+                    "begin", "Begin", "tstart", "tStart", "txStart"});
+    l.end   = find({"End)", "end", "End", "chromEnd", "stop", "Stop", "chromStop", "tend", "tEnd", "txEnd"});
     static const char* const kOneBased[] = {"VCF", "BCF", "BAM / CRAM alignments", "SAM alignments (text)",
-                                            "GFF / GFF3 / GTF", "samtools mpileup", "GenBank / EMBL"};
+                                            "GFF / GFF3 / GTF", "samtools mpileup", "GenBank / EMBL", "Picard interval list"};
     for (const char* f : kOneBased) if (format == f) l.one_based = true;
     if (l.end < 0) {
         if (format == "VCF" || format == "BCF") l.length_from = find({"REF"});

@@ -119,22 +119,13 @@ private:
 };
 class RegionScanStream : public arrow::io::InputStream {
 public:
-    enum class Kind { BED, GFF, VCF, SAM, PAF, Mpileup };
+    enum class Kind { BED, GFF, VCF, SAM, PAF, Mpileup, IntervalList, Psl };
 private:
     std::shared_ptr<arrow::io::InputStream> inner_;
     LineReader          lr_;
     Kind                kind_;
     char                delim_;
-    // The windows by contig name: the name asked for, its UCSC / Ensembl
-    // alias, and the whole text where that could be a name. Which contigs the
-    // file has is known only at its end.
-    struct Contig { Spans spans; std::vector<size_t> asked; };
-    std::map<std::string, Contig, std::less<>> contigs_;
-    std::vector<std::string> asked_;     // the names asked for, …
-    std::vector<char>        found_;     // … and whether a line had one
-    std::string              path_;
-    mutable std::string      last_name_;                // the contig of the line before
-    mutable const Contig*    last_ = nullptr;
+    WindowScan          windows_;
     std::string         out_buf_;
     size_t              out_pos_    = 0;
     bool                inner_done_ = false;
@@ -170,15 +161,18 @@ private:
         }
         return longest;
     }
+    // 1 for a PSL line with a bin column in front (a UCSC table dump).
+    static int psl_bin(std::string_view line) { return std::count(line.begin(), line.end(), '\t') == 21; }
     // The line's span; false when its coordinates do not parse.
     bool span(std::string_view line, std::string_view* chrom,
               int64_t* beg, int64_t* end) const {
-        std::string_view f[9];
+        std::string_view f[18];
         int nf = 0;
         size_t start = 0;
         const int want = kind_ == Kind::VCF ? 8 : kind_ == Kind::PAF ? 9
                        : kind_ == Kind::GFF ? 5 : kind_ == Kind::SAM ? 6
-                       : kind_ == Kind::BED ? 3 : 2;
+                       : kind_ == Kind::BED || kind_ == Kind::IntervalList ? 3
+                       : kind_ == Kind::Psl ? 17 + psl_bin(line) : 2;
         while (nf < want) {
             size_t d = line.find(delim_, start);
             f[nf++] = line.substr(start, d == std::string_view::npos ? d : d - start);
@@ -228,6 +222,16 @@ private:
             case Kind::PAF:
                 *chrom = f[5];
                 return to_int(f[7], beg) && to_int(f[8], end);
+            case Kind::IntervalList:
+                *chrom = f[0];
+                if (!to_int(f[1], beg) || !to_int(f[2], end)) return false;
+                *beg -= 1;
+                return true;
+            case Kind::Psl: {                      // tName, tStart, tEnd
+                const int b = want - 17;
+                *chrom = f[13 + b];
+                return to_int(f[15 + b], beg) && to_int(f[16 + b], end);
+            }
             case Kind::Mpileup:
                 *chrom = f[0];
                 if (!to_int(f[1], beg)) return false;
@@ -245,20 +249,7 @@ private:
             return !(kind_ == Kind::SAM && line.find(delim_) != std::string_view::npos &&
                      chrom == "*");
         }
-        if (chrom != last_name_) {
-            last_name_ = std::string(chrom);
-            const auto it = contigs_.find(chrom);
-            last_ = it == contigs_.end() ? nullptr : &it->second;
-            if (last_)
-                for (size_t k : last_->asked) found_[k] = 1;
-        }
-        return last_ && last_->spans.overlaps(beg, end);
-    }
-    void note_absent() {
-        std::vector<std::string> names;
-        for (size_t k = 0; k < asked_.size(); ++k)
-            if (!found_[k]) names.push_back(asked_[k]);
-        note_absent_contigs(names, path_);
+        return windows_.overlaps(chrom, beg, end);
     }
     bool refill() {
         out_buf_.clear(); out_pos_ = 0;
@@ -267,7 +258,7 @@ private:
             bool ok = lr_.read_line(&line);
             const bool any = ok || !line.empty();
             const bool kept = any && keep(line);
-            if (!ok) { inner_done_ = true; note_absent(); }
+            if (!ok) { inner_done_ = true; windows_.finish(); }
             if (!any) return false;
             if (kept) { out_buf_ = line; out_buf_ += '\n'; }
             else if (inner_done_) return false;
@@ -278,24 +269,7 @@ private:
 public:
     RegionScanStream(std::shared_ptr<arrow::io::InputStream> inner, Kind kind, char delim,
                      const std::vector<Region>& windows, std::string path)
-        : inner_(inner), lr_(inner), kind_(kind), delim_(delim), path_(std::move(path)) {
-        std::unordered_map<std::string, size_t> at;
-        for (const Region& w : windows) {
-            const auto [it, fresh] = at.try_emplace(w.chrom, asked_.size());
-            if (fresh) asked_.push_back(w.chrom);
-            auto add = [&](const std::string& name, int64_t start, int64_t end) {
-                if (name.empty()) return;
-                Contig& c = contigs_[name];
-                c.spans.add(start, end);
-                if (c.asked.empty() || c.asked.back() != it->second) c.asked.push_back(it->second);
-            };
-            add(w.chrom, w.start, w.end);
-            add(chrom_alias(w.chrom), w.start, w.end);
-            add(w.whole, INT64_MIN, INT64_MAX);
-        }
-        found_.assign(asked_.size(), 0);
-        for (auto& [name, c] : contigs_) c.spans.seal();
-    }
+        : inner_(inner), lr_(inner), kind_(kind), delim_(delim), windows_(windows, std::move(path)) {}
 
     arrow::Status Close() override { return inner_->Close(); }
     bool closed() const override { return inner_->closed(); }
@@ -2476,6 +2450,17 @@ private:
         }
     }
 
+    // chrom, start, end, strand and name: a line of an interval list (a SAM
+    // record has eleven fields or more).
+    static bool is_interval_line(const std::string& line) {
+        std::vector<std::string> f;
+        split_delimited_line(line, '\t', &f);
+        auto digits = [](const std::string& s) {
+            return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos;
+        };
+        return f.size() == 5 && digits(f[1]) && digits(f[2]) && (f[3] == "+" || f[3] == "-");
+    }
+
     // A record of this format (`names` columns for a VCF), or "" for one whose
     // columns only its records or header give.
     std::string sample_record(size_t names) const {
@@ -2483,6 +2468,8 @@ private:
             case DelimKind::BED: return "chr1\t0\t1\n";
             case DelimKind::GFF: return ".\t.\t.\t1\t1\t.\t.\t.\t.\n";
             case DelimKind::SAM: return "r\t0\t*\t0\t0\t*\t*\t0\t0\t*\t*\n";
+            case DelimKind::IntervalList: return ".\t1\t1\t+\t.\n";
+            case DelimKind::Psl: return "0\t0\t0\t0\t0\t0\t0\t0\t+\tq\t1\t0\t0\tt\t1\t0\t0\t0\t,\t,\t,\n";
             case DelimKind::PAF: {
                 std::string s = "q\t1\t0\t1\t+\tt\t1\t0\t1\t1\t1\t0";
                 for (size_t t = 0; t < paf_tags_.size(); ++t) s += '\t';
@@ -2559,8 +2546,16 @@ private:
                 put_back.clear();
                 break;
             }
+            case DelimKind::IntervalList:
             case DelimKind::SAM: {
                 self->preamble_lines_ = strip_prefix_preamble(input, '@', &put_back);
+                // An interval list has a SAM header too, and five columns.
+                if (kind == DelimKind::SAM && is_interval_line(first_line_of(put_back)))
+                    self->kind_ = kind = DelimKind::IntervalList;
+                if (kind == DelimKind::IntervalList) {
+                    col_names = {"chrom", "start", "end", "strand", "name"};
+                    break;
+                }
                 col_names = {"QNAME","FLAG","RNAME","POS","MAPQ",
                              "CIGAR","RNEXT","PNEXT","TLEN","SEQ","QUAL"};
                 const std::string first = first_line_of(put_back);
@@ -2588,6 +2583,19 @@ private:
                         std::make_shared<PrependInputStream>(std::move(put_back), input));
                 input = std::make_shared<CollapseWhitespaceStream>(base);
                 put_back.clear();
+                break;
+            }
+            case DelimKind::Psl: {
+                self->preamble_lines_ = strip_psl_preamble(input, &put_back);
+                col_names = {"matches", "misMatches", "repMatches", "nCount", "qNumInsert", "qBaseInsert",
+                             "tNumInsert", "tBaseInsert", "strand", "qName", "qSize", "qStart", "qEnd",
+                             "tName", "tSize", "tStart", "tEnd", "blockCount", "blockSizes", "qStarts", "tStarts"};
+                // A pslx has the sequences of the blocks, a UCSC table dump a
+                // bin in front.
+                const std::string first = first_line_of(put_back);
+                const auto tabs = std::count(first.begin(), first.end(), '\t');
+                if (tabs == 21) col_names.insert(col_names.begin(), "bin");
+                if (tabs == 22) { col_names.push_back("qSeq"); col_names.push_back("tSeq"); }
                 break;
             }
             case DelimKind::PAF: {
@@ -2632,6 +2640,8 @@ private:
             input = std::make_shared<PrependInputStream>(std::move(put_back), input);
         if (kind == DelimKind::BED || kind == DelimKind::Mpileup)
             input = self->guard_fields(std::move(input), is_gz, -1, false, '#', first_data);
+        else if (kind == DelimKind::IntervalList || kind == DelimKind::Psl)
+            input = self->guard_fields(std::move(input), is_gz, (int)col_names.size(), false, 0, first_data);
         else if (kind == DelimKind::VCF && !fields_checked)
             input = self->guard_fields(std::move(input), is_gz, (int)col_names.size(),
                                        self->cut_fields_ > 0, 0, first_data);
@@ -2651,6 +2661,8 @@ private:
                 case DelimKind::SAM:     scan = RegionScanStream::Kind::SAM; break;
                 case DelimKind::PAF:     scan = RegionScanStream::Kind::PAF; break;
                 case DelimKind::Mpileup: scan = RegionScanStream::Kind::Mpileup; break;
+                case DelimKind::IntervalList: scan = RegionScanStream::Kind::IntervalList; break;
+                case DelimKind::Psl:     scan = RegionScanStream::Kind::Psl; break;
                 default: break;
             }
             if (!scan)
@@ -2773,6 +2785,9 @@ private:
         if (kind == DelimKind::BED) pin_text({"f0"});                    // chrom
         if (kind == DelimKind::SAM) pin_text({"QNAME", "RNAME", "CIGAR", "RNEXT", "SEQ", "QUAL"});
         if (kind == DelimKind::PAF) pin_text({"qname", "strand", "tname"});
+        if (kind == DelimKind::IntervalList) pin_text({"chrom", "strand", "name"});
+        if (kind == DelimKind::Psl)
+            pin_text({"strand", "qName", "tName", "blockSizes", "qStarts", "tStarts", "qSeq", "tSeq"});
         if (kind == DelimKind::Mpileup) {
             // chrom, ref, then bases / quals of each sample: f4 f5, f7 f8, ...
             pin_text({"f0", "f2"});
@@ -3158,6 +3173,8 @@ private:
             case DelimKind::GFF: return "Format: GFF3/GTF";
             case DelimKind::SAM: return "Format: SAM";
             case DelimKind::PAF: return "Format: PAF";
+            case DelimKind::IntervalList: return "Format: interval list (Picard)  |  start / end 1-based, both included";
+            case DelimKind::Psl: return "Format: PSL  |  start / end 0-based half-open";
             case DelimKind::Mtx:
                 return "Format: MatrixMarket coordinate " + mtx_field_ +
                        "  |  shape: " + std::to_string(mtx_rows_) + " \xc3\x97 " +
@@ -3218,7 +3235,8 @@ private:
                 add("Malformed rows", std::to_string(n) + (on_bad_row_ == "null" ? " padded / cut" : " skipped") +
                                       (first > 0 ? " (first: line " + std::to_string(first) + ")" : ""));
         d.push_back(std::move(text));
-        if (kind_ == DelimKind::VCF || kind_ == DelimKind::SAM) header_details(path_, d);
+        if (kind_ == DelimKind::VCF || kind_ == DelimKind::SAM || kind_ == DelimKind::IntervalList)
+            header_details(path_, d);
     }
 
     // BED track/browser lines are shown above the table; all other format
@@ -3232,6 +3250,7 @@ private:
     }
     std::vector<std::string> source_header() const override {
         switch (kind_) {
+            case DelimKind::IntervalList:
             case DelimKind::SAM: return lineage_header_lines('@', preamble_lines_);
             case DelimKind::VCF: return lineage_header_lines('V', preamble_lines_);
             case DelimKind::GFF: return lineage_header_lines('G', preamble_lines_);
@@ -3243,6 +3262,7 @@ private:
     std::string format_cell(int col_idx, std::string val) const override {
         switch (kind_) {
             case DelimKind::BED:
+            case DelimKind::IntervalList:
                 if (col_idx == 1 || col_idx == 2) return digits_with_sep(val);
                 break;
             case DelimKind::VCF:

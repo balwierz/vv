@@ -130,6 +130,8 @@ MAXL=12 cli genbank 118 --tab features --select type,start,end,strand,gene,produ
 MAXL=13 cli msa     118 --select name,length,gaps,identity,sequence homeodomain.sto
 MAXL=11 cli pod5    110 --tab reads --select read_id,channel,num_samples,end_reason,median_before -n 6 run.pod5
 MAXL=11 cli blast   118 -n 6 hits.m8
+cli picard-metrics  118 -n 5 insert_size_metrics.txt
+MAXL=11 cli chain   118 --tab blocks -r chr17:43000000-44000000 -n 6 hg38ToHg19.over.chain
 cli zarr            130 --info pbmc.zarr
 MAXL=11 cli duckdb  118 -n 6 lab.duckdb          # needs a vv linked with libduckdb
 

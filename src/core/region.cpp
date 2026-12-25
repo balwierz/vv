@@ -94,6 +94,27 @@ std::vector<std::string> strip_prefix_preamble(
     return preamble;
 }
 
+// PSL: the header psl tools write ("psLayout version 3", two lines of column
+// titles, a line of dashes) and any "#", track or browser lines.
+std::vector<std::string> strip_psl_preamble(const std::shared_ptr<arrow::io::InputStream>& input,
+                                            std::string* put_back) {
+    std::vector<std::string> preamble;
+    LineReader lr(input);
+    bool titles = false;
+    for (std::string line;;) {
+        const bool ok = lr.read_line(&line);
+        if (!ok && line.empty()) break;
+        if (line.rfind("psLayout", 0) == 0) titles = true;
+        const bool data = !titles && !line.empty() && line[0] != '#' && line.rfind("track", 0) != 0 &&
+                          line.rfind("browser", 0) != 0;
+        if (data) { *put_back = line + "\n" + lr.leftover(); break; }
+        if (line.rfind("-----", 0) == 0) titles = false;
+        preamble.push_back(line);
+        if (!ok) break;
+    }
+    return preamble;
+}
+
 // GCT (GenePattern): "#1.2" / "#1.3", a dimensions line (rows, columns[,
 // row-metadata columns, column-metadata rows]), the header, then — in 1.3 —
 // one row per column-metadata field before the data. The version, dimensions
@@ -512,6 +533,43 @@ std::vector<FileWindow> file_windows(const std::vector<Region>& asked, const Con
         }
     }
     return out;
+}
+
+WindowScan::WindowScan(const std::vector<Region>& windows, std::string path) : path_(std::move(path)) {
+    std::unordered_map<std::string, size_t> at;
+    for (const Region& w : windows) {
+        const auto [it, fresh] = at.try_emplace(w.chrom, asked_.size());
+        if (fresh) asked_.push_back(w.chrom);
+        auto add = [&](const std::string& name, int64_t start, int64_t end) {
+            if (name.empty()) return;
+            Contig& c = contigs_[name];
+            c.spans.add(start, end);
+            if (c.asked.empty() || c.asked.back() != it->second) c.asked.push_back(it->second);
+        };
+        add(w.chrom, w.start, w.end);
+        add(chrom_alias(w.chrom), w.start, w.end);
+        add(w.whole, INT64_MIN, INT64_MAX);
+    }
+    found_.assign(asked_.size(), 0);
+    for (auto& [name, c] : contigs_) c.spans.seal();
+}
+
+bool WindowScan::overlaps(std::string_view chrom, int64_t beg, int64_t end) {
+    if (chrom != last_name_) {
+        last_name_ = std::string(chrom);
+        const auto it = contigs_.find(chrom);
+        last_ = it == contigs_.end() ? nullptr : &it->second;
+        if (last_)
+            for (size_t k : last_->asked) found_[k] = 1;
+    }
+    return last_ && last_->spans.overlaps(beg, end);
+}
+
+void WindowScan::finish() {
+    std::vector<std::string> names;
+    for (size_t k = 0; k < asked_.size(); ++k)
+        if (!found_[k]) names.push_back(asked_[k]);
+    note_absent_contigs(names, path_);
 }
 
 // True when htslib finds a tabix / CSI index for `path`. Loading it with

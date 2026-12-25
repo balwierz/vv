@@ -801,6 +801,8 @@ public:
 std::vector<std::string> strip_bed_preamble(
     const std::shared_ptr<arrow::io::InputStream>& input, std::string* put_back);
 
+std::vector<std::string> strip_psl_preamble(const std::shared_ptr<arrow::io::InputStream>& input,
+                                            std::string* put_back);
 std::vector<std::string> strip_prefix_preamble(
     const std::shared_ptr<arrow::io::InputStream>& input,
     char prefix_char, std::string* put_back);
@@ -872,6 +874,27 @@ public:
         const auto it = std::partition_point(v_.begin(), v_.end(), [&](const auto& w) { return w.second <= beg; });
         return it != v_.end() && it->first < end;
     }
+};
+
+// The asked windows against the contig names a forward read meets, line by
+// line: each window under the name asked for, its UCSC / Ensembl alias, and
+// its whole text where that could be a name. Which contigs the file has is
+// known only at its end: finish() notes the ones never met.
+class WindowScan {
+    struct Contig { Spans spans; std::vector<size_t> asked; };
+    std::map<std::string, Contig, std::less<>> contigs_;
+    std::vector<std::string> asked_;     // the names asked for, …
+    std::vector<char>        found_;     // … and whether a line had one
+    std::string              path_;
+    std::string              last_name_;                // the contig of the line before
+    const Contig*            last_ = nullptr;
+public:
+    WindowScan(const std::vector<Region>& windows, std::string path);
+    WindowScan(const WindowScan&) = delete;
+    WindowScan& operator=(const WindowScan&) = delete;
+    // Whether the 0-based half-open span reaches into a window.
+    bool overlaps(std::string_view chrom, int64_t beg, int64_t end);
+    void finish();
 };
 
 // htslib's text for a window: 1-based inclusive, the name in braces when it
@@ -1070,7 +1093,7 @@ arrow::Result<std::unique_ptr<parquet::arrow::FileWriter>> open_parquet_writer(
 // one), and fixed-size lists as lists.
 arrow::Result<std::shared_ptr<arrow::Table>> parquet_writable(const std::shared_ptr<arrow::Table>& t);
 
-enum class DelimKind { CSV, TSV, BED, VCF, GFF, SAM, PAF, Mpileup, Mtx };
+enum class DelimKind { CSV, TSV, BED, VCF, GFF, SAM, PAF, Mpileup, Mtx, IntervalList, Psl };
 
 // TSV layouts read by DelimKind::TSV with their own header handling.
 enum class TsvDialect { None, Bedpe, Pairs, Gct, Maf, Blast };
@@ -1606,6 +1629,11 @@ std::string msa_kind(const std::string& path);
 // A FASTA file whose first records (those whole in its first 64 KiB, at
 // least two) have one length and gaps ('-'): an alignment, not sequences.
 bool fasta_is_aligned(const std::string& path);
+// UCSC chain files (src/formats/chain.cpp), streamed: tabs `chains` and
+// `blocks`; and Picard / HTSJDK metrics files (src/formats/picard.cpp): tabs
+// `metrics` and `histogram`.
+std::string open_chain_source(const std::string& path, const Config& cfg, std::unique_ptr<TabularSource>* out);
+std::string open_picard_metrics_source(const std::string& path, std::unique_ptr<TabularSource>* out);
 // GenBank / EMBL flat files (src/formats/genbank.cpp): features, records, sequences.
 std::string open_genbank_source(const std::string& path, const Config& cfg,
                                 std::unique_ptr<TabularSource>* out);

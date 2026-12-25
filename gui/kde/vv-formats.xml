@@ -342,6 +342,47 @@
     <glob pattern="*.outfmt6.gz"/>
     <icon name="vv"/>
   </mime-type>
+  <mime-type type="text/x-interval-list">
+    <comment>Picard interval list</comment>
+    <sub-class-of type="text/plain"/>
+    <glob pattern="*.interval_list"/>
+    <icon name="vv"/>
+  </mime-type>
+  <mime-type type="application/x-compressed-interval-list">
+    <comment>Picard interval list (compressed)</comment>
+    <sub-class-of type="application/gzip"/>
+    <glob pattern="*.interval_list.gz"/>
+    <icon name="vv"/>
+  </mime-type>
+  <mime-type type="text/x-psl">
+    <comment>PSL alignments</comment>
+    <sub-class-of type="text/plain"/>
+    <glob pattern="*.psl"/>
+    <glob pattern="*.pslx"/>
+    <magic priority="60">
+      <match type="string" value="psLayout version" offset="0"/>
+    </magic>
+    <icon name="vv"/>
+  </mime-type>
+  <mime-type type="application/x-compressed-psl">
+    <comment>PSL alignments (compressed)</comment>
+    <sub-class-of type="application/gzip"/>
+    <glob pattern="*.psl.gz"/>
+    <glob pattern="*.pslx.gz"/>
+    <icon name="vv"/>
+  </mime-type>
+  <mime-type type="text/x-chain">
+    <comment>UCSC chain alignments</comment>
+    <sub-class-of type="text/plain"/>
+    <glob pattern="*.chain"/>
+    <icon name="vv"/>
+  </mime-type>
+  <mime-type type="application/x-compressed-chain">
+    <comment>UCSC chain alignments (compressed)</comment>
+    <sub-class-of type="application/gzip"/>
+    <glob pattern="*.chain.gz"/>
+    <icon name="vv"/>
+  </mime-type>
   <mime-type type="text/x-genbank">
     <comment>GenBank sequence record</comment>
     <sub-class-of type="text/plain"/>

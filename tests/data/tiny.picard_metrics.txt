@@ -1,0 +1,16 @@
+## htsjdk.samtools.metrics.StringHeader
+# CollectInsertSizeMetrics --INPUT a.bam --OUTPUT m.txt
+## htsjdk.samtools.metrics.StringHeader
+# Started on: Mon Dec 07 10:00:00 CET 2026
+
+## METRICS CLASS	picard.analysis.InsertSizeMetrics
+MEDIAN_INSERT_SIZE	MEAN_INSERT_SIZE	STANDARD_DEVIATION	READ_PAIRS	PAIR_ORIENTATION	SAMPLE
+310	318.401532	75.1	52007	FR	
+187	201	?	12	RF	
+
+## HISTOGRAM	java.lang.Integer
+insert_size	All_Reads.fr_count
+308	401
+309	398
+310	417
+

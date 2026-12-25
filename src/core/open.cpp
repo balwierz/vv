@@ -269,6 +269,14 @@ static std::string sniff_text_format(const std::string& head) {
     if (starts("##gff-version"))     return "gff";
     for (const char* t : {"@HD\t", "@SQ\t", "@RG\t", "@PG\t", "@CO\t"})
         if (starts(t)) return "sam";
+    if (starts("psLayout version")) return "psl";
+    for (const char* t : {"## htsjdk.samtools.metrics", "## net.sf.picard.metrics", "## METRICS CLASS"})
+        if (starts(t)) return "picard_metrics";
+    {   // "chain 4900 chrY …", after the "##matrix=…" lines axtChain writes
+        std::string_view h = head;
+        while (!h.empty() && h[0] == '#') h.remove_prefix(std::min(h.find('\n'), h.size() - 1) + 1);
+        if (h.substr(0, 6) == "chain " && h.size() > 6 && std::isdigit((unsigned char)h[6])) return "chain";
+    }
     // Multiple alignments with a header line of their own.
     if (starts("# STOCKHOLM")) return "stockholm";
     if (starts("CLUSTAL") || starts("MUSCLE (") || starts("PROBCONS")) return "clustal";
@@ -1316,7 +1324,7 @@ std::string open_source_dispatch(const std::string& path, const Config& cfg,
 
 // The extension of the format a file's content shows, for a name that tells
 // nothing: a binary format by its first bytes, a VCF, GFF or SAM by its header
-// line. "" for anything else.
+// line, a PSL, chain or Picard metrics file by its first. "" for anything else.
 static std::string extension_by_content(const std::string& path) {
     auto rf = open_input_file(path);
     if (!rf.ok()) return "";
@@ -1341,7 +1349,9 @@ static std::string extension_by_content(const std::string& path) {
             head.resize((size_t)*got);
         }
         const std::string fmt = sniff_text_format(head);
-        if (fmt == "vcf" || fmt == "gff" || fmt == "sam") ext = "." + fmt + (packed ? ".gz" : "");
+        if (fmt == "vcf" || fmt == "gff" || fmt == "sam" || fmt == "psl" || fmt == "chain" ||
+            fmt == "picard_metrics")
+            ext = "." + fmt + (packed ? ".gz" : "");
     }
     return ext;
 }
@@ -1603,9 +1613,10 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
                     if (!serr.empty()) return serr;
                     return open_source_dispatch(tmp, cfg, out);
                 }
-                if (fmt == "vcf" || fmt == "gff" || fmt == "sam") {
+                if (fmt == "vcf" || fmt == "gff" || fmt == "sam" || fmt == "psl") {
                     const DelimKind k = fmt == "vcf" ? DelimKind::VCF
-                                      : fmt == "gff" ? DelimKind::GFF : DelimKind::SAM;
+                                      : fmt == "gff" ? DelimKind::GFF
+                                      : fmt == "psl" ? DelimKind::Psl : DelimKind::SAM;
                     std::unique_ptr<TabularSource> src;
                     std::string e = open_delimited_stream(
                         std::move(input), path, k, is_gz, cfg.windows, &src, 0, HeaderMode::Auto,
@@ -1627,12 +1638,14 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
                     *out = std::move(src);
                     return "";
                 }
-                if (fmt == "maf") {
+                if (fmt == "maf" || fmt == "chain" || fmt == "picard_metrics") {
                     std::string tmp;
                     int64_t bytes = 0;
-                    std::string serr = spool_stream(input, ".maf", &tmp, &bytes);
+                    std::string serr = spool_stream(input, "." + fmt, &tmp, &bytes);
                     if (!serr.empty()) return serr;
-                    return open_maf_source(tmp, cfg, out);
+                    return fmt == "maf" ? open_maf_source(tmp, cfg, out)
+                         : fmt == "chain" ? open_chain_source(tmp, cfg, out)
+                                          : open_picard_metrics_source(tmp, out);
                 }
                 if (fmt == "stockholm" || fmt == "clustal" || fmt == "nexus" || fmt == "msf") {
                     // The alignment reader reads a file: copy the text to one.
@@ -1912,6 +1925,15 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         dk = DelimKind::GFF;
     } else if (is_sam) {
         dk = DelimKind::SAM;
+    } else if (fends_ci(det, ".interval_list") || fends_ci(det, ".interval_list.gz")) {
+        dk = DelimKind::IntervalList;
+    } else if (fends_ci(det, ".psl") || fends_ci(det, ".psl.gz") ||
+               fends_ci(det, ".pslx") || fends_ci(det, ".pslx.gz")) {
+        dk = DelimKind::Psl;
+    } else if (fends_ci(det, ".chain") || fends_ci(det, ".chain.gz")) {
+        return open_chain_source(path, cfg, out);
+    } else if (strip_compression_suffix(as) == ".picard_metrics") {
+        return open_picard_metrics_source(path, out);
     } else if (fends_ci(det, ".mtx") || fends_ci(det, ".mtx.gz")) {
         if (!cfg.windows.empty())
             return "-r/--region does not apply to a MatrixMarket file";
@@ -1956,8 +1978,13 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         // is binary whatever it is called, and the sniff is what keeps the
         // "vv never dumps binary to your terminal" promise true.
         // A .txt is as often a table; a .log is not, whatever its lines hold.
-        if (as.empty() && !fends_ci(strip_compression_suffix(name), ".log") &&
-            open_tab_table(path, cfg, out)) return "";
+        if (as.empty() && !fends_ci(strip_compression_suffix(name), ".log")) {
+            // Picard's tools write their metrics to .txt files.
+            if (const std::string c = strip_compression_suffix(extension_by_content(path));
+                c == ".picard_metrics" || c == ".chain" || c == ".psl")
+                return dispatch_by_kind(path, cfg, out, c);
+            if (open_tab_table(path, cfg, out)) return "";
+        }
         return open_text(path, cfg, out);
     } else {
         // LociSSD v4 "colblock" (magic "LSB1"); a v3 .lociss is Parquet.
