@@ -383,13 +383,11 @@ assert_eq_file_inline "dialect_alignment_maf_ucsc" "$("$VV" --list-columns "$DL/
     "block score src start size strand srcSize text "
 rm -rf "$DL"
 
-# PLINK. A PLINK 1 .bed (magic 6c 1b) was read as a one-column BED of hex
-# bytes; it and a PLINK 2 .pgen are refused with the plink2 export command.
+# PLINK. A PLINK 2 .pgen is refused with the plink2 export command.
 # The variant / sample tables open with PLINK 2's column names: .bim / .fam
 # have no header row (.fam is space-separated as PLINK 1 writes it), .pvar /
 # .psam take their # header line, and without one use .bim / .fam order.
 PL="$TMP/plink"; mkdir -p "$PL"
-printf '\x6c\x1b\x01\x1b\xff' > "$PL/g.bed"
 printf 'x' > "$PL/g.pgen"
 printf '1\trs1\t0\t100\tA\tG\n1\trs2\t0.5\t200\tC\tT\n' > "$PL/g.bim"
 gzip -c "$PL/g.bim" > "$PL/gz.bim.gz"
@@ -398,10 +396,6 @@ printf '##fileformat=PVARv1.0\n#CHROM\tPOS\tID\tREF\tALT\n1\t100\trs1\tA\tG\n' >
 printf '1\trs1\t100\tG\tA\n1\trs2\t200\tT\tC\n' > "$PL/nohdr.pvar"
 printf '#IID\tSEX\nI1\t1\nI2\t2\n' > "$PL/g.psam"
 printf 'F1\tI1\t0\t0\t1\t-9\n' > "$PL/nohdr.psam"
-assert_exit_code "plink_bed_refused"  1 "$VV" "$PL/g.bed"
-PLB=$("$VV" "$PL/g.bed" 2>&1)
-assert_contains  "plink_bed_says_what" "$PLB" "PLINK 1 .bed genotype file"
-assert_contains  "plink_bed_command"   "$PLB" "plink2 --bfile $PL/g --export vcf bgz --out $PL/g"
 assert_exit_code "plink_pgen_refused" 1 "$VV" "$PL/g.pgen"
 assert_contains  "plink_pgen_command" "$("$VV" "$PL/g.pgen" 2>&1)" "plink2 --pfile $PL/g "
 for c in "g.bim|CHROM ID CM POS ALT REF |2" "gz.bim.gz|CHROM ID CM POS ALT REF |2" \
@@ -5014,6 +5008,54 @@ done
 assert_eq_file_inline "psl_stdin" "$("$VV" --count - < "$PSL")" "2"
 cp "$PSL" "$TMP/psl_out.txt"
 assert_eq_file_inline "psl_by_content" "$("$VV" --count "$TMP/psl_out.txt")" "2"
+
+# PLINK 1 genotypes: the .bed with its .bim and .fam, as plink2 exports them to
+# VCF (allele 1 is ALT, an allele 0 is ".").
+GE="$DATA/tiny.geno.bed"
+assert_eq_file_inline "plink_geno_rows" "$("$VV" --csv --no-header --samples text "$GE" | tr '\n' ';')" \
+    "1,100,rs1,A,G,,.,.,GT,0/0,0/1,1/1,./.,0/0,0/1;1,250,rs2,C,T,,.,.,GT,0/1,0/1,0/0,0/0,1/1,1/1;1,900,rs3,C,.,,.,.,GT,0/0,0/0,0/0,./.,0/0,0/0;2,100,rs4,ACGT,A,,.,.,GT,./.,0/0,0/0,0/1,0/0,1/1;X,70,rs5,G,C,,.,.,GT,1/1,1/1,1/1,0/1,0/0,./.;"
+assert_eq_file_inline "plink_geno_samples" "$("$VV" --list-columns "$GE" | tail -6 | tr '\n' ' ')" "F1_s1 F2_s1 F2_s2 F3_s3 F3_s4 F3_s5 "
+assert_eq_file_inline "plink_geno_long" "$("$VV" --count --samples long --filter 'GT == "1/1" and CHROM == "X"' "$GE")" "3"
+assert_eq_file_inline "plink_geno_stats" "$("$VV" --csv --no-header --gt-stats --select ID,n_het,n_hom_alt,n_missing "$GE" | tr '\n' ';')" \
+    "rs1,2,1,1;rs2,2,2,0;rs3,0,0,1;rs4,1,1,1;rs5,1,3,1;"
+assert_eq_file_inline "plink_geno_region" "$("$VV" --count -r 1:249-900 "$GE"; "$VV" --csv --no-header --select ID -r chr2:102-103 "$GE" 2>/dev/null; "$VV" --count -r 2:104-200 "$GE")" "$(printf '2\nrs4\n0')"
+assert_eq_file_inline "plink_geno_tail" "$("$VV" --csv --no-header --tail 1 --select ID,F1_s1 --samples text "$GE")" "rs5,1/1"
+assert_contains "plink_geno_format" "$("$(dirname "$VV")/features_check" "$GE")" "format PLINK 1 genotypes family=Variants (VCF, BCF, PLINK)"
+PG="$TMP/plinkgeno"; mkdir -p "$PG"
+for f in lone short cut old; do cp "$GE" "$PG/$f.bed"; cp "$DATA/tiny.geno.fam" "$PG/$f.fam"; cp "$DATA/tiny.geno.bim" "$PG/$f.bim"; done
+rm "$PG/lone.bim"
+head -4 "$DATA/tiny.geno.bim" > "$PG/short.bim"
+printf 'x' >> "$PG/cut.bed"
+printf '\x6c\x1b\x00\x00\x00' > "$PG/old.bed"
+for c in "lone|cannot open $PG/lone.bim" "short|holds 5 variants of 6 samples and $PG/short.bim only 4" "cut|whole number of variants" "old|a genotype row per sample"; do
+    assert_exit_code "plink_geno_${c%%|*}_exit" 1 "$VV" --count "$PG/${c%%|*}.bed"
+    assert_contains  "plink_geno_${c%%|*}_says" "$("$VV" --count "$PG/${c%%|*}.bed" 2>&1)" "${c#*|}"
+done
+gzip "$PG/cut.bim"; cp "$GE" "$PG/cut.bed"
+assert_eq_file_inline "plink_geno_bim_gz" "$("$VV" --count --filter 'POS == 100' "$PG/cut.bed")" "2"
+rm -rf "$PG"
+
+# Flow cytometry: two data sets, the second of big-endian integers whose high
+# bits $PnR masks; a doubled delimiter in a keyword's value.
+FC="$DATA/tiny.fcs"
+assert_eq_file_inline "fcs_tabs" "$("$VV" --list-tabs "$FC" | tr '\n' ';')" "events;parameters;keywords;events 2;parameters 2;keywords 2;"
+assert_eq_file_inline "fcs_events" "$("$VV" --csv "$FC" | tr '\n' ';')" "FSC-A,SSC-A,CD3,Time;521.25,12.5,-3.75,0;1033.5,48,812.125,0.25;77,9.5,15234,0.5;"
+assert_eq_file_inline "fcs_integers" "$("$VV" --csv --tab "events 2" "$FC" | tr '\n' ';')" "FS,FS_2;1023,200000;5,1;"
+assert_eq_file_inline "fcs_keyword" "$("$VV" --csv --no-header --tab keywords --filter 'keyword == "$CYT"' --select value "$FC")" "vv/test"
+assert_eq_file_inline "fcs_parameters" "$("$VV" --csv --no-header --tab parameters --select column,name,stain,type,bits "$FC" | tail -2 | tr '\n' ';')" "CD3,FL1-A,CD3,float,32;Time,Time,,float,32;"
+cp "$FC" "$TMP/fcs_no_name"
+assert_eq_file_inline "fcs_by_content" "$("$VV" --count "$TMP/fcs_no_name"; "$VV" --count - < "$FC")" "$(printf '3\n3')"
+python3 - "$FC" "$TMP" <<'PYEOF'
+import sys
+b = open(sys.argv[1], "rb").read()
+n = int(b[34:42])                                # the last byte of the first events
+open(sys.argv[2] + "/cut.fcs", "wb").write(b[:n - 10])
+open(sys.argv[2] + "/hist.fcs", "wb").write(b[:n + 1].replace(b"$MODE/L", b"$MODE/C"))
+PYEOF
+assert_exit_code "fcs_truncated_exit" 1 "$VV" --csv "$TMP/cut.fcs"
+assert_contains  "fcs_truncated_says" "$("$VV" --csv "$TMP/cut.fcs" 2>&1)" "ends after 2 of its 3 events"
+assert_exit_code "fcs_histogram_exit" 1 "$VV" --csv "$TMP/hist.fcs"
+assert_eq_file_inline "fcs_histogram_keywords" "$("$VV" --csv --no-header --tab keywords --filter 'keyword == "$MODE"' "$TMP/hist.fcs")" '$MODE,C'
 
 # An autoSql array column of a bigBed is text, also for the writers.
 if [ -f "$DATA/tiny.array.bb" ]; then

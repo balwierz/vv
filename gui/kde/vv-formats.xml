@@ -383,6 +383,14 @@
     <glob pattern="*.chain.gz"/>
     <icon name="vv"/>
   </mime-type>
+  <mime-type type="application/vnd.isac.fcs">
+    <comment>Flow cytometry data</comment>
+    <glob pattern="*.fcs"/>
+    <magic priority="60">
+      <match type="string" value="FCS" offset="0"/>
+    </magic>
+    <icon name="vv"/>
+  </mime-type>
   <mime-type type="text/x-genbank">
     <comment>GenBank sequence record</comment>
     <sub-class-of type="text/plain"/>

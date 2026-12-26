@@ -80,8 +80,9 @@ FileFeatures file_features(const std::string& path) {
     const bool paf  = ext({".paf"});
     const bool ivl  = ext({".interval_list", ".psl", ".pslx"});
     const bool gff  = ext({".gff", ".gff3", ".gtf"});
+    const bool plink = fends_ci(det, ".bed") && is_plink_bed(path);
     const bool bed  = ext({".bed", ".narrowPeak", ".broadPeak", ".gappedPeak", ".bedGraph", ".bg",
-                           ".tagAlign"}) && !(fends_ci(det, ".bed") && is_plink_bed(path));
+                           ".tagAlign"}) && !plink;
     const bool pile = ext({".pileup", ".mpileup", ".pile"});
     const bool tsv  = ext({".tsv", ".csv"});
     const bool fa   = fastx_ext(path, det, {".fa", ".fasta", ".fna", ".faa", ".ffn", ".frn"});
@@ -99,6 +100,9 @@ FileFeatures file_features(const std::string& path) {
             f.region = FileFeatures::Region::NeedsIndex;
             f.region_hint = "a region needs an index: bcftools index " + quoted;
         }
+    } else if (plink) {
+        f.region = FileFeatures::Region::Ready;
+        f.region_hint = "a region reads the whole .bim";
     } else if (vcf || gff || bed || sam || paf || pile || ivl) {
         // Without a tabix index the reader scans the whole file for the
         // region (region.cpp RegionScanStream).
@@ -125,7 +129,14 @@ FileFeatures file_features(const std::string& path) {
 
     f.pileup = bam || cram;
     f.tags = bam || cram || sam || paf;
-    f.variants = vcf || bcf;
+    f.variants = vcf || bcf || plink;
+    if (plink) {
+        f.has_samples = true;
+        f.format = "PLINK 1 genotypes";
+        f.family = "";
+        for (const FormatInfo& fi : format_table())
+            if (f.format == fi.name) f.family = fi.family;
+    }
     if (bam || cram || sam || vcf || bcf) {
         // Header only, quietly: a header warning belongs to the file's own
         // open, not to this probe.

@@ -107,6 +107,8 @@ static std::string pipe_binary_ext(const std::string& head) {
     if (at(0, "ORC", 3) && sniff_text(head.data(), head.size()) != TextSniffResult::Text)
                                                 return ".orc";
     if (at(0, "LSB1", 4))                       return ".lociss";
+    if (at(0, "FCS", 3) && head.size() >= 10 && head[4] == '.' && at(6, "    ", 4))
+                                                return ".fcs";
     if (at(0, "CRAM", 4) && head.size() > 4 && (uint8_t)head[4] < 9)   // then the version
                                                 return ".cram";
     if (at(0, "SQLite format 3\0", 16))         return ".sqlite";
@@ -1004,19 +1006,17 @@ bool is_plink_bed(const std::string& path) {
     return read_head(path, m, 2, &got) && got == 2 && m[0] == 0x6c && m[1] == 0x1b;
 }
 
-// The refusal for a PLINK genotype file, with the plink2 command that
+// The refusal for a PLINK 2 genotype file, with the plink2 command that
 // exports it to a VCF vv reads and the sidecars that vv reads as they are.
-static std::string plink_genotype_refusal(const std::string& path, bool pgen) {
+static std::string plink_pgen_refusal(const std::string& path) {
     std::filesystem::path p(path);
     std::string stem = (p.parent_path() / p.stem()).generic_string();   // `/`, as given
     if (stem.find_first_of(" '\"$`\\") != std::string::npos) stem = "'" + stem + "'";
     const std::string name = p.stem().string();
-    return std::string("a PLINK ") + (pgen ? "2 .pgen" : "1 .bed") + " genotype file (binary), " +
-           (pgen ? "not a table" : "not a BED interval file") +
-           "; vv does not decode genotypes. Export them with\n  plink2 " +
-           (pgen ? "--pfile " : "--bfile ") + stem + " --export vcf bgz --out " + stem +
-           "\nand open the .vcf.gz. Its variants (" + name + (pgen ? ".pvar" : ".bim") +
-           ") and samples (" + name + (pgen ? ".psam" : ".fam") + ") are tables vv opens.";
+    return "a PLINK 2 .pgen genotype file (binary), not a table; vv does not decode it. "
+           "Export it with\n  plink2 --pfile " + stem + " --export vcf bgz --out " + stem +
+           "\nand open the .vcf.gz, or make a PLINK 1 .bed of it (--make-bed), which vv reads. Its variants (" +
+           name + ".pvar) and samples (" + name + ".psam) are tables vv opens.";
 }
 
 std::string TenxDirSource::load_table(const std::string& path, const Config& cfg,
@@ -1778,6 +1778,8 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         if (!err.empty()) return err;
         *out = std::move(src);
         return "";
+    } else if (fends_ci(name, ".fcs")) {
+        return open_fcs_source(path, out);
     } else if (fends_ci(name, ".bcf")) {
         std::unique_ptr<TabularSource> src;
         std::string err = open_bcf_source(path, cfg, &src);
@@ -1941,9 +1943,9 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
     } else if (fends_ci(det, ".paf") || fends_ci(det, ".paf.gz")) {
         dk = DelimKind::PAF;
     } else if (fends_ci(det, ".pgen")) {
-        return plink_genotype_refusal(path, /*pgen=*/true);
+        return plink_pgen_refusal(path);
     } else if (fends_ci(det, ".bed") && is_plink_bed(path)) {
-        return plink_genotype_refusal(path, /*pgen=*/false);
+        return open_plink_bed_source(path, cfg, out);
     } else if (plink_table_kind(det) != PlinkTable::None || is_blast_tabular(det)) {
         dk = DelimKind::TSV;
     } else if (tsv_dialect_of(det) != TsvDialect::None) {
@@ -2291,4 +2293,19 @@ void source_fuzz_one(const char* ext, const uint8_t* buf, size_t n) {
     fuzz_open(path);
 }
 
+void plink_fuzz_one(const uint8_t* buf, size_t n) {
+    if (n < 2) return;
+    const std::string& bed = fuzz_path("bed");
+    const std::string stem = bed.substr(0, bed.size() - 4);
+    const uint8_t* at = buf + 2;
+    size_t left = n - 2;
+    for (int k = 0; k < 2; ++k) {
+        const size_t len = std::min<size_t>(left, (size_t)buf[k] * 4);
+        fuzz_write(stem + (k ? ".bim" : ".fam"), at, len);
+        at += len;
+        left -= len;
+    }
+    fuzz_write(bed, at, left);
+    fuzz_open(bed);
+}
 #endif

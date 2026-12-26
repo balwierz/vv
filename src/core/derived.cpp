@@ -798,6 +798,7 @@ class VcfSamplesSource : public ForwardingSource {
     // Output column → what it is built from.
     struct OutCol { enum Kind { Pass, Sample, SampleName, Field } kind; int inner; int idx; };
     bool                                  long_ = false;
+    bool                                  declared_ = true;    // the fields' types, by ##FORMAT lines
     int                                   fmt_col_ = -1;
     std::vector<int>                      samp_cols_;     // inner sample columns
     std::vector<std::string>              samp_names_;
@@ -958,6 +959,7 @@ public:
         if (self->defs_.empty()) self->defs_ = parse_vcf_format_headers(inner->preamble_above());
         if (self->defs_.empty()) {
             // No ##FORMAT lines: take the keys of the first chunk, as text.
+            self->declared_ = false;
             inner->ensure(0);
             std::shared_ptr<arrow::Table> t;
             if (inner->num_chunks() > 0 && inner->read_chunk(0, {fmt}, &t).ok() && t) {
@@ -1276,7 +1278,7 @@ public:
     bool chunk_bounds(int, int, ChunkBounds*) override { return false; }
     std::string footer() const override {
         return inner_->footer() + (long_ ? "  |  one row per record \xc3\x97 sample"
-                                         : "  |  sample columns typed from ##FORMAT");
+                                         : declared_ ? "  |  sample columns typed from ##FORMAT" : "");
     }
 };
 

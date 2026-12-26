@@ -39,6 +39,7 @@
             "application/x-compressed-wiggle",
             "text/x-blast-tabular",
             "application/x-compressed-blast-tabular",
+            "application/vnd.isac.fcs",
             "text/x-chain",
             "application/x-compressed-chain",
             "text/x-psl",

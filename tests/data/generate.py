@@ -3295,4 +3295,46 @@ _text("tiny.psl",
       "90\t0\t0\t0\t1\t5\t1\t10\t+\tchr2\t900\t50\t145\tchr1\t1000\t100\t200\t2\t40,50,\t50,95,\t100,150,\n"
       "45\t0\t0\t0\t2\t15\t1\t5\t-\tchr3\t300\t220\t280\tchrX\t500\t10\t60\t3\t10,20,15,\t20,40,65,\t10,20,45,\n")
 
+# Flow cytometry: two data sets, FCS 3.1 with little-endian floats and then FCS
+# 2.0 with big-endian integers of 16 and 32 bits, whose high bits $PnR masks.
+import struct as _struct
+def _fcs(version, text, data, last):
+    d = "/"
+    def build(nxt, begin, end):
+        kv = [("$BEGINDATA", "%08d" % begin), ("$ENDDATA", "%08d" % end), ("$NEXTDATA", "%08d" % nxt)] + text
+        return (d + "".join(k + d + v.replace(d, d + d) + d for k, v in kv)).encode()
+    n = len(build(0, 0, 0))
+    b0 = 58 + n
+    size = b0 + len(data)
+    body = build(0 if last else size, b0, size - 1)
+    head = ("%s    %8d%8d%8d%8d%8d%8d" % (version, 58, 58 + n - 1, b0, size - 1, 0, 0)).encode()
+    return head + body + data
+_ev = [(521.25, 12.5, -3.75, 0.0), (1033.5, 48.0, 812.125, 0.25), (77.0, 9.5, 15234.0, 0.5)]
+_one = _fcs("FCS3.1", [("$PAR", "4"), ("$TOT", "3"), ("$MODE", "L"), ("$DATATYPE", "F"), ("$BYTEORD", "1,2,3,4"),
+     ("$CYT", "vv/test"), ("$FIL", "tiny.fcs"),
+     *[(f"$P{i+1}{k}", v) for i, p in enumerate([("FSC-A", "", "262144"), ("SSC-A", "", "262144"),
+        ("FL1-A", "CD3", "262144"), ("Time", "", "1024")])
+        for k, v in (("N", p[0]), ("S", p[1]), ("R", p[2]), ("B", "32"), ("E", "0,0")) if v]],
+     b"".join(_struct.pack("<4f", *e) for e in _ev), False)
+_two = _fcs("FCS2.0", [("$PAR", "2"), ("$TOT", "2"), ("$MODE", "L"), ("$DATATYPE", "I"), ("$BYTEORD", "4,3,2,1"),
+     ("$P1N", "FS"), ("$P1B", "16"), ("$P1R", "1024"), ("$P2N", "FS"), ("$P2B", "32"), ("$P2R", "262144")],
+     _struct.pack(">HIHI", 0xFC00 | 1023, 200000, 5, 0xFFFC0001), True)
+with open(HERE / "tiny.fcs", "wb") as f:
+    f.write(_one + _two)
+
+# PLINK 1 genotypes: five variants of six samples, two bytes for each. An allele
+# nobody has is 0; two samples of different families share the ID s1.
+_text("tiny.geno.fam", "F1 s1 0 0 1 -9\nF2 s1 0 0 2 -9\nF2 s2 0 0 2 1\nF3 s3 0 0 1 2\nF3 s4 0 0 0 -9\nF3 s5 0 0 1 -9\n")
+_text("tiny.geno.bim", "1\trs1\t0\t100\tG\tA\n1\trs2\t0\t250\tT\tC\n1\trs3\t0\t900\t0\tC\n"
+                       "2\trs4\t0\t100\tA\tACGT\nX\trs5\t0\t70\tC\tG\n")
+_code = {"1/1": 0, "./.": 1, "0/1": 2, "0/0": 3}
+_gts = ["0/0 0/1 1/1 ./. 0/0 0/1", "0/1 0/1 0/0 0/0 1/1 1/1", "0/0 0/0 0/0 ./. 0/0 0/0",
+        "./. 0/0 0/0 0/1 0/0 1/1", "1/1 1/1 1/1 0/1 0/0 ./."]
+with open(HERE / "tiny.geno.bed", "wb") as f:
+    f.write(b"\x6c\x1b\x01")
+    for row in _gts:
+        g = [_code[x] for x in row.split()]
+        for k in range(0, 6, 4):
+            f.write(bytes([sum(v << (2 * j) for j, v in enumerate(g[k:k + 4]))]))
+
 print("done; files in", HERE)

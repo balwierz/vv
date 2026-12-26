@@ -107,6 +107,7 @@ expect=(
   "$data/tiny.psl"              text/x-psl
   "$data/tiny.chain"            text/x-chain
   "$data/tiny.chain.gz"         application/x-compressed-chain
+  "$data/tiny.fcs"              application/vnd.isac.fcs
   "$data/tiny.gb"               text/x-genbank
   "$f/plasmid.gbff"             text/x-genbank
   "$f/plasmid.gbff.gz"          application/x-compressed-genbank

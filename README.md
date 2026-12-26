@@ -41,6 +41,7 @@ More screenshots, one per format: **[docs/formats.md](docs/formats.md)**.
 | bigWig / bigBed / 2bit, wiggle | `.bw` `.bigWig` `.bb` `.bigBed` `.2bit` `.wig` | [screens](docs/formats.md#bigwig--bigbed--2bit--wig) |
 | Picard interval lists and metrics | `.interval_list`, metrics files of any name | [screens](docs/formats.md#picard-interval-lists-and-metrics) |
 | UCSC chain (liftOver), PSL | `.chain` `.psl` `.pslx` | [screens](docs/formats.md#chain-and-psl) |
+| PLINK 1 genotypes | `.bed` with its `.bim` and `.fam` | [screens](docs/formats.md#plink-genotypes) |
 | samtools mpileup | `.pileup` `.mpileup` `.pile` | [notes](docs/formats.md#mpileup) |
 | BLAST / DIAMOND tabular | `.m8` `.blast6` `.outfmt6` | [notes](docs/formats.md#blast--diamond-tabular) |
 | PLINK, BEDPE, pairs, GCT, MAF | `.bim` `.fam` `.pvar` `.psam` `.bedpe` `.pairs` `.gct` `.maf` | [notes](docs/formats.md#plink-and-tsv-layouts) |
@@ -52,6 +53,7 @@ More screenshots, one per format: **[docs/formats.md](docs/formats.md)**.
 | Cooler Hi-C, single-cell | `.cool` `.mcool` `.scool` | [screens](docs/formats.md#cooler-hi-c) |
 | GenBank / EMBL | `.gb` `.gbk` `.gbff` `.genbank` `.embl` | [screens](docs/formats.md#genbank--embl) |
 | Multiple sequence alignments: Stockholm, Clustal, PHYLIP, NEXUS, MSF, A2M / A3M, aligned FASTA, UCSC MAF (`.maf` starting with `##maf`) | `.sto` `.stk` `.stockholm` `.aln` `.clustal` `.clw` `.clustalw` `.phy` `.phylip` `.nex` `.nxs` `.nexus` `.msf` `.a2m` `.a3m` `.afa` `.afasta` | [screens](docs/formats.md#multiple-sequence-alignments) |
+| Flow cytometry (FCS 2.0 - 3.2) | `.fcs` | [screens](docs/formats.md#flow-cytometry) |
 | Nanopore POD5 | `.pod5` | [screens](docs/formats.md#nanopore-pod5) |
 | Parquet, LociSSD | `.parquet` `.lociss` | [screens](docs/formats.md#parquet--arrow--orc) |
 | Arrow IPC / Feather, ORC | `.arrow` `.arrows` `.feather` `.orc` | [screens](docs/formats.md#parquet--arrow--orc) |

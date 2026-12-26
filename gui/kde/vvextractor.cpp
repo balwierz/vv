@@ -62,6 +62,7 @@ public:
             QStringLiteral("application/x-compressed-wiggle"),
             QStringLiteral("text/x-blast-tabular"),
             QStringLiteral("application/x-compressed-blast-tabular"),
+            QStringLiteral("application/vnd.isac.fcs"),
             QStringLiteral("text/x-chain"),
             QStringLiteral("application/x-compressed-chain"),
             QStringLiteral("text/x-psl"),

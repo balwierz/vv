@@ -39,6 +39,7 @@
         "application/x-compressed-wiggle": { "Version": "1.0" },
         "text/x-blast-tabular": { "Version": "1.0" },
         "application/x-compressed-blast-tabular": { "Version": "1.0" },
+        "application/vnd.isac.fcs": { "Version": "1.0" },
         "text/x-chain": { "Version": "1.0" },
         "application/x-compressed-chain": { "Version": "1.0" },
         "text/x-psl": { "Version": "1.0" },

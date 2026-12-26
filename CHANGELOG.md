@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `metrics` and `histogram`.
 - UCSC chain files (`.chain`): tabs `chains` and `blocks`, the blocks with their
   positions on both genomes. PSL alignments (`.psl`, `.pslx`).
+- PLINK 1 genotypes: a `.bed` opens with the `.bim` and `.fam` beside it in the
+  columns of a VCF, a `GT` per sample, so `--samples`, `--gt-stats`, `--filter`
+  and `-r` work. It was refused.
+- Flow cytometry files (`.fcs`, FCS 2.0 to 3.2): tabs `events`, `parameters` and
+  `keywords`.
 - `Y` in the viewer (copy as a vv command) includes `-d`, `--header` and
   `--text`.
 
@@ -51,6 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `--gt-stats` counts on several threads: 2,504 samples at 10,000 sites take
   0.3 s instead of 0.6 s.
 - `--md` formats on several threads: 1.9 s instead of 6.4 s for 2.2 M rows.
+
+### Fixed
 - A bigBed file whose autoSql declares arrays (BED12, gene predictions) exports
   to Parquet and Arrow. The columns were declared as lists and held text, which
   the writers refused.

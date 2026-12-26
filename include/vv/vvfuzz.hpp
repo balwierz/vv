@@ -60,6 +60,10 @@ void msa_fuzz_one(const uint8_t* buf, size_t n);
 // chunk; aborts when a built table is not valid. Compiled only under VV_FUZZ.
 void source_fuzz_one(const char* ext, const uint8_t* buf, size_t n);
 
+// The same for a PLINK 1 data set, a .bed with its .fam and .bim: two bytes
+// with the sizes of the .fam and the .bim in units of 4, then the three files.
+void plink_fuzz_one(const uint8_t* buf, size_t n);
+
 // Decode an untrusted LZF stream (HDF5 filter 32000) into `out`. Returns the
 // decoded length, or 0 on failure (*out_too_small set if `out` ran out of room).
 namespace h5lzf {

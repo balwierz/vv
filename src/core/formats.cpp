@@ -30,7 +30,7 @@ static constexpr const char* kDelimited    = "Delimited text (TSV, CSV, BLAST, M
 static constexpr const char* kSequences    = "Sequences (FASTA, FASTQ, 2bit, GenBank)";
 static constexpr const char* kMsa          = "Multiple sequence alignments (Stockholm, Clustal, PHYLIP, NEXUS, MSF, A3M, MAF)";
 static constexpr const char* kHdf5         = "HDF5 (AnnData, Loom, MuData, Cooler)";
-static constexpr const char* kArrays       = "Arrays (Zarr, NumPy)";
+static constexpr const char* kArrays       = "Arrays (Zarr, NumPy, FCS)";
 static constexpr const char* kRdata        = "R data (rds, RData)";
 static constexpr const char* kDatabases    = "Databases (SQLite, DuckDB)";
 static constexpr const char* kSpreadsheets = "Spreadsheets (xlsx, ods)";
@@ -80,6 +80,9 @@ static const FormatInfo kFormats[] = {
    true,  false, false, true,  false, "", kDelimited},
   {"PLINK variant / sample tables", ".bim .fam .pvar .psam", "DelimitedSource",
    true,  false, false, true,  false, "", kVariants},
+  // After BED, whose extension it shares: told from it by its first two bytes.
+  {"PLINK 1 genotypes", ".bed", "PlinkSource",
+   false, true,  false, false, true,  "with the .bim and .fam beside it", kVariants},
   {"R data", ".rds .RData .rda", "RdataSource",
    false, false, true,  false, false, "", kRdata},
   {"UCSC wiggle", ".wig", "DelimitedSource",
@@ -126,6 +129,8 @@ static const FormatInfo kFormats[] = {
    true,  false, false, true,  true,  "", kMsa},
   {"Nanopore POD5", ".pod5", "Pod5Tab",
    false, false, true,  true,  true,  "", kColumnar},
+  {"Flow cytometry (FCS)", ".fcs", "EventsSource",
+   false, false, true,  false, true,  "", kArrays},
   {"Zarr store", ".zarr .zarr.zip", "ZarrStore",
    false, false, true,  false, false, "", kArrays},
   {"Cooler Hi-C matrix", ".cool .mcool .scool", "PixelsSource",

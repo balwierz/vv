@@ -107,7 +107,7 @@ jobs:
           cmake -S . -B build-fuzz -DVV_BUILD_FUZZERS=ON -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
           cmake --build build-fuzz -j"$(nproc)" --target fuzz_colblock fuzz_npy fuzz_lzf fuzz_json fuzz_rdata fuzz_pod5 fuzz_zarr fuzz_msa \
-            fuzz_hts fuzz_parquet fuzz_arrow fuzz_ucsc fuzz_text fuzz_workbook fuzz_sqlite
+            fuzz_hts fuzz_parquet fuzz_arrow fuzz_ucsc fuzz_text fuzz_workbook fuzz_sqlite fuzz_fcs fuzz_plink
           ./build-fuzz/fuzz_colblock -max_total_time=40 -seed=1
           ./build-fuzz/fuzz_npy      -max_total_time=40 -seed=1
           ./build-fuzz/fuzz_lzf      -max_total_time=30 -seed=1
@@ -159,9 +159,12 @@ jobs:
                    tiny.picard_metrics.txt:14; do seed text "${f#*:}" "${f%%:*}"; done
           for f in tiny.xlsx:0 tiny.ods:1 tiny.npz:2 tiny.slices.npz:2; do seed workbook "${f#*:}" "${f%%:*}"; done
           for f in tiny.sqlite:0; do seed sqlite "${f#*:}" "${f%%:*}"; done
+          mkdir -p "$RUNNER_TEMP/fcs-corpus" "$RUNNER_TEMP/plink-corpus"
+          cp tests/data/tiny.fcs "$RUNNER_TEMP/fcs-corpus/"
+          python3 tests/fuzz/plink_seed.py tests/data/tiny.geno "$RUNNER_TEMP/plink-corpus/tiny"
           # As for Parquet, an allocation a header asks for (an IPC message body
           # of exactly 2 GiB) returns null below libFuzzer's 2 GB malloc limit.
-          for fz in arrow ucsc text workbook sqlite; do
+          for fz in arrow ucsc text workbook sqlite fcs plink; do
             ASAN_OPTIONS="$ASAN_OPTIONS:allocator_may_return_null=1:max_allocation_size_mb=2047" \
               ./build-fuzz/fuzz_$fz -max_total_time=40 -seed=1 -max_len=65536 "$RUNNER_TEMP/$fz-corpus"
           done

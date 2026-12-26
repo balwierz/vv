@@ -587,4 +587,36 @@ with open(os.path.join(out, "hg38ToHg19.over.chain"), "w") as f:
             f.write("%d\t%d\t%d\n" % b)
         f.write("%d\n\n" % size)
 
+# ── PLINK genotypes and a flow cytometry file ───────────────────────────────
+import struct
+with open(os.path.join(out, "cohort_plink.fam"), "w") as f:
+    for k in range(48):
+        f.write("FAM%02d HG%05d 0 0 %d -9\n" % (k // 3 + 1, 96 + k, k % 2 + 1))
+with open(os.path.join(out, "cohort_plink.bim"), "w") as bim, open(os.path.join(out, "cohort_plink.bed"), "wb") as bed:
+    bed.write(b"\x6c\x1b\x01")
+    pos = 43044295
+    for k in range(400):
+        pos += R.randint(20, 900)
+        ref, alt = R.sample("ACGT", 2)
+        bim.write("17\trs%d\t0\t%d\t%s\t%s\n" % (R.randint(10**6, 10**9), pos, alt, ref))
+        af = R.choice([0.02, 0.08, 0.21, 0.37, 0.48])
+        g = [1 if R.random() < 0.02 else (3, 2, 0)[(R.random() < af) + (R.random() < af)] for _ in range(48)]
+        bed.write(bytes(sum(v << (2 * j) for j, v in enumerate(g[i:i + 4])) for i in range(0, 48, 4)))
+chan = [("FSC-A", ""), ("SSC-A", ""), ("FITC-A", "CD3"), ("PE-A", "CD4"), ("APC-A", "CD8"), ("PerCP-Cy5-5-A", "CD45RA"), ("Time", "")]
+ev = b""
+for k in range(2000):
+    t4 = R.random() < 0.62
+    v = [R.gauss(88000, 9000), R.gauss(31000, 5000), R.lognormvariate(8.9, .35),
+         R.lognormvariate(9.3 if t4 else 5.1, .4), R.lognormvariate(5.0 if t4 else 9.7, .4), R.lognormvariate(7.2, 1.1), k * 0.05]
+    ev += struct.pack("<7f", *(round(x, 2) for x in v))
+kv = [("$PAR", "7"), ("$TOT", "2000"), ("$MODE", "L"), ("$DATATYPE", "F"), ("$BYTEORD", "1,2,3,4"), ("$NEXTDATA", "0"),
+      ("$CYT", "LSRFortessa"), ("$FIL", "pbmc_t_cells.fcs"), ("$DATE", "07-DEC-2026")]
+for k, (n, s) in enumerate(chan, 1):
+    kv += [("$P%dN" % k, n), ("$P%dB" % k, "32"), ("$P%dR" % k, "262144"), ("$P%dE" % k, "0,0"), ("$P%dV" % k, str(R.randint(300, 620)))]
+    if s: kv.append(("$P%dS" % k, s))
+text = "|" + "".join("%s|%s|" % p for p in kv)
+b0 = 58 + len(text)
+with open(os.path.join(out, "pbmc_t_cells.fcs"), "wb") as f:
+    f.write(("FCS3.1    %8d%8d%8d%8d%8d%8d" % (58, b0 - 1, b0, b0 + len(ev) - 1, 0, 0) + text).encode() + ev)
+
 print(out)

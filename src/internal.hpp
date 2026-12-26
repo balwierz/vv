@@ -908,6 +908,8 @@ bool has_genomic_coord_columns(const arrow::Schema& schema);
 // True when `path` is a PLINK .bed (binary genotypes), not a BED text file
 // (open.cpp: its magic bytes).
 bool is_plink_bed(const std::string& path);
+// PLINK 1 genotypes (src/formats/plink.cpp) with the .bim / .fam beside them.
+std::string open_plink_bed_source(const std::string& path, const Config& cfg, std::unique_ptr<TabularSource>* out);
 
 std::string filter_quote_name(const std::string& name);
 
@@ -1636,6 +1638,8 @@ bool fasta_is_aligned(const std::string& path);
 // `metrics` and `histogram`.
 std::string open_chain_source(const std::string& path, const Config& cfg, std::unique_ptr<TabularSource>* out);
 std::string open_picard_metrics_source(const std::string& path, std::unique_ptr<TabularSource>* out);
+// Flow cytometry files (src/formats/fcs.cpp): events, parameters, keywords.
+std::string open_fcs_source(const std::string& path, std::unique_ptr<TabularSource>* out);
 // GenBank / EMBL flat files (src/formats/genbank.cpp): features, records, sequences.
 std::string open_genbank_source(const std::string& path, const Config& cfg,
                                 std::unique_ptr<TabularSource>* out);

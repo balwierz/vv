@@ -12,6 +12,7 @@ build prints. Flags and options are covered in the [manual](USAGE.md).
 [GFF / GTF](#gff--gtf) ·
 [FASTA / FASTQ](#fasta--fastq) ·
 [bigWig / bigBed / 2bit / WIG](#bigwig--bigbed--2bit--wig) ·
+[PLINK genotypes](#plink-genotypes) ·
 [mpileup](#mpileup) ·
 [Picard interval lists and metrics](#picard-interval-lists-and-metrics) ·
 [chain and PSL](#chain-and-psl) ·
@@ -24,6 +25,7 @@ build prints. Flags and options are covered in the [manual](USAGE.md).
 [NumPy](#numpy) ·
 [R data](#r-data) ·
 [Cooler Hi-C](#cooler-hi-c) ·
+[Flow cytometry](#flow-cytometry) ·
 [GenBank / EMBL](#genbank--embl) ·
 [Multiple sequence alignments](#multiple-sequence-alignments) ·
 [Nanopore POD5](#nanopore-pod5)<br>
@@ -134,6 +136,25 @@ half-open — so they filter, sort and export like a bedGraph.
 Try: `vv -r chr17:43044295-43125483 coverage.bw` · `vv genome.2bit`.
 More: [bigBed / bigWig](USAGE.md#bigbed--bigwig-specifics).
 
+## PLINK genotypes
+
+`.bed` of PLINK 1, with the `.bim` and `.fam` of the same name beside it — told
+from a BED interval file by its first two bytes. It opens in the columns of a VCF:
+the variants of the `.bim` (allele 1 is `ALT`, allele 2 `REF`, as plink2 reads
+them) and a `GT` for each sample of the `.fam`. So `--samples long`,
+`--gt-stats`, `--filter`, `-r` and the exports work as they do for a VCF. A
+sample is named by its IID, or `FID_IID` when two families use the same one.
+Genotypes are shown as stored: a man's X is `1/1` where `plink2 --export vcf`
+writes `1`.
+
+Any part of the file is read without what comes before it, so the last rows of a
+large cohort open as fast as the first.
+
+![vv: genotype statistics of a PLINK data set](img/vv/plink.svg)
+
+Try: `vv cohort.bed` · `vv --gt-stats --select ID,AF,HWE_P cohort.bed` ·
+`vv --samples long -r 22:17000000-17100000 cohort.bed`.
+
 ## mpileup
 
 `.pileup` `.mpileup` `.pile` (plain, `.gz`, `.zst`, `.bz2`, `.xz`) — per-base rows; a
@@ -195,8 +216,9 @@ Try: `vv hits.m8` · `vv --filter 'evalue < 1e-10 and pident > 90' --sort bitsco
 
 `.bim` `.fam` `.pvar` `.psam`, `.bedpe` `.pairs` `.gct` `.maf` — each read
 with its own header convention (PLINK 2 column names, bedtools' BEDPE names,
-GCT's dimension and metadata lines kept out of the data). A PLINK `.bed` /
-`.pgen` genotype file is refused with the `plink2` command that converts it.
+GCT's dimension and metadata lines kept out of the data). The genotypes of a
+PLINK 1 `.bed` are [read as well](#plink-genotypes); a PLINK 2 `.pgen` is refused
+with the `plink2` command that converts it.
 
 Try: `vv data.bim` · `vv expression.gct`.
 
@@ -268,6 +290,25 @@ Try: `vv matrix.mtx.gz` · `vv filtered_feature_bc_matrix/`.
 ![vv: an .npz archive](img/vv/npz.svg)
 
 Try: `vv embedding.npz` · `vv --tab umap --tsv embedding.npz`.
+
+## Flow cytometry
+
+`.fcs` (FCS 2.0, 3.0, 3.1, 3.2) — tab `events` has a row per event and a column
+per parameter, named by its marker (`$PnS`) or else its channel (`$PnN`); tab
+`parameters` lists both names with the type, range, gain, amplification and
+voltage of each; tab `keywords` has the file's keywords. Further data sets of a
+file follow as `events 2`, …. Events are read by their place in the file, so any
+row of a large one opens at once.
+
+Values are as stored: compensation (`$SPILLOVER`), gain and logarithmic
+amplification are not applied. An integer keeps the bits its range `$PnR`
+allows. Histogram data (`$MODE` other than `L`) and values stored as text
+(`$DATATYPE` `A`), both dropped from the standard, are not read.
+
+![vv: the events of an FCS file](img/vv/fcs.svg)
+
+Try: `vv sample.fcs` · `vv --tab parameters sample.fcs` ·
+`vv --describe sample.fcs` · `vv sample.fcs --parquet events.parquet`.
 
 ## Nanopore POD5
 
