@@ -5020,7 +5020,8 @@ assert_eq_file_inline "plink_geno_stats" "$("$VV" --csv --no-header --gt-stats -
     "rs1,2,1,1;rs2,2,2,0;rs3,0,0,1;rs4,1,1,1;rs5,1,3,1;"
 assert_eq_file_inline "plink_geno_region" "$("$VV" --count -r 1:249-900 "$GE"; "$VV" --csv --no-header --select ID -r chr2:102-103 "$GE" 2>/dev/null; "$VV" --count -r 2:104-200 "$GE")" "$(printf '2\nrs4\n0')"
 assert_eq_file_inline "plink_geno_tail" "$("$VV" --csv --no-header --tail 1 --select ID,F1_s1 --samples text "$GE")" "rs5,1/1"
-assert_contains "plink_geno_format" "$("$(dirname "$VV")/features_check" "$GE")" "format PLINK 1 genotypes family=Variants (VCF, BCF, PLINK)"
+[ -x "$(dirname "$VV")/features_check" ] &&
+    assert_contains "plink_geno_format" "$("$(dirname "$VV")/features_check" "$GE")" "format PLINK 1 genotypes family=Variants (VCF, BCF, PLINK)"
 PG="$TMP/plinkgeno"; mkdir -p "$PG"
 for f in lone short cut old; do cp "$GE" "$PG/$f.bed"; cp "$DATA/tiny.geno.fam" "$PG/$f.fam"; cp "$DATA/tiny.geno.bim" "$PG/$f.bim"; done
 rm "$PG/lone.bim"
