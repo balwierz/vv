@@ -197,8 +197,8 @@ exists on those channels yet** — they are prepared, not published. Use the
 
 ### Requirements
 
-Every item below is a **hard** dependency — CMake aborts at configure time if
-any is missing. There is no partial build.
+Every item of this list is a **hard** dependency — CMake aborts at configure
+time if any is missing.
 
 - CMake ≥ 3.16
 - GCC ≥ 10 or Clang ≥ 12 (C++20), and `pkg-config` (htslib is found only via it)
@@ -207,9 +207,11 @@ any is missing. There is no partial build.
 - HDF5, expat, minizip
 
 libBigWig and md4c are vendored under `vendored/` and need no packages.
-Optional and auto-detected: Arrow's ORC adapter, KF6 for the GUI plugins, and
-libduckdb ≥ 1.5.6 for `.duckdb` files (`duckdb` on Arch and Homebrew; elsewhere
-unpack DuckDB's `libduckdb-<os>-<arch>.zip` release and point
+Optional and auto-detected (CMake prints what it found): RE2, which runs the
+regular expressions of `--filter` many times faster than the standard library;
+liblzma and libbz2 for `.xz` / `.bz2` files; c-blosc 1.x for Blosc-compressed
+Zarr; Arrow's ORC adapter; KF6 for the GUI plugins; and libduckdb ≥ 1.5.6 for
+`.duckdb` files (`duckdb` on Arch and Homebrew; elsewhere unpack DuckDB's `libduckdb-<os>-<arch>.zip` release and point
 `CMAKE_PREFIX_PATH` at it; `-DVV_WITH_DUCKDB=OFF` skips the detection). The static
 release binary and the AUR package are built without DuckDB.
 
@@ -266,7 +268,7 @@ sudo dnf install cmake gcc-c++ git pkgconf-pkg-config \
 
 On EL10 minizip is `minizip-ng-compat-devel` instead. **EL8 and EL9 are not
 usable build targets**: EPEL carries Arrow 8.0.1 and 9.0.0 there, far older
-than the Arrow 20–23 vv is developed against. Use the static tarball.
+than the Arrow 20 recommended above. Use the static tarball.
 
 ### Arch
 
@@ -282,9 +284,9 @@ paru -S htslib
 
 ### Optional: Qt6 GUI (`-DVV_BUILD_GUI=ON`)
 
-On Ubuntu 24.04 there is a prebuilt `vv-gui` `.deb` (see
-[Debian / Ubuntu](#debian--ubuntu) above), and the macOS release tarball
-ships `vvg` prebuilt; everywhere else, build it:
+`vvg` comes prebuilt in the `vv-gui` packages for Ubuntu 24.04, Debian 13,
+Debian testing, Fedora and Arch, in the macOS tarball and in the Windows
+installer (see the top of this page). To build it, add:
 
 ```sh
 sudo apt-get install -y qt6-base-dev extra-cmake-modules            # Debian/Ubuntu
@@ -313,8 +315,8 @@ test suite (CLI and GUI, offscreen) runs on macOS in CI. To build from source:
 brew install cmake apache-arrow htslib ncurses expat minizip hdf5 xz c-blosc re2
 ```
 
-Every one of those lives under its own prefix, so **each has to be named**.
-Listing only some of them is the usual failure: `ncurses` in particular is
+Several of them live under a prefix of their own, so **name the ones below** (the
+command CI uses, less `qt`). Listing only some of them is the usual failure: `ncurses` in particular is
 **keg-only**, so leaving it out silently resolves to Apple's bundled ncurses
 5.7, which lacks `set_escdelay()` and `BUTTON5_PRESSED`. CMake now stops with
 an explanation when that happens rather than emitting undefined-identifier
@@ -420,7 +422,7 @@ installs gcc-toolset-12 with `dnf`, and BuildKit pulls the `almalinux:8`
 base image. What the bundled tarballs buy is that no *library source* is
 fetched during the build, so dependency versions are fully pinned.
 
-Bundled and linked statically: zlib, zstd, lz4, bzip2, xz, libdeflate,
+Bundled and linked statically: zlib, zstd, lz4, bzip2, xz, libdeflate, c-blosc,
 brotli, snappy, utf8proc, abseil, re2, thrift, ncurses, htslib 1.21, SQLite,
 expat, minizip-ng, HDF5 1.14.4, the Boost / RapidJSON /
 xsimd headers, and Arrow 23.0.1. Parquet compression codecs (snappy, zstd,

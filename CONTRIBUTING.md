@@ -7,8 +7,8 @@ requests are all welcome.
 
 Please include:
 - `vv --version` output
-- The OS / distribution and how you installed `vv` (Bioconda, Homebrew,
-  built from source, …)
+- The OS / distribution and how you installed `vv` (release `.deb` / `.rpm`,
+  static tarball, AUR, Windows installer, built from source, …)
 - A minimal file or command that reproduces the issue (a few KB attached
   to the issue is best)
 - The expected vs. observed behaviour
@@ -23,8 +23,9 @@ cmake --build build -j$(nproc)
 ```
 
 Dependencies: CMake ≥ 3.16, GCC ≥ 10 / Clang ≥ 12, Apache Arrow + Parquet,
-htslib, ncurses. See [INSTALL.md](INSTALL.md) for distro-specific install
-hints.
+htslib, HDF5, SQLite, expat, minizip, zlib, ncurses, and optionally RE2, xz,
+bzip2 and c-blosc. See [INSTALL.md](INSTALL.md) for each distribution's
+packages.
 
 ## Running tests
 
@@ -80,8 +81,8 @@ the script plus a reference from `docs/formats.md`.
 
 ## Pull request checklist
 
-- [ ] CI is green: build + smoke tests on Linux (22.04, 24.04) and macOS,
-      plus the ASan/UBSan and fuzzer gates (Linux only).
+- [ ] CI is green: build + smoke tests on Linux (22.04, 24.04), macOS
+      and Windows, plus the ASan/UBSan and fuzzer gates (Linux only).
 - [ ] CHANGELOG.md updated under "Unreleased".
 - [ ] Help text and man page (`man/vv.1`) updated if a CLI flag changed.
 - [ ] Screenshots regenerated (`docs/shots/make_shots.sh`) if a screen changed.
@@ -117,12 +118,15 @@ the script plus a reference from `docs/formats.md`.
    release date. `release.yml` extracts that section verbatim as the GitHub
    Release body, so it is the release notes — write it for readers.
 4. Commit: `release: X.Y.Z`.
-5. Tag: `git tag -a vX.Y.Z -m "vX.Y.Z"; git push --tags`.
+5. Once CI is green on that commit, tag it:
+   `git tag -a vX.Y.Z -m "vv X.Y.Z" && git push origin vX.Y.Z`.
 6. The `release.yml` workflow builds the static binary for x86_64 and aarch64
-   and wraps each in a CLI `.deb`, builds the `vv-gui` `.deb`s (Ubuntu 24.04
-   and Debian 13 flavors, amd64 + arm64 each), the Fedora RPMs (`vv` +
-   `vv-gui`, x86_64 + aarch64) and the macOS tarball, attaches everything
-   plus `SHA256SUMS` to the GitHub Release, and publishes the page.
+   and wraps each in a CLI `.deb`, builds the `vv-gui` `.deb`s (Ubuntu 24.04,
+   Debian 13 and Debian testing, amd64 + arm64 each), the Fedora RPMs (`vv` +
+   `vv-gui`, x86_64 + aarch64) and the Windows `.msi` and `.zip`, attaches
+   everything plus `SHA256SUMS` to the GitHub Release, and publishes the page.
+   The macOS tarball is added by its own job when a runner is free, which can
+   be hours later; if that job failed, re-run it.
 7. **After the tag exists**, pin the source-tarball checksums — none can be
    computed before, because they hash the tarball GitHub generates *from*
    the tag:
@@ -150,8 +154,8 @@ the script plus a reference from `docs/formats.md`.
    `yay -S vv vv-gui` afterwards confirms it builds from the AUR.
 9. Check `vv --version` in a downloaded artifact matches the tag.
 
-`packaging/bioconda/` is the recipe submitted to bioconda-recipes (built and
-tested in a conda environment: conda-forge's Arrow, Bioconda's htslib). `packaging/homebrew/vv.rb` is an
+`packaging/bioconda/` is a recipe for bioconda-recipes, not submitted yet (built
+and tested in a conda environment: conda-forge's Arrow, Bioconda's htslib). `packaging/homebrew/vv.rb` is an
 unpublished draft — there is no Homebrew tap.
 
 ## Code of conduct

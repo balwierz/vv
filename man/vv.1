@@ -93,7 +93,7 @@ and allow navigation to every row and column, with cell / gene labels; the
 table view prints the first 200 data columns (\fB\-\-select\fR or
 \fB\-c\fR choose others). Frames and 1-D arrays
 likewise page through every row. Categoricals (\fBcodes\fR /
-\fBcategories\fR groups) decode back to string columns, and both the
+\fBcategories\fR groups) are categorical columns (Arrow dictionaries), and both the
 plain and the \fBnullable-string-array\fR (anndata \(>= 0.13) string
 encodings are read. Datasets compressed with gzip or with LZF (h5py's
 \fBcompression="lzf"\fR, HDF5 filter 32000, decoded by vv itself) are
@@ -163,9 +163,8 @@ case-by-strand.
 \fB.orc\fR \(en Apache ORC (Optimized Row Columnar). Columnar storage
 used by Hadoop / Hive / Spark. One ORC stripe is treated as one chunk
 for lazy loading. Read via Arrow's ORC adapter \(em Arrow must be
-built with \fB-DARROW_ORC=ON\fR, which the Apache Arrow apt repo,
-Homebrew \fBapache-arrow\fR, and the conda-forge \fBpyarrow\fR wheel
-all have by default. The AlmaLinux 8 static binary currently does
+built with \fB-DARROW_ORC=ON\fR, as in the Apache Arrow apt repo,
+Arch and conda-forge; Homebrew's \fBapache-arrow\fR is built without it. The AlmaLinux 8 static binary currently does
 \fBnot\fR include ORC; \fBvv\fR reports "compiled without ORC support"
 when invoked on an .orc file there.
 .IP \(bu 2
@@ -280,7 +279,7 @@ timestamp, character row names as an \fBindex\fR column). A list, an S4
 object (Seurat, SingleCellExperiment) or an environment opens as a structure
 tab plus a tab per table-like part, named by its R path
 (\fB@meta.data\fR, \fB@assays$RNA@layers$counts\fR); Matrix-package sparse
-matrices preview their first rows and columns, export in full, and give one
+matrices page through every row and column and give one
 row per stored value with \fB\-\-matrix long\fR.
 .IP \(bu 2
 \fB.wig\fR \(en UCSC wiggle: \fBfixedStep\fR / \fBvariableStep\fR sections (and
@@ -338,15 +337,15 @@ one array per TUI tab. 1-D and 2-D arrays become rows and columns; 3-D+
 arrays are sliced along the leading axis, navigable with \fB[\fR / \fB]\fR
 in the viewer.
 .IP \(bu 2
-\fB-\fR \(en read from stdin (auto-detects gzip and zstandard). Text is read as
+\fB-\fR \(en read from stdin (auto-detects gzip, zstandard, bzip2 and xz). Text is read as
 it streams in. A binary format recognised by its magic bytes (Parquet,
-Arrow IPC, Feather, ORC, LociSSD, BAM, BCF, CRAM, SQLite, HDF5 / AnnData,
-NumPy, xlsx, ods, bigWig / bigBed, 2bit) needs random access, so it is
+Arrow IPC, Feather, ORC, LociSSD, BAM, BCF, CRAM, SQLite, DuckDB, HDF5 / AnnData,
+zipped Zarr, NumPy, FCS, xlsx, ods, bigWig / bigBed, 2bit) needs random access, so it is
 copied to a temporary file in \fB$TMPDIR\fR (default \fB/tmp\fR) and opened
 from there; a note on standard error names the file, which is removed
 when vv exits or is interrupted. Genomics text is read by its format: FASTA,
 FASTQ, SAM, VCF and GFF are recognised by their first lines; other text is
-read as TSV. A pipe path such as process substitution
+read as TSV / CSV. A pipe path such as process substitution
 (\fBvv <(zcat x.parquet.gz)\fR) or a FIFO is read the same way.
 .IP \(bu 2
 \fIDIR/\fR \(en a directory is read as one dataset: the data files under it
@@ -368,12 +367,11 @@ matrix entries labelled with \fBfeature_id\fR, \fBfeature_name\fR,
 .PP
 Unknown extensions are sniffed by magic bytes and delimiter heuristics.
 .PP
-The delimited-text formats (VCF, GFF/GTF, BED and the peak family, TSV/CSV,
-mpileup, PAF, MatrixMarket) and plain text also read a zstandard wrapper: a
-\fB.csv.zst\fR, \fB.bed.zst\fR or bare \fB.zst\fR is decompressed on the fly,
-by content for stdin and text and by suffix otherwise. FASTA/FASTQ
-compression stays gzip-only (bgzf), and range queries (\fB-r\fR) require a
-bgzipped + tabix-indexed file, so they need gzip rather than zstandard.
+Every text format (VCF, GFF/GTF, BED and the peak family, TSV/CSV, mpileup,
+PAF, MatrixMarket, FASTA/FASTQ, JSON, plain text, ...) is also read compressed
+with gzip / bgzip, zstandard, bzip2 or xz, recognised by content whatever the
+suffix. An indexed range query (\fB-r\fR) needs a bgzipped file with its
+tabix index.
 .SH OPTIONS
 .SS Display
 .TP
@@ -700,7 +698,7 @@ View a named component tab instead of the first one: AnnData
 CLI reach the data components that are otherwise only navigable in the
 interactive TUI, e.g. \fBvv cells.h5ad \-\-tab obs \-n 20\fR. Matching is
 case-insensitive; an unknown name lists the available tabs. Large
-components are shown as a capped preview (the footer notes the full size).
+matrices print their first 200 columns (\fB\-\-select\fR or \fB\-c\fR choose others).
 Tables (\fBobs\fR, \fBvar\fR, 1-D datasets) are read in full by the modes
 that need every row (export, \fB\-\-count\fR, \fB\-\-describe\fR, ...).
 A matrix (\fBX\fR, layers, obsm / varm, 2-D datasets, Loom and Cell
@@ -805,8 +803,8 @@ the file's zoom levels when one suits the bin size. The result is a table
 (\fB\-\-tsv\fR, \fB\-\-filter\fR, \fB\-\-sort\fR apply).
 .TP
 .B \-\-contigs
-For BAM / CRAM / SAM and VCF / BCF, list the reference sequences named
-in the header \(en the \fB@SQ\fR lines of an alignment file, or the
+For BAM / CRAM / SAM, VCF / BCF and Picard interval lists, list the reference
+sequences named in the header \(en the \fB@SQ\fR lines, or the
 \fB##contig\fR records of a variant file \(en as a two-column
 (\fBname\fR, \fBlength\fR) table, and name the genome assembly when the
 length of \fBchr1\fR matches a known reference (GRCh38 / hg38, GRCh37 /
@@ -910,9 +908,8 @@ label over such a column is a header. A file with no informative column
 (all text) keeps its header. When row 0 is judged to be data, the
 columns are auto-named \fBf0\fR, \fBf1\fR, ... and the table footer
 says so. \fBon\fR forces the first row to be treated as a header;
-\fBoff\fR forces it to be treated as data (auto-named columns). Applies
-to file inputs; a piped stream cannot be re-read, so its first row is
-always taken as the header.
+\fBoff\fR forces it to be treated as data (auto-named columns). A table
+on standard input is judged the same way.
 .TP
 .B \-\-validate
 Check LociSSD invariants: required columns present with correct
@@ -1038,8 +1035,9 @@ Write one JSON object per line (JSON Lines / NDJSON). Pipe-friendly
 for \fBjq(1)\fR.
 .TP
 .B \-\-md ", " \-\-markdown
-Write a GitHub-flavored markdown table to stdout. Pipes inside cells
-are escaped as \fB\\|\fR and newlines become \fB<br>\fR. Honours
+Write a GitHub-flavored markdown table to stdout. In cells
+\fB|\fR, \fB*\fR, \fB_\fR, \fB<\fR and backticks are escaped with a backslash
+where Markdown would act on them, and newlines become \fB<br>\fR. Honours
 \fB\-\-select\fR, \fB\-\-filter\fR, \fB\-n\fR, \fB\-\-no\-header\fR.
 .TP
 .B \-\-no\-header
@@ -1128,12 +1126,18 @@ tabix-indexed \fB.vcf.gz\fR, \fB.bed.gz\fR, \fB.gff.gz\fR, and
 \fB.tsv.gz\fR (via htslib's tabix iterator);
 .IP \(bu 2
 BED (and its peak / signal variants), VCF, GFF / GTF, SAM, PAF and
-mpileup text without an index: the whole file is read and each line
+mpileup text, PSL, chain and Picard interval lists without an index: the
+whole file is read and each line
 kept when it overlaps a window, as a tabix query would decide (BED
 start / end; GFF start \- 1 / end; VCF \fBPOS\fR \- 1 plus the
 \fBREF\fR length, or \fBINFO\fR \fBEND=\fR; SAM \fBPOS\fR \- 1 plus
 the reference length of the \fBCIGAR\fR; the PAF target span). A note
 on standard error says so. Unindexed CSV / TSV still need an index;
+.IP \(bu 2
+PLINK 1 \fB.bed\fR genotypes \(en the \fB.bim\fR is read whole, the genotypes
+of the variants in the window from their place in the file;
+.IP \(bu 2
+bigBed / bigWig (\fB.bb\fR, \fB.bw\fR) \(en by the index inside the file;
 .IP \(bu 2
 \fB.lociss\fR (LociSSD Parquet, formats 2, 3 and 5 \(en pruning uses the
 manifest plus Parquet row-group statistics on the \fBStart\fR and \fBEnd\fR
@@ -1194,7 +1198,8 @@ exports (written in row order: the output does not depend on \fIN\fR).
 .TP
 .BI \-\-decode\-threads " N"
 Override the Arrow CPU thread-pool size used for Parquet column decode
-and CSV/TSV parallel parsing. Defaults to \fB\-\-threads\fR; raising it
+and the parallel steps of a CSV/TSV scan (its parser runs on one core).
+Defaults to \fB\-\-threads\fR; raising it
 above can give 1.5–2× on cold reads where decompression is the
 bottleneck and the rest of the system has idle cores. Bounded at twice
 \fBhardware_concurrency()\fR.
@@ -1290,9 +1295,8 @@ one column stays visible.
 .TP
 .B &
 Live filter: open a \fB&<expression>\fR input bar at the bottom of
-the screen. The grammar matches \fB\-\-filter\fR \(en
-\fB<col> <op> <literal>\fR joined with \fBAND\fR / \fBOR\fR, ops
-\fB==\fR \fB!=\fR \fB<\fR \fB<=\fR \fB>\fR \fB>=\fR. Enter commits;
+the screen. The grammar is that of \fB\-\-filter\fR, with all its operators,
+\fBAND\fR / \fBOR\fR / \fBNOT\fR and parentheses. Enter commits;
 non-matching rows are hidden from the display. An empty commit
 clears the filter, and \fBEsc\fR in normal mode also clears an
 active filter before quitting. Composes with \fBs\fR (sort) and
@@ -1324,8 +1328,8 @@ While vv has mouse capture, the terminal stops handling its own
 click-and-drag selection. Hold \fBShift\fR to bypass the capture
 and let the terminal emulator do its native text selection (works
 in xterm, alacritty, kitty, foot, wezterm, iTerm2, gnome-terminal,
-konsole). Alternatively, use \fBy\fR to copy the cell at the top
-of the viewport to the system clipboard via OSC52.
+konsole). Alternatively, use \fBy\fR to copy the cell under the
+cursor to the system clipboard via OSC52.
 .TP
 .B Tab, Shift+Tab
 Next / previous file tab. With multiple positional arguments on the
@@ -1591,7 +1595,9 @@ When set to any non-empty value, disables coloured output (see
 \fB\-\-color=never\fR overrides it.
 .TP
 .B VV_CSV_BLOCK_MB
-Read-block size in MiB for delimited text and JSON (default 16). A record
+Read-block size in MiB for delimited text and JSON. Unset, column types come
+from the first 16 MiB and the rest of a CSV/TSV is read in 2 MiB blocks (larger
+for long lines); set, it is the size of every block. A record
 must fit in one block; vv retries with larger blocks when the first block
 fails, and a longer record later in the file is reported with this setting
 named.

@@ -16,7 +16,7 @@ vvg -r chr17:43044295-43125483 calls.vcf.gz
 
 vvg takes vv's view flags — `--filter`, `--select`, `--sort`, `--tab`,
 `-r` / `--region` (with `--coords`, `--slop`), `--tags`, `--pileup`,
-`--gt-stats`, `--contigs`, `--samples`, `--matrix`, `--expand`, `--per-transcript`, `--slice`, `--types` — and *Edit ▸ Copy as vv
+`--gt-stats`, `--contigs`, `--samples`, `--matrix`, `--expand`, `--per-transcript`, `--slice`, `--types`, `--text` — and *Edit ▸ Copy as vv
 Command* goes the other way.
 
 ![vvg: a Parquet file filtered and sorted](img/vvg/parquet.png)
@@ -44,7 +44,8 @@ Command* goes the other way.
   | VCF / BCF | Region, *Samples* struct / long / text and *GT stats* (with samples), *Expand INFO*, the transcript annotation (`CSQ`, `ANN`, …) as columns or as a row per transcript, *Contigs* |
   | `.txt` and unknown extensions read as a table by their content | *As text* (the lines of the file) |
   | GFF / GTF | Region, *Expand attributes* |
-  | BED, bedGraph, bigWig / bigBed, 2bit, FASTA, Cooler, GenBank | Region |
+  | PLINK 1 `.bed` | Region, *Samples* struct / long / text and *GT stats* |
+  | BED, bedGraph, wiggle, bigWig / bigBed, FASTA, Cooler, GenBank, PSL, chain, interval lists, mpileup | Region |
   | Parquet with chromosome / start / end columns | Region |
   | HDF5 / AnnData / Loom / 10x / Zarr / R sparse matrix tabs | *Matrix* wide / long |
   | AnnData / MuData `obsm` tabs | *Plot* |
@@ -152,9 +153,10 @@ Command* goes the other way.
 
 ## What it does
 
-- **Tabs** — files, workbook sheets, SQLite and DuckDB tables, HDF5 / Zarr /
-  AnnData components, Cooler resolutions, GenBank sections, POD5 tables, R
-  objects and NumPy arrays each get a tab. Open with *File ▸ Open* (its type
+- **Tabs** — files, workbook sheets, SQLite and DuckDB tables and views, HDF5 /
+  Zarr / AnnData components, Cooler resolutions, GenBank sections, POD5 tables,
+  FCS events and parameters, UCSC chains and their blocks, Picard metrics and
+  histograms, R objects and NumPy arrays each get a tab. Open with *File ▸ Open* (its type
   list has every format vv reads, by family: alignments, variants, HDF5, …),
   *Open Directory* (a directory of parts as one dataset), *Open URL*
   (*Ctrl+Shift+O*: https, s3, gs, ftp — when vvg's htslib has libcurl;
@@ -350,8 +352,8 @@ The `vv-gui` package also integrates with Dolphin:
 - MIME types for the genomic formats, so `.vcf` is not taken for a vCard,
   `.bam` for an archive nor `.gb` for a Game Boy ROM; also Cooler, Zarr zip,
   wiggle, BLAST tabular, GenBank / EMBL, multiple sequence alignments
-  (Stockholm, Clustal, PHYLIP, NEXUS, MSF, A2M / A3M, aligned FASTA), POD5,
-  DuckDB and R data.
+  (Stockholm, Clustal, PHYLIP, NEXUS, MSF, A2M / A3M, aligned FASTA), PSL,
+  chain, interval lists, FCS, POD5, DuckDB and R data.
 
 ![Dolphin thumbnails: Parquet, VCF, AnnData, BAM](img/vvg/kde-thumbnails.png)
 

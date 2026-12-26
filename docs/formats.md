@@ -88,7 +88,7 @@ More: [`--tags`](USAGE.md#--tags-list-bam--cram--sam-aux-tags),
 
 ## BED and ENCODE peaks
 
-`.bed` `.narrowPeak` `.broadPeak` `.gappedPeak` `.bedGraph` `.tagAlign`
+`.bed` `.narrowPeak` `.broadPeak` `.gappedPeak` `.bedGraph` `.bg` `.tagAlign`
 (plain, `.gz`, `.zst`, `.bz2`, `.xz`) — named, typed columns (`signalValue`, `pValue`, …);
 BED `itemRgb` is drawn as a colour swatch.
 
@@ -108,7 +108,7 @@ Try: `vv --expand attributes --filter 'feature == "gene"' --select seqname,start
 
 ## FASTA / FASTQ
 
-`.fa` `.fasta` `.fna` `.faa` `.fq` `.fastq` (plain or gzip / bgzf) — one row per
+`.fa` `.fasta` `.fna` `.faa` `.ffn` `.frn` `.fq` `.fastq` (plain, `.gz`, `.zst`, `.bz2`, `.xz`) — one row per
 record; `--seq-stats` summarises a file (N50, GC, Q20). With a `.fai` index,
 `-r chr1:100-200` on a FASTA returns the bases of each window, as
 `samtools faidx` does.
@@ -152,7 +152,7 @@ large cohort open as fast as the first.
 
 ![vv: genotype statistics of a PLINK data set](img/vv/plink.svg)
 
-Try: `vv cohort.bed` · `vv --gt-stats --select ID,AF,HWE_P cohort.bed` ·
+Try: `vv cohort.bed` · `vv --gt-stats --select ID,AF,call_rate cohort.bed` ·
 `vv --samples long -r 22:17000000-17100000 cohort.bed`.
 
 ## mpileup
@@ -250,7 +250,7 @@ column or a gene.
 
 Try: `vv pbmc.h5ad` · `vv --tab obs --filter 'cell_type == "B"' pbmc.h5ad` ·
 `vv --tab X --matrix long --tsv pbmc.h5ad > counts.tsv`.
-More: [`--schema`](USAGE.md#--schema), [`--matrix`](USAGE.md#data-exploration).
+More: [`--schema`](USAGE.md#--schema), [`--tab`](USAGE.md#--tab-name-sheets-tables-components).
 
 ## Zarr
 
@@ -416,9 +416,9 @@ one tab per table-like part, named by its path: `@meta.data`,
 object; `@assays$counts`, `@colData`, `@int_colData$reducedDims$PCA` in a
 SingleCellExperiment; `$df` in a plain list. Bioconductor `DFrame`s and
 `GRanges` are tables; Matrix-package sparse matrices (`dgCMatrix`, `dgTMatrix`,
-`dgRMatrix`, logical and pattern kinds) show their first 1000 rows × 200
-columns, an export streams the whole matrix, and `--matrix long` lists every
-stored value as `row`, `col`, `value`. Seurat v5 layers and SummarizedExperiment
+`dgRMatrix`, logical and pattern kinds) page through every row and
+column, a block at a time, and `--matrix long` lists every stored value as
+`row`, `col`, `value`. Seurat v5 layers and SummarizedExperiment
 assays without dimnames take their row and column names from the object.
 
 Read by vv's own parser of R's serialization format: XDR, native-binary and
@@ -527,14 +527,14 @@ More: [JSON documents](USAGE.md#json-documents).
 
 ## Markdown
 
-`.md` `.markdown` — rendered with colour; GFM tables go through vv's table
+`.md` `.markdown` `.mdown` `.mkd` — rendered with colour; GFM tables go through vv's table
 renderer; local images are shown inline on kitty / iTerm2 / WezTerm.
 
 ![vv: a Markdown file](img/vv/markdown.svg)
 
 ## Plain text and logs
 
-`.txt` `.log` (plain, `.gz`, `.zst`, `.bz2`, `.xz`) and any other file that sniffs as text —
+`.txt` `.text` `.log` (plain, `.gz`, `.zst`, `.bz2`, `.xz`) and any other file that sniffs as text —
 a `less -SN`-like view with line numbers, sideways scrolling, `/` search and `&`
 filter; ANSI colours in the file are kept. Binary files are refused, not dumped.
 Tab-separated columns in a `.txt` or an unknown extension open as a table

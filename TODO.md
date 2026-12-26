@@ -149,8 +149,7 @@ Valid input that is read in part, or shown in a form that is not useful:
   The MSI covers installation meanwhile.
 - The ncurses viewers on Windows (MSYS2 ships ncurses with a Windows console
   driver); `VV_WITH_TUI=OFF` there for now.
-- File associations in the MSI (open `.parquet`, `.h5ad`, … in vvg from
-  Explorer), a winget manifest, Windows on ARM.
+- A winget manifest, Windows on ARM.
 
 ## Quality / signal
 

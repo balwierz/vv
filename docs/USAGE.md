@@ -101,29 +101,30 @@ tables that would need horizontal scrolling.
 | Picard / GATK     | `.interval_list` (compressed too): `chrom start end strand name`, 1-based with both ends included. Metrics files of any name, found by their first line (`## htsjdk.samtools.metrics…`): tabs `metrics` and `histogram`. |
 | Flow cytometry    | `.fcs` (FCS 2.0 - 3.2): tabs `events` (a column per parameter, named by `$PnS` or else `$PnN`), `parameters` and `keywords`; further data sets as `events 2`, …. Values as stored: no compensation, gain or logarithmic scale. |
 | Variant calls     | `.vcf`, `.vcf.gz`, `.bcf` (with `.csi` / `.tbi` for range queries) |
-| Genome annotation | `.gff`, `.gff3`, `.gtf` (plus `.gz`)                        |
+| Genome annotation | `.gff`, `.gff3`, `.gtf` (plus `.gz` / `.zst` / `.bz2` / `.xz`) |
 | Genomic intervals | `.bed`, `.bed.gz`                                           |
-| ENCODE peaks / signal | `.narrowPeak`, `.broadPeak`, `.gappedPeak`, `.bedGraph` / `.bg`, `.tagAlign` (plus `.gz`); BED-family with `signalValue` / `pValue` / `qValue` / `peak` / `value` named columns |
+| ENCODE peaks / signal | `.narrowPeak`, `.broadPeak`, `.gappedPeak`, `.bedGraph` / `.bg`, `.tagAlign` (plus `.gz` / `.zst` / `.bz2` / `.xz`); BED-family with `signalValue` / `pValue` / `qValue` / `peak` / `value` named columns |
 | UCSC big files    | `.bb` / `.bigBed`, `.bw` / `.bigWig` (vendored libBigWig — bigBed's autoSql definition is parsed into typed columns) |
 | UCSC 2bit         | `.2bit` (sequence index: `name`, `length`, `n_blocks`, `mask_blocks`) |
 | SQLite            | `.sqlite`, `.sqlite3`, `.db`; each table becomes a TUI tab, then each view, whose query runs when its tab is read (its row count shows once it has been read to the end); a view that cannot run is left out with a note; a column takes the type of the values its first 100,000 rows hold (integers → int64, integers and reals → double, any text → string, any blob → binary); a later value that does not fit is an error naming the row |
 | Excel             | `.xlsx`, `.xlsm`; each sheet with a value becomes a TUI tab, and the first of them opens. Column types are inferred from the cells via Arrow's CSV reader (int / float / bool / date / time / timestamp / string). A number whose format is a date or time is read as one, in both the 1900 and the 1904 date system (elapsed formats such as `[h]:mm` as hours past 24); other formats (`%`, currency, decimals) are not applied, the stored value is shown. A column stays text when a cell stored as text would change as a number, boolean or time (`007`, `1.10`, `2310009E13`, `TRUE`, `10:30`); text such as `12` or `2024-01-05` is typed. A formula cell has the result stored in the file. Hand-rolled parser: minizip + expat. `.xls` (legacy binary) is not supported. |
 | OpenDocument      | `.ods` and flat-XML `.fods`; each sheet becomes a TUI tab. Hand-rolled parser: `content.xml` is inflated with minizip (a `.fods` is that document as a plain file) and SAX-parsed with expat. The cell's typed value attribute (`office:value` / `office:date-value` / `office:boolean-value`) wins over its display text for numeric / date / boolean cells, so locale-formatted thousands separators and currency glyphs don't confuse type inference. Honours `table:number-columns-repeated`. Line breaks and repeated spaces in a cell are kept; comments are left out. Column types follow the same rule as Excel's. |
 | AnnData / HDF5    | `.h5ad`, `.h5mu` (MuData: joint obs / var / obsm / obsp / uns, then each modality's tabs as `name:tab`), `.h5`, `.hdf5`, `.loom`, `.h5seurat`, `.fast5`, `.nc` / `.nc4` (NetCDF-4) via libhdf5. AnnData is detected by the root `encoding-type` attribute (or the modern heuristic `/obs` + `/var` + `X` all present). Tab 0 = summary, three columns: `key` (the file's own name for each part — `X`, `obs`, `obsm`, `obsp`, `layers`, `raw.X`, `uns`, …), `value` and `about` (what that part holds, in words: `obsp` is "cell × cell matrices: neighbour graph", `X profile` "value type, how many values are stored, their range; whether they look like raw counts"). Rows: shape and X encoding, X's profile (dtype, stored fraction, maximum, whether the values are whole numbers — raw counts — or not), obs / var sizes, the number of `obsm` / `varm` / `layers` entries with a profile per layer, the `obsp` / `varp` graph names, `raw.X` / `raw.var`, the `uns` entry count. How the matrices are stored is in `--info` (vvg: *Details ▸ File*) under Storage: for `X`, `raw.X` and each `layers[…]`, the encoding and version, stored values per row, bytes on disk against raw size, and for each component — `data`, `indices`, `indptr` — its dtype, chunk length and bytes (or contiguous) and filter pipeline (`shuffle + gzip 5`, `lzf`, …); for a sparse matrix, how many rows one `data` chunk spans and the least a row slice decompresses, marked `(large chunks)` above 64 MiB — all from HDF5 metadata, no array reads); subsequent tabs are `obs`, `var` (the index, then the columns in the data frame's own order), `X`, and each entry under `obsm` / `varm` / `layers` — sortable / filterable through the regular `TableTUI` machinery. Frames, 1-D arrays, dense matrices, CSR and CSC read projected row blocks on demand and allow navigation to every row, with cell / gene labels; a CSC matrix reads each column the view shows once (its stored rows, sorted by row) and keeps up to 256 MiB of them. Matrix views hold every column — a viewer reads only the columns it shows, the table view (`-n`) prints the first 200 (`--select` or `-c` choose others), and `--select` / `--filter` / `--sort` name any gene. The footer and TUI status identify capped scope. CSR still inspects all stored entries of the requested rows, in bounded segments; entries a sparse matrix stores twice add up, as in scipy; projection avoids allocating undisplayed dense columns, not necessarily reading their sparse indices. An export (`--tsv`, `--parquet`, `--describe`, vvg's *Export*, …) of a dense or CSR matrix streams the whole matrix in row blocks of about 4 million cells, with the same labels — Loom and Cell Ranger matrices too, cells × genes; a CSC matrix whose exported columns hold more than 256 MiB of stored values is transposed to CSR first — in memory (about 12 bytes per stored value) up to 2 GiB, above that through a temporary file under `$TMPDIR` (16 bytes per stored value, removed when vv exits) that is read back one band of rows at a time. `--matrix long` shows and exports a matrix tab instead as one row per stored entry (sparse) or non-zero cell (dense) — `obs`, `var`, `value`, or the file's own index names (`CellID` / `Gene` in Loom, `barcode` / `feature` in Cell Ranger, `dim` for an obsm / varm embedding) — with categorical labels; the tab reads `X (long)` and covers the whole matrix, in the viewer too. `uns` becomes a key/value tab (scalars, strings, short arrays; nested dicts flattened to dotted keys). AnnData categoricals (`encoding-type="categorical"` group with `codes` + `categories`, or the pre-0.8 codes + `__categories` layout) become dictionary columns typed by their categories and shown as `category[string]`, `category[bool]`, `category[string, ordered]` …; a bool column (h5py's enum `{FALSE, TRUE}`) is `bool`. So a categorical of strings and a categorical of booleans are told apart in `--schema` — converting the former to bool would make every value True. Generic HDF5 (`.h5`, `.hdf5`, `.loom`) gets a hierarchy table (`path` / `kind` / `shape` / `dtype` / `n_attrs`) plus a tab for every 1-D and 2-D dataset (up to 32 datasets so a chunky file doesn't explode the tab bar; all rows and columns on demand). A compound dataset (records: PyTables / pandas tables, a structured NumPy array, complex numbers) has a column per field, nested ones as `outer.inner`, an array field as a list; opaque, reference and variable-length elements are not read, and their tab is an error. Datasets compressed with gzip or LZF (h5py `compression="lzf"`, HDF5 filter 32000, decoded by vv itself) are read; a dataset that cannot be decoded is reported with the dataset and missing filter named — a scripted export of that tab exits 1 — rather than shown as zeros. Cell Ranger HDF5 (`filtered_feature_bc_matrix.h5`: v3's `/matrix` group or v2's per-genome groups) opens as `summary` (shape, stored entries, counts per `feature_type`, chemistry), `matrix` — stored features × barcodes, shown cells × features, every row and column, labelled by barcode and feature name (a repeated name gets its id appended) — `features` (`id`, `name`, `feature_type`, `genome`, …) and `barcodes`. Loom files (loompy / velocyto / SCope: `/matrix` + `/row_attrs` + `/col_attrs`) open as `summary` (spec version, shape, layers, attributes, graphs), `matrix` and one `layers[…]` tab per layer — stored genes × cells, shown cells × genes, every row and column, labelled by the cell and gene ID attributes (`CellID` / `Gene`, or `obs_names` / `var_names` and other writers' names; a repeated gene name gets its accession appended) — plus `cells` (`col_attrs`) and `genes` (`row_attrs`) tables, where a two-dimensional attribute (an embedding) is a column per dimension, `UMAP.1`, `UMAP.2`. |
-| samtools mpileup  | `.pileup`, `.mpileup`, `.pile` (plus `.gz`). The per-base pileup format that `samtools mpileup` produces — every covered position becomes one row with `chrom`, `pos`, `ref`, then a `depth` / `bases` / `quals` triplet per sample. vv counts tabs on the first row to infer the sample count: single-sample files get unsuffixed names; multi-sample files get `depth_1`, `bases_1`, `quals_1`, `depth_2`, … Bgzipped + tabix-indexed `.mpileup.gz` files support range queries via `-r chrom:start-end` (index with `tabix -s 1 -b 2 -e 2`). Pass `--decode-pileup` to replace the packed `bases` / `quals` columns with typed per-allele counts (`A`, `C`, `G`, `T`, `N`, `del_placeholder`, `ins`, `del`, `fwd`, `rev`, `mean_qual`), so `--filter 'A >= 5 and mean_qual >= 30'` etc. works on the parsed data. |
-| BAM/CRAM pileup   | `vv x.bam --pileup` (or `.cram`) walks the alignments through htslib's `bam_plp_auto` engine and emits mpileup-style rows directly — equivalent to `samtools mpileup x.bam` without `-f` / `-B`. The output schema matches the file-based mpileup reader, so `--decode-pileup` composes naturally. Range queries via `-r chrom:start-end` need a BAM index (`.bai` / `.csi`) or CRAM index (`.crai`); positions emitted are trimmed to the requested span just like `samtools mpileup -r`. No reference FASTA support yet (ref is set to `N`, all bases render as their literal letter case-by-strand). |
+| samtools mpileup  | `.pileup`, `.mpileup`, `.pile` (plus `.gz` / `.zst` / `.bz2` / `.xz`). The per-base pileup format that `samtools mpileup` produces — every covered position becomes one row with `chrom`, `pos`, `ref`, then a `depth` / `bases` / `quals` triplet per sample. vv counts tabs on the first row to infer the sample count: single-sample files get unsuffixed names; multi-sample files get `depth_1`, `bases_1`, `quals_1`, `depth_2`, … Bgzipped + tabix-indexed `.mpileup.gz` files support range queries via `-r chrom:start-end` (index with `tabix -s 1 -b 2 -e 2`). Pass `--decode-pileup` to replace the packed `bases` / `quals` columns with typed per-allele counts (`A`, `C`, `G`, `T`, `N`, `del_placeholder`, `ins`, `del`, `fwd`, `rev`, `mean_qual`), so `--filter 'A >= 5 and mean_qual >= 30'` etc. works on the parsed data. |
+| BAM/CRAM pileup   | `vv x.bam --pileup` (or `.cram`) walks the alignments through htslib's `bam_plp_auto` engine and emits mpileup-style rows directly — equivalent to `samtools mpileup -B x.bam` (no BAQ). The output schema matches the file-based mpileup reader, so `--decode-pileup` composes naturally. Range queries via `-r chrom:start-end` need a BAM index (`.bai` / `.csi`) or CRAM index (`.crai`); positions emitted are trimmed to the requested span just like `samtools mpileup -r`. `-f ref.fa` (with its `.fai`) fills the `ref` column and prints matching bases as `.` / `,`; without it `ref` is `N` and every base is its letter, upper case on the forward strand. samtools' read and base filters apply with its defaults; change them with `--exclude-flags` / `--require-flags` (`--ff` / `--rf`), `--min-mapq`, `--min-bq`, `--count-orphans` and `--ignore-overlaps`. |
 | NumPy             | `.npz` (archive → a summary tab plus one tab per array), `.npy` (a single array). 1-D renders as a column, 2-D as a table, 3-D+ as 2-D slices of the leading axis, stepped with `[` / `]` and chosen with `:slice N` or `--slice N` (0-based), which exports and reports (`--tsv`, `--describe`, `--count`, …) take too; without it they read slice 0 and say so. An array tab reads a block of rows and the columns shown at a time (a `.npy` is memory-mapped); an array wider than 65,536 columns shows its first 65,536 as a preview, which exports refuse. |
 | Apache ORC        | `.orc`; columnar Hadoop/Hive/Spark format. Each ORC stripe is treated as one chunk for lazy loading. Read via Arrow's ORC adapter — Arrow must be built with `-DARROW_ORC=ON` (the default in the Apache Arrow apt repo, Homebrew `apache-arrow`, and the conda-forge wheel). The AlmaLinux 8 static binary currently ships without ORC support; rebuild from source against a system Arrow with ORC for that platform. |
 | Markdown          | `.md`, `.markdown`, `.mdown`, `.mkd` — CommonMark + GFM (tables, strikethrough, task lists, autolinks) via the vendored [md4c](https://github.com/mity/md4c) parser. Renders the prose body as ANSI on stdout — headings get `g_color.header` styling, bold/italic/strike map to SGR codes, links show as `text (url)` (or via OSC 8 hyperlinks on terminals that advertise them), block quotes get a `▌` lead glyph, lists get `•` / `1.` markers. GFM `\|` tables are pulled out of the prose stream and rendered separately through vv's normal table renderer, complete with column-type inference (so a benchmark column of `121.7` / `1240.3` becomes `double`). Local PNG/JPEG/GIF images render inline on kitty / iTerm2 / WezTerm terminals via their respective graphics protocols; remote URLs, SVGs, and other terminals fall back to a `🖼 [alt-text]` stub. On a terminal the document opens in the interactive viewer: the rendered prose as a text tab (scroll, `/` search, `h` / `l` along long lines) and each GFM table as a further tab (Tab / Shift+Tab); there images show their `[alt-text]` stub and links their URL. A pipe, `-n`, `--tsv` / `--csv` / `--md` or `--no-interactive` print as before. |
-| Plain text        | `.txt`, `.text`, `.log` (plus `.gz`) — and **the fallback for any file no other format claims**: if a file's extension matches nothing and its content is no format vv knows (a binary format by its first bytes, a VCF, GFF or SAM by its header line: those open as what they are), the first 8 KiB are sniffed and, if they look like text, the file is shown as text, or as a table when it is clearly tab-separated ([rules](#which-files-count-as-text)) (with a one-line note on stderr saying so, unless the file has no extension at all — a bare `README` should not nag). The extension list is deliberately short: `.py`, `.c`, `.conf`, `.toml`, `.rst` all reach the same reader through the sniff, and claiming them in `--formats` would advertise vv as a code viewer with no highlighting. Modelled internally as one `utf8` column named `line`, which is why `--filter 'line contains "ERROR"'` is grep and `--count` is `wc -l`. |
-| Sequences (FASTA) | `.fa`, `.fasta`, `.fna`, `.faa`, `.ffn`, `.frn` (plus `.gz`)|
-| Sequencing reads  | `.fq`, `.fastq` (plus `.gz`)                                |
-| Delimited text    | `.tsv`, `.csv` (plus `.gz`)                                 |
+| Plain text        | `.txt`, `.text`, `.log` (plus `.gz` / `.zst` / `.bz2` / `.xz`) — and **the fallback for any file no other format claims**: if a file's extension matches nothing and its content is no format vv knows (a binary format by its first bytes, a VCF, GFF or SAM by its header line: those open as what they are), the first 8 KiB are sniffed and, if they look like text, the file is shown as text, or as a table when it is clearly tab-separated ([rules](#which-files-count-as-text)) (with a one-line note on stderr saying so, unless the file has no extension at all — a bare `README` should not nag). The extension list is deliberately short: `.py`, `.c`, `.conf`, `.toml`, `.rst` all reach the same reader through the sniff, and claiming them in `--formats` would advertise vv as a code viewer with no highlighting. Modelled internally as one `utf8` column named `line`, which is why `--filter 'line contains "ERROR"'` is grep and `--count` is `wc -l`. |
+| Sequences (FASTA) | `.fa`, `.fasta`, `.fna`, `.faa`, `.ffn`, `.frn` (plus `.gz` / `.zst` / `.bz2` / `.xz`) |
+| Sequencing reads  | `.fq`, `.fastq` (plus `.gz` / `.zst` / `.bz2` / `.xz`) |
+| Delimited text    | `.tsv`, `.csv` (plus `.gz` / `.zst` / `.bz2` / `.xz`); a `.txt` or unknown extension with tab-separated columns too ([rules](#which-files-count-as-text)) |
 | JSON / NDJSON     | `.json`, `.ndjson`, `.jsonl`, `.geojson`, `.ipynb`, `.har` (plus `.gz` / `.zst` / `.bz2` / `.xz`, and JSON on stdin, recognised by its content) are documents: on a pipe `vv x.json` prints the document re-indented (`--pretty`) and `--json-paths` prints `path = value` lines — see *JSON documents*. With a table flag (an export, a report, `--filter`, `-n`, `--table`, `--no-tree`) the file is read as records via Arrow's streaming JSON reader. Two shapes are accepted: a top-level array of objects `[{…},{…}]` (pretty-printed or compact), and newline-delimited / concatenated objects (JSON Lines). The array form is unwrapped into records by a small stream filter — it drops the enclosing `[` `]` and turns the commas between elements into newlines, tracking string and nesting state so structural characters inside a value are left alone — before Arrow parses it; NDJSON passes straight through. Records need not share a schema: `unexpected_field_behavior = InferType` means Arrow infers the union of all fields and fills the gaps with nulls. Nested objects become `struct` columns and nested arrays become `list` columns, rendered by the same cell formatters as Parquet. Streaming and forward-only, so a file larger than memory still previews. An empty array, an array of scalars, or a field whose type changes between rows is not tabular and errors with a pointer to `--text`, which shows the raw JSON source instead. |
 | Stdin             | `vv -` reads text from stdin as it streams in (auto-decompresses gzip / zstd / bzip2 / xz); a binary format (Parquet, Arrow, BAM, BCF, HDF5, SQLite, xlsx, …) is copied to a temporary file first. Process substitution (`vv <(zcat x.parquet.gz)`) works the same way. A CSV / TSV is read as the file would be: a missing header, R's row names and `007` are recognised. `--tags` reads a SAM or BAM from stdin |
 
-Unknown extensions are auto-detected by magic bytes (Parquet, Arrow IPC file
-and stream, Feather, BAM/BCF/CRAM) or delimiter heuristic (TSV vs. CSV).
+A file with an unknown extension is identified by its content: a binary format
+by its first bytes, a text format by its header or first lines. What is left is
+a table when it is clearly tab-separated, else text ([rules](#which-files-count-as-text)).
 
 Every tab of these files — matrices, frames, Loom `cells` / `genes`, Cell Ranger
 `features` / `barcodes` — holds every row and column, read in blocks on demand.
@@ -348,7 +349,9 @@ has the same number of tabs, over two lines or more, after any leading `#`
 lines (R's header, one column shorter, counts too). A note on stderr says so;
 `--text` shows the lines instead, as does **As text** in vvg. A file with a
 VCF, GFF or SAM header is read as that format. Other separators need `-d`:
-`vv -d ';' export.txt`.
+`vv -d ';' export.txt`. Whether the first row is a header is decided from the
+rows below it; `--header on` / `--header off` says so instead (without one the
+columns are named `f0`, `f1`, …).
 
 ```console
 $ vv kraken.report
@@ -374,8 +377,9 @@ $ echo $?
 ```
 
 stdout stays empty — a partial dump of control bytes can leave a terminal
-unusable. The same rule applies to `cat foo.bin | vv -`. UTF-16/32 gets its
-own message naming `iconv` rather than the generic one, because a NUL-heavy
+unusable. The same rule applies to `cat foo.bin | vv -`. A UTF-16 CSV / TSV
+with a byte-order mark is read as a table; other UTF-16/32 text gets its own
+message naming `iconv` rather than the generic one, because a NUL-heavy
 Windows export is not what "binary file" means to the person who exported it.
 
 ### Flags
@@ -395,7 +399,7 @@ content is still sniffed, so `vv --text foo.bam` is refused.
 
 ```sh
 $ vv --tsv --no-header tests/data/tiny.bed.gz
-chr1	100	200	peak_0	0.0
+chr1	100	200	peak_0	0
 chr1	1100	1200	peak_1	0.05
 ...
 ```
@@ -426,8 +430,8 @@ $ vv --ndjson --select Chromosome,Start tests/data/tiny.lociss
 vv --ndjson reads.fastq.gz | jq 'select(.seq | length > 50)'
 ```
 
-* Scalar Arrow types emit as proper JSON; nested types (list / struct /
-  map) emit as their Python-style string inside a JSON string.
+* Scalar Arrow types emit as proper JSON; a list becomes a JSON
+  array, a struct or a map a JSON object.
 
 ## Markdown output (`--md`, `--markdown`)
 
@@ -993,7 +997,7 @@ MaxEndSoFar  int32   yes
 
 File: tests/data/tiny.lociss
 Format: LociSSD  |  Rows: 5  |  Row groups: 3  |  Compressed: 1.7 KiB
-Created by: parquet-cpp-arrow version 24.0.0
+Created by: parquet-cpp-arrow version 22.0.0
 Metadata:
   lociSSD_manifest = {"format_version": 2, "writer_version": "vv tests/data/generate.py", …} (470 B)
 ```
@@ -1054,7 +1058,7 @@ Rows:          5
 Row groups:    3
 Compressed:    1.7 KiB
 Uncompressed:  1.4 KiB  (ratio: 0.82x)
-Created by:    parquet-cpp-arrow version 24.0.0
+Created by:    parquet-cpp-arrow version 22.0.0
 
 Column       Type    Codec  Compressed  Uncompressed   Ratio  Nulls
 -----------  ------  -----  ----------  ------------  ------  -----
@@ -1101,7 +1105,7 @@ File
   Size: 4_756 bytes (4.6 KiB)
   Rows: 20
   Columns: 5
-  Created by: parquet-cpp-arrow version 24.0.0
+  Created by: parquet-cpp-arrow version 22.0.0
 Parquet
   Row groups: 4 (5 rows each)
   Compressed: 2.1 KiB
@@ -1186,8 +1190,9 @@ $ vv --contigs --tsv reads.bam | sort -k2 -nr        # largest contigs first
 $ vv --contigs --filter 'length > 40000000' calls.vcf.gz
 ```
 
-For the alignment and variant formats — BAM / CRAM / SAM and VCF / BCF —
-`--contigs` lists the reference sequences named in the file's header as a
+For the alignment and variant formats — BAM / CRAM / SAM and VCF / BCF — and
+Picard interval lists, `--contigs` lists the reference sequences named in the
+file's header as a
 two-column `name` / `length` table, and names the genome assembly:
 
 ```
@@ -1738,8 +1743,9 @@ $ zcat huge.tsv.gz | vv --tsv --no-header -      # plain text pipeline
 * Bare `-` reads stdin; a pipe path — process substitution
   (`vv <(zcat foo.parquet.gz)`) or a FIFO — is read the same way.
 * Text streams in. A binary format recognised by its magic bytes (Parquet,
-  Arrow IPC, Feather, ORC, LociSSD, BAM, BCF, CRAM, SQLite, HDF5 / AnnData,
-  NumPy, xlsx, ods, bigWig / bigBed, 2bit) needs random access, so it is
+  Arrow IPC, Feather, ORC, LociSSD, BAM, BCF, CRAM, SQLite, DuckDB, HDF5 /
+  AnnData, zipped Zarr, NumPy, FCS, xlsx, ods, bigWig / bigBed, 2bit) needs
+  random access, so it is
   copied to a temporary file in `$TMPDIR` (default `/tmp`) first; stderr
   names the file, and it is removed when vv exits or is interrupted. A
   bgzipped stream is identified by content (BAM, BCF, VCF, BED, FASTQ,
@@ -1919,7 +1925,8 @@ formatted on one thread.
 ## `--decode-threads N`
 
 Separate knob for Arrow's CPU thread pool, which handles Parquet column
-decode and CSV / TSV parallel parsing. Defaults to `--threads`; raise it
+decode and the parallel steps of a CSV / TSV scan (its parser runs on one
+core). Defaults to `--threads`; raise it
 when cold Parquet reads bottleneck on decompression and the rest of the
 system has idle cores:
 
@@ -1933,8 +1940,8 @@ on `--threads`).
 
 # LociSSD specifics
 
-LociSSD is a Parquet variant for sorted genomic intervals (see
-its format specification is not yet public).
+LociSSD is a Parquet variant for sorted genomic intervals (its format
+specification is not yet public).
 `vv` detects it via the `lociSSD_manifest` key in the Parquet footer:
 
 * Footer reads "Format: LociSSD".
@@ -1942,7 +1949,7 @@ its format specification is not yet public).
   (table, vh, TUI) but kept in `--tsv` / `--csv` / `--json` /
   `--parquet` output so the data round-trips losslessly.
 * `-r chr1:78-99 file.lociss` uses the manifest + Parquet row-group
-  statistics for pruning (spec §7). No external index needed.
+  statistics for pruning. No external index needed.
 
 ## `--validate`
 
@@ -1994,19 +2001,20 @@ compiled into the binary — no external library dependency.
 
 ```sh
 $ vv --schema tests/data/tiny.bb
-+-----+-------------+--------+----------+
-|  #  | name        | type   | nullable |
-+-----+-------------+--------+----------+
-|  0  | chrom       | string | no       |
-|  1  | start       | uint32 | no       |
-|  2  | end         | uint32 | no       |
-|  3  | name        | string | yes      |
-|  4  | score       | uint32 | yes      |
-|  5  | strand      | string | yes      |
-|  6  | signalValue | float  | yes      |
-|  7  | pValue      | float  | yes      |
-|  8  | qValue      | float  | yes      |
-+-----+-------------+--------+----------+
+Column       Type    Nullable
+-----------  ------  --------
+chrom        string  yes
+start        uint32  yes
+end          uint32  yes
+name         string  yes
+score        uint32  yes
+strand       string  yes
+signalValue  float   yes
+pValue       float   yes
+qValue       float   yes
+
+File: tests/data/tiny.bb
+Format: bigBed  |  Chromosomes: 2
 ```
 
 For bigBed, the embedded **autoSql** definition is parsed into typed

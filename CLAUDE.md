@@ -104,7 +104,9 @@ src/core/            annotations (--expand CSQ / ANN, --per-transcript), common 
                      column type, for the exporters), remote (URLs through
                      htslib's hFILE: open_input_file), platform (the calls whose POSIX and
                      Windows forms differ: terminal size, globbing, temp files,
-                     file mapping, console modes)
+                     file mapping, console modes), compress (gzip / zstd / bzip2 / xz input),
+                     compute (--compute), details (--info), features (which format
+                     options a file offers in vvg), sha256 (--fingerprint)
 src/formats/         one file per reader family: parquet, lociss, delimited,
                      htslib (BAM/CRAM/SAM, pileup, BCF, FASTA/FASTQ, --contigs),
                      ucsc (bigWig/bigBed, 2bit), text, json, sqlite, arrow
@@ -115,9 +117,12 @@ src/formats/         one file per reader family: parquet, lociss, delimited,
                      readers use), zarr (a Store over .zarr / .zarr.zip), cooler
                      (Hi-C .cool / .mcool / .scool on HDF5), npz, pod5, rserial
                      (+ rserial.hpp: R's serialization format → object tree)
-                     and rdata (that tree → tabs; R .rds / .RData), wig
+                     and rdata (that tree → tabs; R .rds / .RData), wig, fcs (flow
+                     cytometry), plink (PLINK 1 .bed genotypes), picard (Picard / GATK
+                     metrics), chain (UCSC chain), maf (UCSC multiple alignments)
 src/output/          table (non-interactive table, schema footer), writers
-                     (TSV/CSV/MD/Parquet/Arrow/JSON), reports (--describe, ...)
+                     (TSV/CSV/MD/Parquet/Arrow/JSON), reports (--describe, ...),
+                     compare (--diff, --check)
 src/render/          markdown, image (--heatmap, inline images)
 src/tui/             ncurses viewers (CLI only): tui (table viewer: one TabState per
                      tab, tab_ the one on screen), json_tree, terminal (session,

@@ -8,7 +8,7 @@
 **One command that opens every genomic and tabular file you have, and shows you the data.**
 
 `vv file` — VCF, BAM, AnnData, Parquet, BED, FASTQ, JSON, Excel, SQLite and
-[30-odd more](#formats), plain or compressed. On a terminal it opens an
+[some forty more](#formats), plain or compressed. On a terminal it opens an
 interactive viewer; in a pipe it prints text, TSV, JSON or Parquet. `vvg` is the
 same reader in a desktop window. One static binary, no environment to activate.
 
@@ -24,7 +24,7 @@ More screenshots, one per format: **[docs/formats.md](docs/formats.md)**.
 - **Terminal viewer** — scroll, search (`/`), filter (`&`), sort (`s`), column stats (`S`), record detail (`Enter`), tabs; a folding tree for JSON.
 - **Desktop viewer** — [vvg](docs/vvg.md): the same views in a Qt6 window; table thumbnails in Dolphin, Nautilus, Nemo and Thunar; a Format page and Convert with vv in Dolphin.
 - **Region queries** — `-r chr1:1000-2000` on indexed BAM / CRAM / VCF / BCF / BED / GFF / bigWig / FASTA (`.fai`), and Parquet with chrom / start / end columns.
-- **Filter, select, sort, compute** — `--filter 'QUAL > 30 and FILTER == "PASS"'`, `--select 'chr*,@numeric'`, `--sort POS:desc`, `--compute 'len=end-start'`.
+- **Filter, select, sort, compute** — `--filter 'QUAL > 30 and (FILTER == "PASS" or FILTER is null)'`, `--select 'chr*,@numeric'`, `--sort POS:desc`, `--compute 'len=end-start'`.
 - **Convert** — `--tsv`, `--csv`, `--json`, `--ndjson`, `--md`, `--parquet out.parquet`, `--arrow out.arrow`.
 - **Large files** — reads only what the screen needs, so big Parquet, BAM and JSON files open without a full scan ([benchmarks](docs/BENCHMARKS.md)).
 - **Summaries** — [`--info`](docs/USAGE.md#--info-how-a-file-is-stored) (how a file is stored: row groups, codecs, encodings, headers), `--schema`, `--describe`, `--seq-stats`, `--gt-stats`, `--contigs`, `--value-counts`.
@@ -57,7 +57,7 @@ More screenshots, one per format: **[docs/formats.md](docs/formats.md)**.
 | Nanopore POD5 | `.pod5` | [screens](docs/formats.md#nanopore-pod5) |
 | Parquet, LociSSD | `.parquet` `.lociss` | [screens](docs/formats.md#parquet--arrow--orc) |
 | Arrow IPC / Feather, ORC | `.arrow` `.arrows` `.feather` `.orc` | [screens](docs/formats.md#parquet--arrow--orc) |
-| TSV / CSV | `.tsv` `.csv` | [screens](docs/formats.md#tsv--csv) |
+| TSV / CSV | `.tsv` `.csv`, and a `.txt` or unknown extension with tab-separated columns | [screens](docs/formats.md#tsv--csv) |
 | Excel / OpenDocument | `.xlsx` `.xlsm` `.ods` `.fods` | [screens](docs/formats.md#excel--ods--sqlite) |
 | SQLite | `.sqlite` `.sqlite3` `.db` | [screens](docs/formats.md#excel--ods--sqlite) |
 | DuckDB (optional, needs libduckdb) | `.duckdb` `.ddb` | [screens](docs/formats.md#duckdb) |
@@ -71,8 +71,8 @@ full capability table.
 
 ## Install
 
-Linux and macOS packages for x86_64 and aarch64, and for Windows an installer
-(`.msi`) and a portable `.zip`, are on the
+Linux packages for x86_64 and aarch64, a macOS tarball for Apple Silicon, and
+for Windows an installer (`.msi`) and a portable `.zip` are on the
 [releases page](https://github.com/balwierz/vv/releases/latest) (with `SHA256SUMS`):
 
 ```sh
