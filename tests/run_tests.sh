@@ -7085,6 +7085,28 @@ fi
 assert_exit_code "samples_bad_value" 2 "$VV" --samples wide "$DATA/tiny.samples.bcf"
 assert_exit_code "matrix_bad_value" 2 "$VV" --matrix tall "$DATA/tiny.h5ad"
 
+# A preview parses the rows it shows and few more, however wide the table: the
+# record 150 with a field missing is past the 20 shown (a block sized by the
+# column count reached it, and took twice the time). A full read reports it.
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "$TMP/wide_preview.vcf" <<'PYEOF'
+import sys
+n = 2500
+with open(sys.argv[1], "w", newline="\n") as f:
+    f.write('##fileformat=VCFv4.2\n##INFO=<ID=DP,Number=1,Type=Integer,Description="d">\n'
+            '##FORMAT=<ID=GT,Number=1,Type=String,Description="g">\n')
+    f.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join("S%d" % i for i in range(n)) + "\n")
+    for i in range(1, 2001):
+        f.write("1\t%d\t.\tA\tC\t9\tPASS\tDP=3\tGT\t" % i + "\t".join(["0|1"] * (n - (i == 150))) + "\n")
+PYEOF
+    assert_eq_file_inline "preview_wide_vcf_reads_its_rows" \
+        "$("$VV" -n 20 --tsv --no-header "$TMP/wide_preview.vcf" 2>&1 | cut -f2 | paste -sd, -)" \
+        "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20"
+    assert_exit_code "preview_wide_vcf_schema" 0 "$VV" --schema "$TMP/wide_preview.vcf"
+    assert_exit_code "wide_vcf_full_read_reports_bad_row" 1 "$VV" --tsv "$TMP/wide_preview.vcf"
+    rm -f "$TMP/wide_preview.vcf"
+fi
+
 # A skipped row's line number: the checker finds the first record in the file by
 # its text. A record longer than the 8 KiB buffer it was taken from, or one that
 # ends in CRLF, was never found: the numbers read 0 and the whole file was read

@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `--on-bad-row`, which they turn on, vv looked for the first record by its
   text, and one longer than 8 KB was never found. The line numbers of
   `--bad-rows` read 0 for such a file, and for a VCF with CRLF line ends.
+- The first rows of a wide VCF in the table view, `-n` and `--schema` took
+  twice as long as in 1.39: the block parsed for them grew with the number of
+  samples. A preview now parses the rows it shows and few more: 20 records of
+  that file in 0.12 s and 122 MB instead of 0.55 s and 390 MB, with
+  `--select CHROM,POS` 0.10 s instead of 0.74 s.
 
 ## [1.41.0] - 2026-12-26
 

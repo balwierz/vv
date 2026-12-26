@@ -1469,6 +1469,7 @@ class DelimitedSource : public TabularSource {
     std::shared_ptr<BadRowLog> bad_log_;   // what skip / null did
     std::string bad_rows_path_;            // --bad-rows
     int  parse_threads_  = 1;      // > 1: a full scan, parsed in parallel
+    int64_t preview_rows_ = 0;     // > 0: the run shows that many rows from the top and exits
     int  cut_fields_     = 0;      // > 0: make_reader cuts lines to that many fields
     ColumnNeed need_;              // the columns the run uses (CSV / TSV; see make_reader)
     std::shared_ptr<arrow::Schema> full_schema_;   // every column, when only some are converted
@@ -1660,6 +1661,7 @@ class DelimitedSource : public TabularSource {
         std::vector<std::string> extra_nulls;          // VCF's "."
         int  parse_threads = 1;                        // > 1: a full scan, parsed in parallel
         int  cut_to_fields = 0;                        // > 0: lines are cut to that many fields
+        int64_t preview_rows = 0;                      // > 0: only that many rows are wanted
         const ColumnNeed* need = nullptr;              // convert only the columns it uses
         std::vector<std::pair<std::string, std::shared_ptr<arrow::DataType>>> user_types;  // --types
         std::shared_ptr<arrow::DataType> default_type;                                     // --types '*:T'
@@ -1746,27 +1748,39 @@ class DelimitedSource : public TabularSource {
         const char* nosmall = std::getenv("VV_CSV_NO_SMALL_BLOCKS");
         if (sample > (2 << 20) && !csv_block_set_by_user() &&
             !(nosmall && *nosmall && *nosmall != '0')) {
+            bool pinned = !o.col_names.empty();       // every type is known: the sample only gives line lengths
+            for (const auto& n : o.col_names) pinned = pinned && copts.column_types.count(n);
             std::string buf;
-            while ((int64_t)buf.size() < sample) {
-                ARROW_ASSIGN_OR_RAISE(auto b, input->Read(std::min<int64_t>(4 << 20, sample - (int64_t)buf.size())));
+            bool enough = false;                      // a preview's rows are in, and no type depends on more
+            const int64_t step = o.preview_rows > 0 && pinned ? 1 << 20 : 4 << 20;
+            while ((int64_t)buf.size() < sample && !enough) {
+                ARROW_ASSIGN_OR_RAISE(auto b, input->Read(std::min<int64_t>(step, sample - (int64_t)buf.size())));
                 if (b->size() == 0) break;
                 buf.append(reinterpret_cast<const char*>(b->data()), (size_t)b->size());
+                enough = o.preview_rows > 0 && pinned && (int64_t)buf.size() >= (2 << 20) &&
+                         std::count(buf.begin(), buf.end(), '\n') > o.preview_rows;
             }
-            const bool eof = (int64_t)buf.size() < sample;
+            const bool eof = !enough && (int64_t)buf.size() < sample;
             if (o.bed_notes) drop_bed_notes(&buf, eof);
             RecordScan rs = scan_records(buf, o.delim, o.quoting);
             if (rs.last_end == std::string::npos) rs.last_end = buf.rfind('\n');
             const size_t cut = eof ? buf.size() : rs.last_end;
             if (cut != std::string::npos && cut > 0) {
                 const size_t longest = rs.longest;
-// A block of a wide table holds few rows, and a batch of 2,500
-                // columns costs as much for 200 rows as for 500.
+                // A block of a wide table holds few rows, and a batch of 2,500
+                // columns costs as much for 200 rows as for 500. The viewers wait
+                // for the first block before they show anything: no larger ones.
                 const size_t line_end = std::min(buf.find('\n'), buf.size());
                 const int64_t columns = 1 + std::count(buf.begin(), buf.begin() + (ptrdiff_t)line_end, o.delim);
-                const int64_t small = std::clamp<int64_t>(std::max<int64_t>(16 * (int64_t)longest, 2048 * columns) + 1,
-                                                          2 << 20, sample);
-                bool pinned = !o.col_names.empty();
-                for (const auto& n : o.col_names) pinned = pinned && copts.column_types.count(n);
+                const int64_t wide = o.parse_threads > 1 || stream_is_forward_only() ? 2048 * columns : 0;
+                int64_t small = std::clamp<int64_t>(std::max<int64_t>(16 * (int64_t)longest, wide) + 1,
+                                                    2 << 20, sample);
+                // A preview parses one block, whatever its rows take of it: make
+                // it hold those rows and few more. A file that ended within the
+                // sample keeps its blocks, and with them the row count shown.
+                if (o.preview_rows > 0 && !eof && o.preview_rows < sample / (int64_t)(longest + 1))
+                    small = std::min(small, std::max<int64_t>(std::max<int64_t>(16, o.preview_rows + 2) *
+                                                                  (int64_t)(longest + 1), 256 << 10));
                 std::shared_ptr<arrow::Schema> typed;     // every column's name and type
                 if (small < sample && !pinned) {
                     auto probe_in = std::make_shared<arrow::io::BufferReader>(
@@ -2133,6 +2147,7 @@ public:
         self->kind_      = kind;
         self->vcf_sites_only_ = hints.vcf_sites_only && kind == DelimKind::VCF;
         self->parse_threads_  = std::max(1, hints.parse_threads);
+        self->preview_rows_   = hints.preview_rows;
         if (kind == DelimKind::CSV || kind == DelimKind::TSV) self->need_ = hints.columns;
         if ((hints.on_bad_row == "skip" || hints.on_bad_row == "null") && kind != DelimKind::Mtx) {
             self->on_bad_row_ = hints.on_bad_row;
@@ -2827,6 +2842,13 @@ private:
         ro.extra_nulls      = std::move(extra_nulls);
         ro.parse_threads    = self->parse_threads_;
         ro.cut_to_fields    = self->cut_fields_;
+        ro.preview_rows     = self->preview_rows_;
+        // A VCF that declares no keys takes them from its first chunk.
+        if (kind == DelimKind::VCF)
+            for (const char* decl : {"##INFO=", "##FORMAT="})
+                if (std::none_of(self->preamble_lines_.begin(), self->preamble_lines_.end(),
+                                 [&](const std::string& l) { return l.rfind(decl, 0) == 0; }))
+                    ro.preview_rows = 0;
         ro.need             = self->need_.active ? &self->need_ : nullptr;
         ro.user_types       = self->user_types_;
         ro.default_type     = self->user_default_;

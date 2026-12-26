@@ -1279,8 +1279,27 @@ static ColumnNeed csv_column_need(const Config& cfg) {
     return n;
 }
 
+// The rows a run shows when it prints the first ones and exits (the table
+// view, -n with an export); 0 when it reads on, or cannot be judged here: a
+// filter or a report reads until it has enough, a sort reads everything, the
+// viewers scroll. --expand of anything but INFO names its columns after the
+// first chunk, which must stay the size it is without a preview.
+static int64_t delimited_preview_rows(const Config& cfg, DelimKind dk) {
+    const bool names_only = cfg.schema_only || cfg.list_columns;   // no row at all
+    if (cfg.interactive || (cfg.head_rows <= 0 && !names_only) || delimited_full_scan_run(cfg)) return 0;
+    if (!cfg.head_rows_set && !stream_is_forward_only()) return 0;
+    if (cfg.list_tabs || cfg.stats_only || cfg.info || cfg.count ||
+        cfg.describe || !cfg.unique_cols.empty() || cfg.distinct || cfg.sample_n > 0 || cfg.tail_rows_set ||
+        !cfg.sort_col.empty() || !cfg.filter_expr.empty() || cfg.heatmap || cfg.validate || cfg.diff ||
+        cfg.check || cfg.fingerprint || cfg.per_transcript)
+        return 0;
+    if (!cfg.expand_col.empty() && !(dk == DelimKind::VCF && cfg.expand_col == "INFO")) return 0;
+    return names_only ? 1 : cfg.head_rows;
+}
+
 static DelimitedHints delimited_hints(const Config& cfg, DelimKind dk) {
     DelimitedHints h;
+    h.preview_rows = delimited_preview_rows(cfg, dk);
     h.on_bad_row = cfg.on_bad_row;
     h.bad_rows_path = cfg.bad_rows_path;
     if (dk == DelimKind::CSV || dk == DelimKind::TSV) h.col_types = cfg.col_types;

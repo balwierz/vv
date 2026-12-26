@@ -1134,6 +1134,7 @@ std::shared_ptr<arrow::Table> batch_slice_to_table(
 // (stream_forward_only); a viewer scrolls back over 64.
 inline std::atomic<int> g_stream_batches{64};
 inline void stream_forward_only() { g_stream_batches = 4; }
+inline bool stream_is_forward_only() { return g_stream_batches == 4; }
 inline int stream_batch_cap() {
     static const int asked = [] {
         const char* e = std::getenv("VV_STREAM_BATCH_CAP");
@@ -1250,10 +1251,13 @@ struct ColumnNeed {
 // them — the run reads no FORMAT / sample column. `parse_threads` > 1: a
 // full scan, parsed on that many threads (ParallelCsvReader). `columns`: a
 // CSV / TSV converts only these (ConvertOptions::include_columns); the
-// source's schema is then those columns.
+// source's schema is then those columns. `preview_rows` > 0: the run shows
+// that many rows from the top and exits, so the first block parsed need hold
+// no more than those.
 struct DelimitedHints {
     bool vcf_sites_only = false;
     int  parse_threads  = 1;
+    int64_t preview_rows = 0;
     ColumnNeed columns;
     // --on-bad-row: "skip" / "null" check every row's field count
     // (FieldCountStream); otherwise a malformed row stops the read with an
