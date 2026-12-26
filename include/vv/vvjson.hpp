@@ -84,7 +84,11 @@ struct JsonSearch {
         if (!is_re) for (char c : q) lit += (char)std::tolower((unsigned char)c);
     }
     bool match(std::string_view s) const {
-        if (is_re) return std::regex_search(s.begin(), s.end(), re);
+        if (is_re) {
+            // libc++ throws when a search backtracks too far.
+            try { return std::regex_search(s.begin(), s.end(), re); }
+            catch (const std::regex_error&) { return false; }
+        }
         if (lit.empty() || s.size() < lit.size()) return false;
         for (size_t i = 0; i + lit.size() <= s.size(); ++i) {
             size_t k = 0;

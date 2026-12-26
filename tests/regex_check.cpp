@@ -2,6 +2,8 @@
 // tests/run_tests.sh: TextRegex gives std::regex's answer for every pattern
 // RE2 runs. Random patterns (fixed seed) and a list of written ones, each on
 // random byte strings. Prints the patterns that differ; "N patterns, M by RE2".
+// Left out with libc++: \b and \B, which it gets wrong at the ends of a text
+// (\B matches in "1"), and the texts it gives up on.
 #include "internal.hpp"
 
 #include <cstdio>
@@ -60,11 +62,15 @@ int main() {
         re = std::make_unique<TextRegex>(p);
         ++valid;
         if (!re->linear()) continue;
+#ifdef _LIBCPP_VERSION
+        if (p.find("\\b") != p.npos || p.find("\\B") != p.npos) continue;
+#endif
         ++used;
         for (int i = 0; i < 40; ++i) {
             const std::string t = text();
-            const bool a = std_re->search(t), b = re->search(t);
-            if (a == b) continue;
+            bool gave_up = false;
+            const bool a = std_re->search(t, &gave_up), b = re->search(t);
+            if (a == b || gave_up) continue;
             if (++bad <= 20) {
                 std::printf("differs: '%s' on", p.c_str());
                 for (const unsigned char c : t) std::printf(" %02x", c);

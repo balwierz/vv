@@ -492,7 +492,11 @@ class TableTUI {
     // True if `val` matches the active search (regex or literal substring).
     bool cell_matches(const std::string& val,
                       const std::string& lowered_query) const {
-        if (tab_->search_regex) return std::regex_search(val, *tab_->search_regex);
+        if (tab_->search_regex) {
+            // libc++ throws when a search backtracks too far.
+            try { return std::regex_search(val, *tab_->search_regex); }
+            catch (const std::regex_error&) { return false; }
+        }
         std::string lo = val;
         for (auto& c : lo) c = (char)std::tolower((unsigned char)c);
         return lo.find(lowered_query) != std::string::npos;

@@ -128,12 +128,20 @@ TextRegex::TextRegex(const std::string& pattern, bool std_only) : p_(std::make_u
 
 TextRegex::~TextRegex() = default;
 
-bool TextRegex::search(std::string_view s) const {
+bool TextRegex::search(std::string_view s, bool* gave_up) const {
 #ifdef VV_HAVE_RE2
     if (p_->re2)
         return p_->re2->Match({s.data(), s.size()}, 0, s.size(), re2::RE2::UNANCHORED, nullptr, 0);
 #endif
-    return std::regex_search(s.data(), s.data() + s.size(), p_->std_re);
+    try {
+        return std::regex_search(s.data(), s.data() + s.size(), p_->std_re);
+    } catch (const std::regex_error&) {
+        static std::atomic<bool> told{false};
+        if (gave_up) *gave_up = true;
+        else if (!told.exchange(true))
+            std::fprintf(stderr, "vv: warning: a pattern is too complex for some values, which count as not matching\n");
+        return false;
+    }
 }
 
 bool TextRegex::linear() const {

@@ -51,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `--gt-stats` counts on several threads: 2,504 samples at 10,000 sites take
   0.3 s instead of 0.6 s.
 - `--md` formats on several threads: 1.9 s instead of 6.4 s for 2.2 M rows.
+- macOS: a `~` pattern or a search that backtracks too far ended vv; the value
+  counts as not matching, with a warning.
 
 ## [1.40.1] - 2026-12-25
 

@@ -918,7 +918,9 @@ class TextRegex {
 public:
     explicit TextRegex(const std::string& pattern, bool std_only = false);
     ~TextRegex();
-    bool search(std::string_view s) const;
+    // False also when std::regex gives up on `s` (libc++ stops a search that
+    // backtracks too far): sets *gave_up, or without it says so once on stderr.
+    bool search(std::string_view s, bool* gave_up = nullptr) const;
     bool linear() const;                 // RE2 runs it
 private:
     struct Impl;
