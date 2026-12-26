@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- The viewers took 6 s to show the first rows of a VCF with thousands of
+  samples (1000 Genomes chr22: now 0.2 s). To number the file's lines for
+  `--on-bad-row`, which they turn on, vv looked for the first record by its
+  text, and one longer than 8 KB was never found. The line numbers of
+  `--bad-rows` read 0 for such a file, and for a VCF with CRLF line ends.
+
 ## [1.41.0] - 2026-12-26
 
 ### Added

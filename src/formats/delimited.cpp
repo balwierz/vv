@@ -2287,18 +2287,20 @@ public:
     }
 
     // The line number (1-based) of the first line of `path` equal to `text`,
-    // reading the decoded file from its start; 0 when not found in its first
-    // million lines. Where a preamble stripper's first data line sits.
-    static int64_t physical_line_of(const std::string& path, bool is_gz, const std::string& text) {
+    // or starting with it when `cut` (a stripper's buffer ends within a long
+    // record), reading the decoded file from its start; 0 when not found in
+    // its first million lines. Where a preamble stripper's first data line sits.
+    static int64_t physical_line_of(const std::string& path, bool is_gz, std::string text, bool cut) {
         std::shared_ptr<arrow::io::RandomAccessFile> raw;
         std::shared_ptr<arrow::io::InputStream> in;
         if (!open_stream(path, is_gz, &raw, &in).empty()) return 0;
+        std::erase(text, '\r');                 // as LineReader gives the lines
         LineReader lr(in);
         std::string line;
         for (int64_t n = 1; n <= 1000000; ++n) {
             const bool ok = lr.read_line(&line);
             if (!ok && line.empty()) return 0;
-            if (line == text) return n;
+            if (cut ? line.starts_with(text) : line == text) return n;
             if (!ok) return 0;
         }
         return 0;
@@ -2313,19 +2315,28 @@ public:
                (dialect_ == TsvDialect::None || dialect_ == TsvDialect::Gct || dialect_ == TsvDialect::Maf);
     }
     // --on-bad-row skip / null: check each line's field count (see
-    // FieldCountStream); `first` is the stream's first line, to number the
-    // file's lines from. A region query reads records, not file lines: none.
+    // FieldCountStream); `first` is the stream's first line, with its newline
+    // unless it was cut (first_line_nl), to number the file's lines from. A
+    // region query reads records, not file lines: none.
     std::shared_ptr<arrow::io::InputStream> guard_fields(std::shared_ptr<arrow::io::InputStream> in,
                                                          bool is_gz, int expected, bool short_only,
                                                          char comment, const std::string& first) {
         if (!bad_log_ || region_applied_) return in;
-        const int64_t line = first.empty() ? 1 : physical_line_of(path_, is_gz, first);
+        const bool cut = !first.ends_with('\n');
+        const int64_t line = first.empty() ? 1
+                             : physical_line_of(path_, is_gz, cut ? first : first.substr(0, first.size() - 1), cut);
         return std::make_shared<FieldCountStream>(std::move(in), delimiter_, quoted_fields(), expected,
                                                   short_only, comment, on_bad_row_ == "null", line, bad_log_,
                                                   kind_ == DelimKind::BED);
     }
     static std::string first_line_of(const std::string& put_back) {
         return put_back.substr(0, put_back.find('\n'));
+    }
+    // The same with its newline, which is missing when put_back holds only the
+    // start of the line (guard_fields).
+    static std::string first_line_nl(const std::string& put_back) {
+        const size_t nl = put_back.find('\n');
+        return nl == std::string::npos ? put_back : put_back.substr(0, nl + 1);
     }
 
     // Stop and drain the reader's read-ahead (see ReadGate).
@@ -2520,7 +2531,7 @@ private:
                     self->cut_fields_ = 8;
                 } else if (self->vcf_sites_only_ && col_names.size() > 8) {
                     col_names.resize(8);
-                    const std::string first = first_line_of(put_back);
+                    const std::string first = first_line_nl(put_back);
                     std::shared_ptr<arrow::io::InputStream> base =
                         put_back.empty() ? input
                         : std::shared_ptr<arrow::io::InputStream>(
@@ -2535,7 +2546,7 @@ private:
                 self->preamble_lines_ = strip_prefix_preamble(input, '#', &put_back);
                 col_names = {"seqname","source","feature","start","end",
                              "score","strand","frame","attributes"};
-                const std::string first = first_line_of(put_back);
+                const std::string first = first_line_nl(put_back);
                 // Rebuild input with put_back then truncate to 9 fields
                 std::shared_ptr<arrow::io::InputStream> base =
                     put_back.empty() ? input
@@ -2558,7 +2569,7 @@ private:
                 }
                 col_names = {"QNAME","FLAG","RNAME","POS","MAPQ",
                              "CIGAR","RNEXT","PNEXT","TLEN","SEQ","QUAL"};
-                const std::string first = first_line_of(put_back);
+                const std::string first = first_line_nl(put_back);
                 std::shared_ptr<arrow::io::InputStream> base =
                     put_back.empty() ? input
                     : std::shared_ptr<arrow::io::InputStream>(
@@ -2635,7 +2646,7 @@ private:
         }
 
         // BED non-gz: put_back still handled here; GFF/SAM already cleared it above.
-        const std::string first_data = first_line_of(put_back);
+        const std::string first_data = first_line_nl(put_back);
         if (!put_back.empty())
             input = std::make_shared<PrependInputStream>(std::move(put_back), input);
         if (kind == DelimKind::BED || kind == DelimKind::Mpileup)

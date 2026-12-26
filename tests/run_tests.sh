@@ -7085,6 +7085,31 @@ fi
 assert_exit_code "samples_bad_value" 2 "$VV" --samples wide "$DATA/tiny.samples.bcf"
 assert_exit_code "matrix_bad_value" 2 "$VV" --matrix tall "$DATA/tiny.h5ad"
 
+# A skipped row's line number: the checker finds the first record in the file by
+# its text. A record longer than the 8 KiB buffer it was taken from, or one that
+# ends in CRLF, was never found: the numbers read 0 and the whole file was read
+# before the first row was shown (6 s for a VCF of 2,504 samples).
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "$TMP" <<'PYEOF'
+import sys
+def write(name, n, eol):
+    cols = "#CHROM POS ID REF ALT QUAL FILTER INFO FORMAT".split() + ["S%d" % i for i in range(n)]
+    rows = ["\t".join(["1", str(i), ".", "A", "C", "9", "PASS", "DP=3", "GT"] + ["0|1"] * (n - (i == 5)))
+            for i in range(1, 11)]
+    with open(sys.argv[1] + "/" + name, "w", newline="") as f:
+        f.write(eol.join(["##fileformat=VCFv4.2", '##INFO=<ID=DP,Number=1,Type=Integer,Description="d">',
+                          '##FORMAT=<ID=GT,Number=1,Type=String,Description="g">', "\t".join(cols)] + rows) + eol)
+write("badrow_short.vcf", 3, "\n")
+write("badrow_crlf.vcf", 3, "\r\n")
+write("badrow_long.vcf", 4000, "\n")
+PYEOF
+    for f in short crlf long; do
+        "$VV" --on-bad-row skip --bad-rows "$TMP/badrow.txt" --tsv "$TMP/badrow_$f.vcf" >/dev/null 2>&1
+        assert_eq_file_inline "bad_row_line_number_$f" "$(cut -f1-3 "$TMP/badrow.txt")" "$(printf '9\t1\t5')"
+    done
+    rm -f "$TMP"/badrow*
+fi
+
 # file_features / tab_traits (libvvcore): which format options a file and its
 # tabs offer — what vvg shows under the tab bar.
 FC="$(dirname "$VV")/features_check"
