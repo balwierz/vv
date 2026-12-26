@@ -1,5 +1,5 @@
 {% set name = "vv" %}
-{% set version = "1.40.1" %}
+{% set version = "1.41.0" %}
 
 package:
   name: {{ name }}

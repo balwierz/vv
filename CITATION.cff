@@ -27,6 +27,6 @@ keywords:
   - cli
   - viewer
 license: MIT
-version: "1.40.1"
-date-released: "2026-12-25"
+version: "1.41.0"
+date-released: "2026-12-26"
 doi: "10.5281/zenodo.23365944"

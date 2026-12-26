@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.41.0] - 2026-12-26
+
 ### Added
 - `--filter` (and `&`, vvg's Filter box) takes parentheses and `not`, and
   compares two columns: `QUAL > 30 and not (end < start or FILTER == "q10")`.
