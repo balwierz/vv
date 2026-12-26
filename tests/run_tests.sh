@@ -7146,7 +7146,7 @@ if [ -x "$FC" ]; then
     FOUT=$("$FC" "$DATA/tiny.bam" "$DATA/tiny.noseq.bam" "$DATA/tiny.samples.bcf" "$DATA/tiny.vcf" \
                  "$DATA/tiny.gtf" "$DATA/tiny.bed.gz" "$DATA/tiny.csv" "$DATA/tiny.parquet" \
                  "$DATA/tiny.h5ad" "$DATA/tiny.slices.npz" "$DATA/tiny.sparse.RData" \
-                 "$DATA/tiny.sto" "$DATA/tiny.aligned.fa" \
+                 "$DATA/tiny.sto" "$DATA/tiny.aligned.fa" "$DATA/tiny.2bit" "$DATA/tiny.bw" \
                  --matrix-long "$DATA/tiny.h5ad" 2>&1)
     assert_contains "features_bam"         "$FOUT" "file tiny.bam region=ready pileup=1 tags=1 contigs=1 variants=0 samples=0 expand=- hint=-"
     assert_contains "features_bam_noindex" "$FOUT" "file tiny.noseq.bam region=needs-index pileup=1 tags=1 contigs=1 variants=0 samples=0 expand=- hint=a region needs an index: samtools index"
@@ -7154,6 +7154,9 @@ if [ -x "$FC" ]; then
     assert_contains "features_vcf_scan"    "$FOUT" "file tiny.vcf region=ready pileup=0 tags=0 contigs=0 variants=1 samples=0 expand=INFO hint=no tabix index: a region reads the whole file"
     assert_contains "features_gtf"         "$FOUT" "file tiny.gtf region=ready pileup=0 tags=0 contigs=0 variants=0 samples=0 expand=attributes"
     assert_contains "features_bed_tabix"   "$FOUT" "file tiny.bed.gz region=ready pileup=0 tags=0 contigs=0 variants=0 samples=0 expand=- hint=-"
+    # The 2bit reader lists the sequences and takes no region; bigWig does.
+    assert_contains "features_2bit"        "$FOUT" "file tiny.2bit region=none"
+    assert_contains "features_bigwig"      "$FOUT" "file tiny.bw region=ready"
     assert_contains "features_csv"         "$FOUT" "file tiny.csv region=none pileup=0"
     # The format_table() row and family each file's extension names.
     assert_contains "features_format_bam"  "$FOUT" "format BAM / CRAM alignments family=Alignments (BAM, CRAM, SAM, PAF, pileup)"

@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   samples. A preview now parses the rows it shows and few more: 20 records of
   that file in 0.12 s and 122 MB instead of 0.55 s and 390 MB, with
   `--select CHROM,POS` 0.10 s instead of 0.74 s.
+- vvg offered a Region for 2bit files, whose reader has none and showed the
+  whole file.
 
 ## [1.41.0] - 2026-12-26
 

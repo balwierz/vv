@@ -119,7 +119,7 @@ FileFeatures file_features(const std::string& path) {
             f.region = FileFeatures::Region::NeedsIndex;
             f.region_hint = "a region needs an index: samtools faidx " + quoted;
         }
-    } else if (ext({".bb", ".bigBed", ".bw", ".bigWig", ".2bit"}, false) || ext({".wig", ".chain"}) ||
+    } else if (ext({".bb", ".bigBed", ".bw", ".bigWig"}, false) || ext({".wig", ".chain"}) ||
                ext({".cool", ".mcool", ".scool", ".lociss"}, false) ||
                ext({".gb", ".gbk", ".gbff", ".genbank", ".embl"})) {
         f.region = FileFeatures::Region::Ready;
