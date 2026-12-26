@@ -223,8 +223,10 @@ error:
 
 //Returns NULL and sets nOverlaps to >0 on error, otherwise nOverlaps is the number of file offsets returned
 //The output needs to be free()d if not NULL (likewise with *sizes)
-static bwOverlapBlock_t *overlapsNonLeaf(bigWigFile_t *fp, bwRTreeNode_t *node, uint32_t tid, uint32_t start, uint32_t end) {
+static bwOverlapBlock_t *overlapsNonLeaf(bigWigFile_t *fp, bwRTreeNode_t *node, uint32_t tid, uint32_t start, uint32_t end, int depth) {
     uint16_t i;
+    //LOCAL PATCH (vv): a node may name itself, or one above it, as its child.
+    if(depth > 16) return NULL;
     bwOverlapBlock_t *nodeBlocks, *output = calloc(1, sizeof(bwOverlapBlock_t));
     if(!output) return NULL;
 
@@ -249,7 +251,7 @@ static bwOverlapBlock_t *overlapsNonLeaf(bigWigFile_t *fp, bwRTreeNode_t *node, 
         if(node->x.child[i]->isLeaf) { //leaf
             nodeBlocks = overlapsLeaf(node->x.child[i], tid, start, end);
         } else { //non-leaf
-            nodeBlocks = overlapsNonLeaf(fp, node->x.child[i], tid, start, end);
+            nodeBlocks = overlapsNonLeaf(fp, node->x.child[i], tid, start, end, depth+1);
         }
 
         //The output is processed the same regardless of leaf/non-leaf
@@ -274,7 +276,7 @@ error:
 //The output must be free()d
 bwOverlapBlock_t *walkRTreeNodes(bigWigFile_t *bw, bwRTreeNode_t *root, uint32_t tid, uint32_t start, uint32_t end) {
     if(root->isLeaf) return overlapsLeaf(root, tid, start, end);
-    return overlapsNonLeaf(bw, root, tid, start, end);
+    return overlapsNonLeaf(bw, root, tid, start, end, 0);
 }
 
 //In reality, a hash or some sort of tree structure is probably faster...
@@ -478,7 +480,7 @@ bwOverlappingIntervals_t *bwGetOverlappingIntervalsCore(bigWigFile_t *fp, bwOver
 
             if(end <= ostart || start >= oend) continue;
             //Push the overlap
-            if(!pushIntervals(output, start, end, value)) goto error;
+            if(!pushIntervals(output, start, end, value)) { output = NULL; goto error; } //LOCAL PATCH (vv): already freed
         }
     }
 
@@ -498,7 +500,7 @@ bbOverlappingEntries_t *bbGetOverlappingEntriesCore(bigWigFile_t *fp, bwOverlapB
     uint64_t i;
     int compressed = 0, rv, slen;
     uLongf sz = fp->hdr->bufSize, tmp = 0;
-    void *buf = NULL, *bufEnd = NULL, *compBuf = NULL;
+    void *buf = NULL, *bufEnd = NULL, *compBuf = NULL, *base = NULL;
     uint32_t entryTid = 0, start = 0, end;
     char *str;
     bbOverlappingEntries_t *output = calloc(1, sizeof(bbOverlappingEntries_t));
@@ -532,6 +534,7 @@ bbOverlappingEntries_t *bbGetOverlappingEntriesCore(bigWigFile_t *fp, bwOverlapB
             buf = compBuf;
             tmp = o->size[i]; //TODO: Is this correct? Do non-gzipped bigBeds exist?
         }
+        base = buf;
 
         bufEnd = (char*)buf + tmp;
         while(buf < bufEnd) {
@@ -560,10 +563,10 @@ bbOverlappingEntries_t *bbGetOverlappingEntriesCore(bigWigFile_t *fp, bwOverlapB
             if(start >= oend) break;
 
             //Push the overlap
-            if(!pushBBIntervals(output, start, end, str, withString)) goto error;
+            if(!pushBBIntervals(output, start, end, str, withString)) { output = NULL; goto error; } //LOCAL PATCH (vv): already freed
         }
 
-        buf = (char*)bufEnd - tmp; //reset the buffer pointer
+        buf = base; //reset the buffer pointer
     }
 
     if(compressed && buf) free(buf);
@@ -572,7 +575,9 @@ bbOverlappingEntries_t *bbGetOverlappingEntriesCore(bigWigFile_t *fp, bwOverlapB
 
 error:
     fprintf(stderr, "[bbGetOverlappingEntriesCore] Got an error\n");
-    buf = (char*)bufEnd - tmp;
+    //LOCAL PATCH (vv): bufEnd - tmp is not the buffer once uncompress() has
+    //failed on a later block (tmp is then its new size), nor on the first one.
+    if(base) buf = base;
     if(output) bbDestroyOverlappingEntries(output);
     if(compressed && buf) free(buf);
     if(compBuf) free(compBuf);

@@ -2955,6 +2955,12 @@ if bb_tool and bw_tool:
                    'uint thickEnd; "t"\nuint reserved; "colour"\nfloat pValue; "p"\ndouble qValue; "q"\n)\n')
     subprocess.run([bb_tool, "-tab", "-type=bed9+2", "-as=" + str(cas),
                     str(cbed), str(sizes), str(HERE / "tiny.color.bb")], check=True)
+    # tiny.array.bb: arrays, as BED12 and the gene prediction tables declare.
+    cbed.write_text("chr1\t100\t1100\ttx1\t2\t10,20,\ta,b,\n")
+    cas.write_text('table arrays\n"arrays"\n(\nstring chrom; "c"\nuint chromStart; "s"\nuint chromEnd; "e"\n'
+                   'string name; "n"\nint blockCount; "b"\nint[blockCount] blockSizes; "b"\nstring[blockCount] names; "n"\n)\n')
+    subprocess.run([bb_tool, "-tab", "-type=bed4+3", "-as=" + str(cas),
+                    str(cbed), str(sizes), str(HERE / "tiny.array.bb")], check=True)
     cbed.unlink(); cas.unlink()
     # bigWig from a bedGraph.
     bg = HERE / "_signal.bedGraph"

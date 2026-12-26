@@ -5,7 +5,7 @@
 #include <string.h>
 #include <stdio.h>
 
-static uint64_t readChromBlock(bigWigFile_t *bw, chromList_t *cl, uint32_t keySize);
+static uint64_t readChromBlock(bigWigFile_t *bw, chromList_t *cl, uint32_t keySize, int depth);
 
 //Return the position in the file
 long bwTell(bigWigFile_t *fp) {
@@ -58,7 +58,8 @@ void bwCleanup() {
 static bwZoomHdr_t *bwReadZoomHdrs(bigWigFile_t *bw) {
     if(bw->isWrite) return NULL;
     uint16_t i;
-    bwZoomHdr_t *zhdr = malloc(sizeof(bwZoomHdr_t));
+    //LOCAL PATCH (vv): calloc; a header cut short left idx unset for the error path.
+    bwZoomHdr_t *zhdr = calloc(1, sizeof(bwZoomHdr_t));
     if(!zhdr) return NULL;
     uint32_t *level = malloc(bw->hdr->nLevels * sizeof(uint64_t));
     if(!level) {
@@ -96,9 +97,10 @@ static bwZoomHdr_t *bwReadZoomHdrs(bigWigFile_t *bw) {
     return zhdr;
 
 error:
-    for(i=0; i<bw->hdr->nLevels; i++) {
+    if(zhdr->idx) for(i=0; i<bw->hdr->nLevels; i++) {
         if(zhdr->idx[i]) bwDestroyIndex(zhdr->idx[i]);
     }
+    free(zhdr->idx);
     free(zhdr);
     free(level);
     free(dataOffset);
@@ -187,7 +189,9 @@ static uint64_t readChromLeaf(bigWigFile_t *bw, chromList_t *cl, uint32_t valueS
     char *chrom = NULL;
 
     if(bwRead((void*) &nVals, sizeof(uint16_t), 1, bw) != 1) return -1;
-    chrom = calloc(valueSize+1, sizeof(char));
+    //LOCAL PATCH (vv): the key size is the file's; 0xffffffff + 1 allocated nothing.
+    if(valueSize > 65535) return -1;
+    chrom = calloc((size_t) valueSize+1, sizeof(char));
     if(!chrom) return -1;
 
     for(i=0; i<nVals; i++) {
@@ -216,25 +220,29 @@ error:
     return -1;
 }
 
-static uint64_t readChromNonLeaf(bigWigFile_t *bw, chromList_t *cl, uint32_t keySize) {
-    uint64_t offset , rv = 0, previous;
+static uint64_t readChromNonLeaf(bigWigFile_t *bw, chromList_t *cl, uint32_t keySize, int depth) {
+    uint64_t offset , rv = 0, previous, n;
     uint16_t nVals, i;
 
     if(bwRead((void*) &nVals, sizeof(uint16_t), 1, bw) != 1) return -1;
+    //LOCAL PATCH (vv): a node may name itself, or one above it, as its child.
+    if(depth > 16) return -1;
 
     previous = bwTell(bw) + keySize;
     for(i=0; i<nVals; i++) {
         if(bwSetPos(bw, previous)) return -1;
         if(bwRead((void*) &offset, sizeof(uint64_t), 1, bw) != 1) return -1;
         if(bwSetPos(bw, offset)) return -1;
-        rv += readChromBlock(bw, cl, keySize);
+        n = readChromBlock(bw, cl, keySize, depth+1);
+        if(n == (uint64_t) -1) return -1;
+        rv += n;
         previous += 8 + keySize;
     }
 
     return rv;
 }
 
-static uint64_t readChromBlock(bigWigFile_t *bw, chromList_t *cl, uint32_t keySize) {
+static uint64_t readChromBlock(bigWigFile_t *bw, chromList_t *cl, uint32_t keySize, int depth) {
     uint8_t isLeaf, padding;
 
     if(bwRead((void*) &isLeaf, sizeof(uint8_t), 1, bw) != 1) return -1;
@@ -243,7 +251,7 @@ static uint64_t readChromBlock(bigWigFile_t *bw, chromList_t *cl, uint32_t keySi
     if(isLeaf) {
         return readChromLeaf(bw, cl, keySize);
     } else { //I've never actually observed one of these, which is good since they're pointless
-        return readChromNonLeaf(bw, cl, keySize);
+        return readChromNonLeaf(bw, cl, keySize, depth);
     }
 }
 
@@ -275,9 +283,12 @@ static chromList_t *bwReadChromList(bigWigFile_t *bw) {
     if(bwRead((void*) &magic, sizeof(uint32_t), 1, bw) != 1) goto error;
 
     //Read in the blocks
-    rv = readChromBlock(bw, cl, keySize);
+    rv = readChromBlock(bw, cl, keySize, 0);
     if(rv == (uint64_t) -1) goto error;
     if(rv != itemCount) goto error;
+    //LOCAL PATCH (vv): a repeated chromId leaves another entry NULL, which
+    //bwGetTid() hands to strcmp().
+    for(rv=0; rv<itemCount; rv++) if(!cl->chrom[rv]) goto error;
 
     return cl;
 

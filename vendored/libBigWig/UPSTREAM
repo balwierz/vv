@@ -24,6 +24,14 @@ local patches (re-apply after any re-vendor; grep "LOCAL PATCH (vv)"):
               both arrays are calloc'd to the file's own itemCount, so a
               crafted chromosome B-tree corrupts the heap at open. Also frees
               a duplicated chromId's earlier bwStrdup() instead of leaking it.
+              bwReadChromList(): refuse a list with a chromId missing (its
+              name stays NULL). readChromLeaf(): bound the key size.
+              readChromNonLeaf(): bound the depth. bwReadZoomHdrs(): no
+              uninitialised idx on the error path.
+  bwValues.c  overlapsNonLeaf(): bound the depth. bbGetOverlappingEntriesCore():
+              free the buffer itself on the error path. Both Core functions:
+              the list that push...Intervals() freed is not freed again.
+  bwStats.c   getVals(): whole records only.
               Not reported upstream yet; present in 0.4.8.
 
           Update by re-running:

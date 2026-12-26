@@ -5015,6 +5015,29 @@ assert_eq_file_inline "psl_stdin" "$("$VV" --count - < "$PSL")" "2"
 cp "$PSL" "$TMP/psl_out.txt"
 assert_eq_file_inline "psl_by_content" "$("$VV" --count "$TMP/psl_out.txt")" "2"
 
+# An autoSql array column of a bigBed is text, also for the writers.
+if [ -f "$DATA/tiny.array.bb" ]; then
+    "$VV" --parquet "$TMP/array.parquet" "$DATA/tiny.array.bb" >/dev/null 2>&1
+    assert_eq_file_inline "bigbed_array_parquet" "$("$VV" --csv --no-header --select name,blockSizes,names "$TMP/array.parquet")" 'tx1,"10,20,","a,b,"'
+fi
+
+# An EMBL ID line without a name, a chromosome list that names one twice: both
+# ended vv with a signal.
+printf 'ID   ; SV 1; linear; DNA; ; SYN; 4 BP.\nSQ   Sequence 4 BP;\n     acgt        4\n//\n' > "$TMP/noname.embl"
+assert_exit_code "embl_id_without_name" 0 "$VV" --count "$TMP/noname.embl"
+if [ -f "$DATA/tiny.bw" ]; then
+    python3 - "$DATA/tiny.bw" "$TMP/twice.bw" <<'PYEOF'
+import struct, sys
+b = bytearray(open(sys.argv[1], "rb").read())
+tree = struct.unpack_from("<Q", b, 8)[0]
+key = struct.unpack_from("<I", b, tree + 8)[0]
+first = tree + 32 + 4 + key                      # the first item's chromId
+b[first + key + 8:first + key + 12] = b[first:first + 4]
+open(sys.argv[2], "wb").write(b)
+PYEOF
+    assert_exit_code "bigwig_chrom_twice" 1 "$VV" --count "$TMP/twice.bw"
+fi
+
 # SQLite identifier quoting: a table named a"b (embedded double quote) must be
 # read, not produce the malformed/injectable SQL `"a"b"`. Exercises the PRAGMA,
 # the SELECT * and the lazy COUNT(*) — all of which quote the table name.

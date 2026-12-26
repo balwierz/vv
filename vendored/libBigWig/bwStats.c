@@ -96,7 +96,8 @@ static struct vals_t *getVals(bigWigFile_t *fp, bwOverlapBlock_t *o, int i, uint
     }
 
     p = buf;
-    while(((uLongf) ((char*)p - (char*)buf)) < sz) {
+    //LOCAL PATCH (vv): whole 32-byte records only.
+    while(((uLongf) ((char*)p - (char*)buf)) + 32 <= sz) {
         vtid = p[0];
         vstart = p[1];
         vend = p[2];

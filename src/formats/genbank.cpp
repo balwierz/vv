@@ -189,7 +189,7 @@ std::string parse(const std::string& path, bool embl, std::vector<Record>* out) 
                 for (std::string t; std::getline(ss, t, ';');) f.push_back(trim(t));
                 // Pre-2006 form: ID   AA03518    standard; DNA; FUN; 237 BP.
                 const bool old = !f.empty() && f[0].find_first_of(" \t") != std::string::npos;
-                if (!f.empty()) cur.accession = cur.locus = words(f[0])[0];
+                if (const auto w = f.empty() ? f : words(f[0]); !w.empty()) cur.accession = cur.locus = w[0];
                 for (size_t k = 1; k < f.size(); ++k) {
                     const std::string& t = f[k];
                     if (t.rfind("SV ", 0) == 0) cur.version = cur.accession + "." + trim(t.substr(3));

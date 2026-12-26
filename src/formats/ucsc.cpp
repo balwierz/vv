@@ -76,11 +76,7 @@ class BigSource : public TabularSource {
         std::vector<std::unique_ptr<arrow::ArrayBuilder>> extra_b;  // bigBed extras
         if (is_bb_) {
             for (auto& f : autosql_) {
-                if (f.is_list) {
-                    // list<elem>: builders are awkward; fall back to a
-                    // string column for v1 (TODO: real list builders).
-                    extra_b.emplace_back(new arrow::StringBuilder());
-                } else if (f.arrow_type->id() == arrow::Type::INT8)   extra_b.emplace_back(new arrow::Int8Builder());
+                if (f.arrow_type->id() == arrow::Type::INT8)          extra_b.emplace_back(new arrow::Int8Builder());
                 else if (f.arrow_type->id() == arrow::Type::UINT8)    extra_b.emplace_back(new arrow::UInt8Builder());
                 else if (f.arrow_type->id() == arrow::Type::INT16)    extra_b.emplace_back(new arrow::Int16Builder());
                 else if (f.arrow_type->id() == arrow::Type::UINT16)   extra_b.emplace_back(new arrow::UInt16Builder());
@@ -173,14 +169,7 @@ class BigSource : public TabularSource {
                     for (size_t k = 0; k < autosql_.size(); ++k) {
                         std::string tok = (k < toks.size()) ? toks[k] : std::string();
                         auto& f = autosql_[k];
-                        if (f.is_list) {
-                            // Store raw "a,b,c" string for v1.
-                            ARROW_RETURN_NOT_OK(static_cast<arrow::StringBuilder*>(
-                                extra_b[k].get())->Append(tok));
-                        } else {
-                            ARROW_RETURN_NOT_OK(append_typed(extra_b[k].get(),
-                                f.arrow_type->id(), tok));
-                        }
+                        ARROW_RETURN_NOT_OK(append_typed(extra_b[k].get(), f.arrow_type->id(), tok));
                     }
                     ++count;
                 }
@@ -286,6 +275,9 @@ public:
             // — we already added them above.
             int skip = std::min<int>((int)all_fields.size(), 3);
             for (int i = skip; i < (int)all_fields.size(); ++i) {
+                // An array (`int[blockCount] blockSizes`) keeps its text,
+                // "10,20,", as in a BED file.
+                if (all_fields[i].is_list) all_fields[i].arrow_type = arrow::utf8();
                 // The colour of BED9 and wider: declared `uint reserved` by
                 // UCSC's autoSql, stored as "255,0,0" or as one number.
                 if (i == 8 && (all_fields[i].name == "reserved" || all_fields[i].name == "itemRgb"))
