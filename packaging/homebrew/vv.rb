@@ -2,7 +2,7 @@ class Vv < Formula
   desc "Universal genomic file viewer (Parquet, BAM, VCF, BED, GFF, FASTA, FASTQ, ...)"
   homepage "https://github.com/balwierz/vv"
   url "https://github.com/balwierz/vv/archive/refs/tags/v1.40.1.tar.gz"
-  sha256 "cec5df6bf736c6d6c875d04139c0598834f62311bbf3828572c0933fe9a4ecf5"
+  sha256 "fc6a5ef5e0085c687210f59f9d9ce1152dd1029edd946f4aa7285ab6dfa1c21c"
   license "MIT"
   head "https://github.com/balwierz/vv.git", branch: "main"
 
