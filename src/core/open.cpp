@@ -2211,28 +2211,34 @@ arrow::Status check_column_structure(const arrow::Array& a, const std::string& n
 }
 
 #ifdef VV_FUZZ
-// Write an untrusted buffer to a file named *.<ext> (one per process, reused)
-// and open it the way vv does: open_source() with the default options, then
-// read the head and every chunk; abort when a built table is not valid.
-void source_fuzz_one(const char* ext, const uint8_t* buf, size_t n) {
-    static std::string path;
+// The file named *.<ext> a harness writes its inputs to: one per process and
+// extension, reused.
+static const std::string& fuzz_path(const std::string& ext) {
+    static std::map<std::string, std::string> paths;
+    std::string& path = paths[ext];
     if (path.empty()) {
         // A CRAM's reference is looked up in REF_PATH, by default a URL:
         // no network from a fuzzer.
         set_env("REF_PATH", "/nonexistent/%s", true);
         set_env("REF_CACHE", "/nonexistent/%s", true);
         std::string tmpl = temp_dir() + "/vvfuzz-XXXXXX." + ext;
-        const int fd = make_temp_file(&tmpl, (int)std::strlen(ext) + 1);
+        const int fd = make_temp_file(&tmpl, (int)ext.size() + 1);
         if (fd < 0) std::abort();
         ::close(fd);
         path = tmpl;
     }
-    if (FILE* f = std::fopen(path.c_str(), "wb")) {
-        if (n && std::fwrite(buf, 1, n, f) != n) std::abort();
-        std::fclose(f);
-    } else {
-        std::abort();
-    }
+    return path;
+}
+
+static void fuzz_write(const std::string& path, const uint8_t* buf, size_t n) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f || (n && std::fwrite(buf, 1, n, f) != n)) std::abort();
+    std::fclose(f);
+}
+
+// Open `path` the way vv does: open_source() with the default options, then
+// read the head and every chunk; abort when a built table is not valid.
+static void fuzz_open(const std::string& path) {
     Config cfg;
     cfg.path = path;
     cfg.threads = 1;
@@ -2278,4 +2284,11 @@ void source_fuzz_one(const char* ext, const uint8_t* buf, size_t n) {
         read_tab(*sib, 4);
     }
 }
+
+void source_fuzz_one(const char* ext, const uint8_t* buf, size_t n) {
+    const std::string& path = fuzz_path(ext);
+    fuzz_write(path, buf, n);
+    fuzz_open(path);
+}
+
 #endif
