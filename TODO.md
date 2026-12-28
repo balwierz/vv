@@ -62,8 +62,6 @@ Valid input that is read in part, or shown in a form that is not useful:
   key are handled as in CSV.
 - CSV with CR-only line ends (old Mac exports) is read as one line.
 - NumPy: big-endian (`>i4`) and structured dtypes are refused.
-- Arrow run-end-encoded and list-view columns print Arrow's debug text
-  (`-- run_ends: [1 ] …`, `list_view<item: int32>[1, 2]`).
 - R list columns: a cell is cut at 200 characters in exports too
   (`src/formats/rdata.cpp`).
 - Zarr v2 arrays with filters (Delta, …) are refused, and the message does

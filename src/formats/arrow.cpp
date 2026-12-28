@@ -36,11 +36,196 @@ static arrow::Status check_ipc_batch(const arrow::RecordBatch& b, int64_t rows_b
     return arrow::Status::OK();
 }
 
+// ── Run-end encoded and list-view columns ───────────────────────────────────
+//
+// Two layouts of the same values: a run-end encoded column stores each run
+// once, a list view keeps an offset and a size per list. They are read as the
+// plain column and the plain list they stand for, at any depth, so that every
+// output, filter and sort treats them alike.
+
+static std::shared_ptr<arrow::DataType> plain_type(const std::shared_ptr<arrow::DataType>& t) {
+    const auto child = [&](int i) { return t->field(i)->WithType(plain_type(t->field(i)->type())); };
+    switch (t->id()) {
+        case arrow::Type::RUN_END_ENCODED:
+            return plain_type(static_cast<const arrow::RunEndEncodedType&>(*t).value_type());
+        case arrow::Type::LIST_VIEW:
+        case arrow::Type::LARGE_LIST_VIEW: {
+            auto c = child(0);
+            if (t->id() == arrow::Type::LIST_VIEW) return arrow::list(std::move(c));
+            return arrow::large_list(std::move(c));
+        }
+        case arrow::Type::LIST:
+        case arrow::Type::LARGE_LIST:
+        case arrow::Type::FIXED_SIZE_LIST:
+        case arrow::Type::MAP:
+        case arrow::Type::STRUCT: {
+            arrow::FieldVector fs;
+            bool same = true;
+            for (int i = 0; i < t->num_fields(); ++i) {
+                fs.push_back(child(i));
+                same = same && fs.back()->type() == t->field(i)->type();
+            }
+            if (same) return t;
+            if (t->id() == arrow::Type::LIST)       return arrow::list(fs[0]);
+            if (t->id() == arrow::Type::LARGE_LIST) return arrow::large_list(fs[0]);
+            if (t->id() == arrow::Type::FIXED_SIZE_LIST)
+                return arrow::fixed_size_list(fs[0], static_cast<const arrow::FixedSizeListType&>(*t).list_size());
+            if (t->id() == arrow::Type::MAP)
+                return std::make_shared<arrow::MapType>(fs[0], static_cast<const arrow::MapType&>(*t).keys_sorted());
+            return arrow::struct_(std::move(fs));
+        }
+        default: return t;
+    }
+}
+
+static std::shared_ptr<arrow::Schema> plain_schema(const std::shared_ptr<arrow::Schema>& s) {
+    arrow::FieldVector fs;
+    bool same = true;
+    for (const auto& f : s->fields()) {
+        fs.push_back(f->WithType(plain_type(f->type())));
+        same = same && fs.back()->type() == f->type();
+    }
+    return same ? s : arrow::schema(std::move(fs), s->metadata());
+}
+
+// `times` copies of the values [at, at + len).
+struct Stretch { int64_t at, len, times; };
+
+// What the stretches of `values` amount to, laid end to end. A few bytes can
+// claim any number of rows, so the result is limited: 2^28 values, 1 GiB.
+static arrow::Result<std::shared_ptr<arrow::ArrayData>> lay_out(const std::shared_ptr<arrow::ArrayData>& values,
+                                                                const std::vector<Stretch>& stretches) {
+    if (values->type->id() == arrow::Type::DICTIONARY) {          // the indices; the dictionary stays
+        auto indices = values->Copy();
+        indices->type = static_cast<const arrow::DictionaryType&>(*values->type).index_type();
+        indices->dictionary = nullptr;
+        ARROW_ASSIGN_OR_RAISE(auto out, lay_out(indices, stretches));
+        out = out->Copy();
+        out->type = values->type;
+        out->dictionary = values->dictionary;
+        return out;
+    }
+    if (values->type->id() == arrow::Type::EXTENSION) {
+        auto storage = values->Copy();
+        storage->type = static_cast<const arrow::ExtensionType&>(*values->type).storage_type();
+        ARROW_ASSIGN_OR_RAISE(auto out, lay_out(storage, stretches));
+        out = out->Copy();
+        out->type = values->type;
+        return out;
+    }
+    constexpr int64_t kMaxValues = int64_t(1) << 28, kMaxBytes = int64_t(1) << 30;
+    int64_t total = 0;
+    for (const auto& s : stretches) {
+        if (s.len > 0 && s.times > (kMaxValues - total) / s.len)
+            return arrow::Status::CapacityError("over 2^28 values in one record batch");
+        total += s.len * s.times;
+    }
+    static arrow::ProxyMemoryPool* pool = new arrow::ProxyMemoryPool(arrow::default_memory_pool());
+    const int64_t before = pool->bytes_allocated();
+    std::unique_ptr<arrow::ArrayBuilder> b;
+    ARROW_RETURN_NOT_OK(arrow::MakeBuilderExactIndex(pool, values->type, &b));
+    const arrow::ArraySpan span(*values);
+    for (const auto& s : stretches) {
+        if (s.len <= 0) continue;
+        for (int64_t k = 0; k < s.times; ++k) {
+            ARROW_RETURN_NOT_OK(b->AppendArraySlice(span, s.at, s.len));
+            if (pool->bytes_allocated() - before > kMaxBytes)
+                return arrow::Status::CapacityError("over 1 GiB decoded in one record batch");
+        }
+    }
+    std::shared_ptr<arrow::ArrayData> out;
+    ARROW_RETURN_NOT_OK(b->FinishInternal(&out));
+    return out;
+}
+
+template <class ViewArray, class Offset>
+static arrow::Result<std::shared_ptr<arrow::ArrayData>> plain_list(const ViewArray& a,
+                                                                   const std::shared_ptr<arrow::ArrayData>& values,
+                                                                   const std::shared_ptr<arrow::DataType>& type) {
+    const int64_t n = a.length();
+    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> offsets,
+                          arrow::AllocateBuffer((n + 1) * (int64_t)sizeof(Offset)));
+    auto* o = reinterpret_cast<Offset*>(offsets->mutable_data());
+    std::vector<Stretch> stretches;
+    int64_t at = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        o[i] = (Offset)at;
+        if (a.IsNull(i) || a.value_length(i) <= 0) continue;
+        const int64_t from = a.value_offset(i), len = a.value_length(i);
+        if (len > std::numeric_limits<Offset>::max() - at)
+            return arrow::Status::CapacityError("a list view of over 2^31 values in one record batch");
+        at += len;
+        if (!stretches.empty() && stretches.back().at + stretches.back().len == from) stretches.back().len += len;
+        else stretches.push_back({from, len, 1});
+    }
+    o[n] = (Offset)at;
+    ARROW_ASSIGN_OR_RAISE(auto items, lay_out(values, stretches));
+    std::shared_ptr<arrow::Buffer> valid;
+    if (a.null_count() > 0) {
+        ARROW_ASSIGN_OR_RAISE(valid, arrow::internal::CopyBitmap(arrow::default_memory_pool(), a.null_bitmap_data(),
+                                                                 a.offset(), n));
+    }
+    return arrow::ArrayData::Make(type, n, {std::move(valid), std::move(offsets)}, {std::move(items)}, a.null_count());
+}
+
+// `d` as plain_type() types it.
+static arrow::Result<std::shared_ptr<arrow::ArrayData>> plain_data(const std::shared_ptr<arrow::ArrayData>& d) {
+    const auto type = plain_type(d->type);
+    if (type == d->type) return d;
+    const auto id = d->type->id();
+    if (id == arrow::Type::RUN_END_ENCODED) {
+        const arrow::RunEndEncodedArray a(d);
+        ARROW_ASSIGN_OR_RAISE(auto values, plain_data(a.values()->data()));
+        std::vector<Stretch> runs;
+        const auto each = [&](const auto& ends) {
+            int64_t from = a.offset();
+            for (int64_t r = a.FindPhysicalOffset(); from < a.offset() + a.length() && r < ends.length(); ++r) {
+                const int64_t to = std::min<int64_t>(ends.Value(r), a.offset() + a.length());
+                if (to > from) { runs.push_back({r, 1, to - from}); from = to; }
+            }
+            return from == a.offset() + a.length() || a.length() == 0;
+        };
+        const auto& ends = *a.run_ends();
+        const bool whole = ends.type_id() == arrow::Type::INT16 ? each(static_cast<const arrow::Int16Array&>(ends))
+                         : ends.type_id() == arrow::Type::INT32 ? each(static_cast<const arrow::Int32Array&>(ends))
+                                                                : each(static_cast<const arrow::Int64Array&>(ends));
+        if (!whole) return arrow::Status::Invalid("the runs end before the column does");
+        return lay_out(values, runs);
+    }
+    if (id == arrow::Type::LIST_VIEW || id == arrow::Type::LARGE_LIST_VIEW) {
+        ARROW_ASSIGN_OR_RAISE(auto values, plain_data(d->child_data[0]));
+        if (id == arrow::Type::LIST_VIEW)
+            return plain_list<arrow::ListViewArray, int32_t>(arrow::ListViewArray(d), values, type);
+        return plain_list<arrow::LargeListViewArray, int64_t>(arrow::LargeListViewArray(d), values, type);
+    }
+    auto out = d->Copy();
+    out->type = type;
+    for (auto& c : out->child_data) { ARROW_ASSIGN_OR_RAISE(c, plain_data(c)); }
+    return out;
+}
+
+// The columns of a checked batch, typed as `schema` (plain_schema of its own).
+static arrow::Result<std::shared_ptr<arrow::Table>> plain_columns(const arrow::RecordBatch& b,
+                                                                  const std::vector<int>& cols,
+                                                                  const std::shared_ptr<arrow::Schema>& schema) {
+    arrow::FieldVector fields;
+    std::vector<std::shared_ptr<arrow::Array>> out;
+    for (int c : cols) {
+        if (c < 0 || c >= b.num_columns()) return arrow::Status::IndexError("column ", c, " out of range");
+        auto d = plain_data(b.column_data(c));
+        if (!d.ok()) return d.status().WithMessage("column '", schema->field(c)->name(), "': ", d.status().message());
+        fields.push_back(schema->field(c));
+        out.push_back(arrow::MakeArray(*d));
+    }
+    return arrow::Table::Make(arrow::schema(std::move(fields)), std::move(out), b.num_rows());
+}
+
 class IpcSource : public TabularSource {
     std::string                                       path_;
     bool                                              is_feather_ = false;
     bool                                              feather_v1_ = false;  // read whole
     std::shared_ptr<arrow::Schema>                    schema_;
+    bool                                              decode_ = false;   // plain_columns()
     std::shared_ptr<arrow::ipc::RecordBatchFileReader> rdr_;       // Arrow IPC only
     int                                               num_record_batches_ = 0; // Arrow IPC only
     mutable std::vector<std::shared_ptr<arrow::RecordBatch>> batches_;
@@ -174,6 +359,9 @@ public:
             self->batches_.push_back(arrow::RecordBatch::Make(self->schema_, 0, std::move(empty)));
         }
 
+        auto plain = plain_schema(self->schema_);
+        self->decode_ = plain != self->schema_;
+        self->schema_ = std::move(plain);
         *out = std::move(self);
         return "";
     }
@@ -259,6 +447,12 @@ public:
         }
         if (auto st = check_ipc_columns(*batches_[(size_t)i], col_indices, &checked_[i]); !st.ok())
             return read_status_ = st;
+        if (decode_) {
+            auto t = plain_columns(*batches_[i], col_indices, schema_);
+            if (!t.ok()) return read_status_ = t.status();
+            *out = *t;
+            return arrow::Status::OK();
+        }
         *out = batch_slice_to_table(*batches_[i], col_indices, schema_);
         return arrow::Status::OK();
     }
@@ -290,6 +484,7 @@ std::string open_ipc_source(const std::string& path, bool is_feather, std::uniqu
 class IpcStreamSource : public TabularSource {
     std::string                                          path_;
     std::shared_ptr<arrow::Schema>                       schema_;
+    bool                                                 decode_ = false;   // plain_columns()
     mutable std::shared_ptr<arrow::ipc::RecordBatchReader> reader_;
     mutable BatchWindow batches_;
     mutable bool                                         all_read_    = false;
@@ -324,7 +519,8 @@ public:
         auto r = arrow::ipc::RecordBatchStreamReader::Open(std::move(in));
         if (!r.ok()) return "Not a valid Arrow IPC stream: " + r.status().ToString();
         self->reader_ = r.ValueOrDie();
-        self->schema_ = self->reader_->schema();
+        self->schema_ = plain_schema(self->reader_->schema());
+        self->decode_ = self->schema_ != self->reader_->schema();
         self->advance();
         if (!self->read_status_.ok() && self->batches_.empty())
             return "Error reading Arrow IPC stream: " + self->read_status_.ToString();
@@ -356,6 +552,12 @@ public:
             return arrow::Status::CapacityError("chunk ", i, " was released by the streaming window");
         if (auto st = check_ipc_columns(*batches_[i], col_indices, &checked_[i]); !st.ok())
             return read_status_ = st;
+        if (decode_) {
+            auto t = plain_columns(*batches_[i], col_indices, schema_);
+            if (!t.ok()) return read_status_ = t.status();
+            *out = *t;
+            return arrow::Status::OK();
+        }
         *out = batch_slice_to_table(*batches_[i], col_indices, schema_);
         return arrow::Status::OK();
     }

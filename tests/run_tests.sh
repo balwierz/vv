@@ -8292,5 +8292,21 @@ print(all(sum(x[k] for x in c) == d[k] for k in ("compressed_bytes", "uncompress
         "True [0, None, None, None]"
 fi
 
+# Arrow run-end encoded and list-view columns are the plain columns they stand
+# for (Arrow's debug text was shown), in the stream format and every output too.
+VIEWS='a 7 [a, a] [7, ∅, -1]  1| 7 [] [] {v: []} 2|b  [a, ∅, b] [7, 7, 7, ∅, -1] {r: b, v: [a, ∅, b]} 3|b -1  [7, 7] {r: b} 4|'
+ALLVIEWS="${VIEWS}a 7 [b, b] [7] {r: a, v: [b, b]} 0|$VIEWS"
+for f in tiny.views.arrow tiny.views.arrows; do
+    assert_eq_file_inline "plain_columns_$f" "$(tsv_line "$DATA/$f")" "$ALLVIEWS"
+done
+"$VV" --parquet "$TMP/views.parquet" "$DATA/tiny.views.arrow"
+assert_eq_file_inline "plain_columns_to_parquet" "$(tsv_line "$TMP/views.parquet")" "$ALLVIEWS"
+assert_eq_file_inline "plain_columns_filter_sort" \
+    "$(tsv_line --filter 'r == "b"' --sort k:desc --select r,k "$DATA/tiny.views.arrow")" "b 4|b 4|b 3|b 3|"
+assert_contains "plain_columns_schema" "$("$VV" --schema "$DATA/tiny.views.arrow" | tr -s ' ')" "w large_list<item: int16> yes"
+# A run of 2^31 - 1 rows in a few hundred bytes is refused, not laid out.
+assert_exit_code "long_run_exits_1" 1 "$VV" --tsv "$DATA/tiny.longrun.arrow"
+assert_contains "long_run_message" "$("$VV" --tsv "$DATA/tiny.longrun.arrow" 2>&1 >/dev/null)" "over 2^28 values in one record batch"
+
 bg_collect
 summarize

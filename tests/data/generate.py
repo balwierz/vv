@@ -3368,4 +3368,27 @@ pq.write_table(pa.table({
     "m": pa.array([[{"p": 1.5, "q": "aa", "r": 1}], [], [{"p": 2.5, "q": "bbb", "r": 2}]])}),
     HERE / "tiny.leaves.parquet")
 
+# Run-end encoded and list-view columns, alone and inside others.
+def _views():
+    import pyarrow.compute as pc
+    ree = lambda v, t=pa.int32(): pc.run_end_encode(v, run_end_type=t)
+    s = pa.array(["a", "a", None, "b", "b"])
+    n = pa.array([7, 7, 7, None, -1], pa.int16())
+    off = lambda v, t=pa.int32(): pa.array(v, t)
+    lv = pa.ListViewArray.from_arrays(off([3, 0, 0, 1, 4]), off([2, 2, 0, 3, 1]), s, mask=pa.array([False, False, False, False, True]))
+    llv = pa.LargeListViewArray.from_arrays(off([0, 2, 2, 0, 0], pa.int64()), off([1, 3, 0, 5, 2], pa.int64()), n)
+    st = pa.StructArray.from_arrays([ree(s), lv], ["r", "v"], mask=pa.array([False, True, False, False, False]))
+    t = pa.table({"r": ree(s), "n": ree(n, pa.int16()), "v": lv, "w": llv, "s": st, "k": pa.array(range(5))})
+    with pa.OSFile(str(HERE / "tiny.views.arrow"), "wb") as f, pa.ipc.new_file(f, t.schema) as w:
+        w.write_table(t.slice(1))
+        w.write_table(t)
+    with pa.OSFile(str(HERE / "tiny.views.arrows"), "wb") as f, pa.ipc.new_stream(f, t.schema) as w:
+        w.write_table(t.slice(1))
+        w.write_table(t)
+    # One run of 2^31 - 1 rows: a few hundred bytes that would be 16 GB.
+    big = pa.table({"x": pa.RunEndEncodedArray.from_arrays(pa.array([2**31 - 1], pa.int64()), pa.array([1]))})
+    with pa.OSFile(str(HERE / "tiny.longrun.arrow"), "wb") as f, pa.ipc.new_file(f, big.schema) as w:
+        w.write_table(big)
+_views()
+
 print("done; files in", HERE)

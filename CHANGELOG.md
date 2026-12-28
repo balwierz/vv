@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `--stats` counted only the first stored column of a nested Parquet column, so
   the sizes did not add up to the file's. They are now the sum; the nulls of a
   nested column are shown as unknown rather than as those of one part.
+- Arrow run-end-encoded and list-view columns were shown as Arrow's debug text,
+  and `--filter` and `--parquet` failed on them. They are now plain
+  values and lists. A record batch that would expand to more than 2^28 values
+  or 1 GiB is refused.
 
 ## [1.41.0] - 2026-12-26
 
