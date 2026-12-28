@@ -36,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the columns from every record.
 - CSV, TSV and BED files whose lines end in a lone CR (old Mac exports) were
   read as a single line.
+- NumPy arrays in big-endian byte order were refused, and so were structured
+  (record) arrays, which now have a column per field.
 
 ## [1.41.0] - 2026-12-26
 

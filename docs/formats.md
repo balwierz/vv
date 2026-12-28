@@ -285,7 +285,8 @@ Try: `vv matrix.mtx.gz` · `vv filtered_feature_bc_matrix/`.
 ## NumPy
 
 `.npz` `.npy` — a summary tab plus one tab per array; 1-D arrays are a column,
-2-D a table, 3-D+ are 2-D slices stepped with `[` / `]`.
+2-D a table, 3-D+ are 2-D slices stepped with `[` / `]`. A structured (record)
+array has a column per field.
 
 ![vv: an .npz archive](img/vv/npz.svg)
 

@@ -10,22 +10,24 @@
 // ── NumPy .npz viewer ────────────────────────────────────────────────────────
 //
 // .npz is a ZIP archive of .npy files. Each .npy carries its own header
-// (shape + dtype + fortran-order flag) followed by raw little-endian
-// binary data. We mirror the HDF5 multi-tab pattern: one summary tab
+// (shape + dtype + fortran-order flag) followed by the raw binary data, in
+// either byte order. We mirror the HDF5 multi-tab pattern: one summary tab
 // listing every array, then one tab per displayable array. 1-D arrays
 // render as a single column; 2-D as a full table; 3-D+ as a 2-D slice
 // along the leading axis (the user can step the slice index with
-// `[` / `]` or jump to a specific slice with `:slice N`). Object
+// `[` / `]` or jump to a specific slice with `:slice N`). A structured
+// (record) array has a column per field in place of each of those. Object
 // (pickled) arrays show up in the summary but don't get a tab — they'd
 // require a pickle decoder we don't have.
 
 namespace npz {
 
+struct NpyField;
 struct NpyHeader {
     std::vector<int64_t> shape;
     arrow::Type::type    dtype_id = arrow::Type::NA;
     bool                 fortran_order = false;
-    bool                 unsupported = false;  // object/string/structured
+    bool                 unsupported = false;  // object, complex, void, ...
     std::string          dtype_str;            // raw "<f4" / "|O" etc.
     size_t               data_offset = 0;
     size_t               item_size = 0;        // bytes per element (0 = unknown)
@@ -37,13 +39,22 @@ struct NpyHeader {
     bool                 big_endian = false;
     std::string          unit;
     int64_t              mult = 1;
+    std::vector<NpyField> fields;              // of a structured dtype, nested ones flattened
 };
 
-// Map numpy dtype letter codes onto Arrow types. Endianness must be
-// little-endian or native (we'd need to byteswap for big-endian, which
-// scientific Python virtually never produces).
-static arrow::Type::type npy_letter_to_arrow(char endian, char kind, int size) {
-    if (endian == '>') return arrow::Type::NA;       // big-endian: skip
+// A field of a structured dtype: `offset` bytes into the item, one element of
+// `type` or, with `dims`, a sub-array of them (C order). A field whose own
+// type is unsupported (complex, void) is shown as its bytes.
+struct NpyField {
+    std::string          name;
+    size_t               offset = 0;
+    std::vector<int64_t> dims;
+    int64_t              count = 1;            // the product of dims
+    NpyHeader            type;
+};
+
+// Map numpy dtype letter codes onto Arrow types.
+static arrow::Type::type npy_letter_to_arrow(char kind, int size) {
     // Kind:  i=int, u=uint, f=float, b=bool, O=object, U=unicode, S=bytes
     if (kind == 'b') return arrow::Type::BOOL;
     if (kind == 'i') {
@@ -66,33 +77,79 @@ static arrow::Type::type npy_letter_to_arrow(char endian, char kind, int size) {
     return arrow::Type::NA;
 }
 
-// Parse the small ASCII header dict (a Python literal). We don't need a
-// real Python parser — find the values for the three keys we care about.
-// Tolerate single/double quotes, optional whitespace.
-static std::string find_dict_value(const std::string& hdr, const std::string& key) {
-    // Look for '<key>': ...  (quoted)
-    for (char q : {'\'', '"'}) {
-        std::string needle = std::string(1, q) + key + q;
-        size_t p = hdr.find(needle);
-        if (p == std::string::npos) continue;
-        p = hdr.find(':', p + needle.size());
-        if (p == std::string::npos) continue;
-        ++p;
-        while (p < hdr.size() && std::isspace((unsigned char)hdr[p])) ++p;
-        // Capture until the next comma at depth 0 (track parens/brackets).
-        int depth = 0;
-        size_t start = p;
-        while (p < hdr.size()) {
-            char c = hdr[p];
-            if (c == '(' || c == '[') ++depth;
-            else if (c == ')' || c == ']') --depth;
-            else if (c == ',' && depth == 0) break;
-            else if (c == '}' && depth == 0) break;
-            ++p;
+// Reads the Python literals of a .npy header: the dict, and in it a dtype
+// that is a string or a list of fields.
+class Literal {
+    const std::string& s_;
+    size_t             p_ = 0;
+public:
+    explicit Literal(const std::string& s) : s_(s) {}
+    size_t pos() const { return p_; }
+    char peek() {
+        while (p_ < s_.size() && std::isspace((unsigned char)s_[p_])) ++p_;
+        return p_ < s_.size() ? s_[p_] : '\0';
+    }
+    bool take(char c) {
+        if (peek() != c || c == '\0') return false;
+        ++p_;
+        return true;
+    }
+    bool string(std::string* out) {
+        const char q = peek();
+        if (q != '\'' && q != '"') return false;
+        out->clear();
+        for (++p_; p_ < s_.size(); ++p_) {
+            char c = s_[p_];
+            if (c == q) { ++p_; return true; }
+            if (c == '\\' && p_ + 1 < s_.size()) {
+                c = s_[++p_];
+                if (c == 'n') c = '\n';
+                else if (c == 't') c = '\t';
+                else if (c == 'r') c = '\r';
+                else if (c != '\\' && c != '\'' && c != '"') *out += '\\';   // \xNN stays as written
+            }
+            *out += c;
         }
-        std::string v = hdr.substr(start, p - start);
-        while (!v.empty() && std::isspace((unsigned char)v.back())) v.pop_back();
-        return v;
+        return false;
+    }
+    // Moves past one value, to the comma or closing bracket after it.
+    void skip_value() {
+        int depth = 0;
+        std::string unused;
+        while (peek()) {
+            const char c = s_[p_];
+            if (c == '\'' || c == '"') { if (!string(&unused)) return; continue; }
+            if (c == '(' || c == '[' || c == '{') ++depth;
+            else if (c == ')' || c == ']' || c == '}') { if (depth-- == 0) return; }
+            else if (c == ',' && depth == 0) return;
+            ++p_;
+        }
+    }
+    bool integer(int64_t* v) {
+        peek();
+        const char* b = s_.data() + p_;
+        const auto r = std::from_chars(b, s_.data() + s_.size(), *v);
+        p_ += (size_t)(r.ptr - b);
+        return r.ec == std::errc() && r.ptr != b;
+    }
+};
+
+// The text of the header dict's value of `key`; "" without one.
+static std::string find_dict_value(const std::string& hdr, const std::string& key) {
+    Literal in(hdr);
+    if (!in.take('{')) return "";
+    std::string k;
+    while (in.string(&k)) {
+        if (!in.take(':')) return "";
+        in.peek();
+        const size_t start = in.pos();
+        in.skip_value();
+        if (k == key) {
+            std::string v = hdr.substr(start, in.pos() - start);
+            while (!v.empty() && std::isspace((unsigned char)v.back())) v.pop_back();
+            return v;
+        }
+        if (!in.take(',')) return "";
     }
     return "";
 }
@@ -110,6 +167,155 @@ static size_t npy_element_bytes(arrow::Type::type id) {
         case arrow::Type::INT64: case arrow::Type::UINT64: case arrow::Type::DOUBLE: return 8;
         default: return 0;
     }
+}
+
+// The element type a dtype string such as "<f8", "|S5" or ">M8[ns]" names.
+static void parse_dtype(const std::string& descr, NpyHeader* out) {
+    out->dtype_str = descr;
+    if (descr.size() >= 2) {
+        // Two-char prefix (endian + kind) + size, or kind + N for |O / |Sn / |UN
+        char endian = descr[0];
+        char kind   = descr[1];
+        int sz = 0;
+        if (descr.size() >= 3) {
+            try { sz = std::stoi(descr.substr(2)); } catch (...) { sz = 0; }
+        }
+        if (kind == 'S' || kind == 'U') {
+            // Fixed-width bytes (|S8) / UTF-32 code points (<U11).
+            const bool wide = kind == 'U';
+            if (sz <= 0 || sz > (1 << 24) || (wide && endian != '<' && endian != '>' &&
+                                              endian != '=' && endian != '|')) {
+                out->unsupported = true;
+            } else {
+                out->special    = kind;
+                out->big_endian = endian == '>';
+                out->item_size  = (size_t)sz * (wide ? 4 : 1);
+                out->dtype_id   = arrow::Type::STRING;
+            }
+        } else if ((kind == 'M' || kind == 'm') && sz == 8) {
+            // datetime64 / timedelta64: "<M8[ns]", "<m8[10s]". NaT is INT64_MIN.
+            const size_t lb = descr.find('['), rb = descr.find(']');
+            std::string u = (lb != std::string::npos && rb != std::string::npos && rb > lb)
+                                ? descr.substr(lb + 1, rb - lb - 1) : "";
+            size_t d = 0;
+            while (d < u.size() && std::isdigit((unsigned char)u[d])) ++d;
+            int64_t mult = 1;
+            if (d > 0) { try { mult = std::stoll(u.substr(0, d)); } catch (...) { mult = 0; } }
+            u = u.substr(d);
+            static const char* kDateUnits[] = {"Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"};
+            bool known = false;
+            for (const char* k : kDateUnits) known |= u == k;
+            // A calendar unit has no fixed length, so no timedelta of it.
+            if (kind == 'm' && (u == "Y" || u == "M")) known = false;
+            if (!known || mult <= 0 || mult > 1000000) {
+                out->unsupported = true;
+            } else {
+                out->special   = kind;
+                out->big_endian = endian == '>';
+                out->unit      = u;
+                out->mult      = mult;
+                out->item_size = 8;
+                out->dtype_id  = kind == 'm' ? arrow::Type::DURATION
+                               : (u == "Y" || u == "M" || u == "W" || u == "D") ? arrow::Type::DATE32
+                               : arrow::Type::TIMESTAMP;
+            }
+        } else if (kind == 'O' || kind == 'S' || kind == 'U' || kind == 'V'
+            || kind == 'M' || kind == 'm') {
+            out->unsupported = true;
+        } else {
+            out->dtype_id   = npy_letter_to_arrow(kind, sz);
+            out->big_endian = endian == '>';
+            if (out->dtype_id == arrow::Type::NA) out->unsupported = true;
+            out->item_size = (size_t)std::max(sz, 0);
+        }
+    } else {
+        out->unsupported = true;
+    }
+
+    // The readers read a fixed number of bytes per element from the Arrow type,
+    // not the header's declared item size — so a crafted dtype whose declared
+    // size differs (e.g. "|b0" → item_size 0 for a 1-byte bool) would slip past
+    // the shape-fits check below (item_size 0 skips it) and read out of bounds.
+    // Pin item_size to what is actually read for a supported dtype.
+    if (!out->unsupported && out->dtype_id != arrow::Type::NA && !out->special) {
+        size_t real = npy_element_bytes(out->dtype_id);
+        if (real == 0) out->unsupported = true;   // supported id with no known size
+        else           out->item_size = real;
+    }
+}
+
+// The fields of a structured dtype, "[('a', '<i4'), ('v', '<f8', (3,)), ...]",
+// added to `out` with their offsets from `*offset`, which moves past them.
+// A nested dtype's fields are named "outer.inner", and "outer[i].inner" when
+// it is a sub-array. False when this is not one that can be read.
+static bool parse_fields(Literal& in, const std::string& prefix, int depth, size_t* offset,
+                         std::vector<NpyField>* out) {
+    constexpr size_t kMaxFields = 65536, kMaxItem = size_t{1} << 28;
+    if (depth > 32 || !in.take('[')) return false;
+    while (!in.take(']')) {
+        std::string name, title;
+        if (!in.take('(')) return false;
+        if (in.take('(')) {                                       // (title, name)
+            if (!in.string(&title) || !in.take(',') || !in.string(&name) || !in.take(')')) return false;
+        } else if (!in.string(&name)) {
+            return false;
+        }
+        if (!in.take(',')) return false;
+        NpyField f;
+        f.name = prefix + name;
+        std::vector<NpyField> inner;
+        size_t size = 0;
+        const bool nested = in.peek() == '[';
+        if (nested) {
+            if (!parse_fields(in, "", depth + 1, &size, &inner)) return false;
+        } else {
+            std::string d;
+            if (!in.string(&d)) return false;
+            parse_dtype(d, &f.type);
+            if (d.size() >= 2 && d[1] == 'O') return false;       // the data is a pickle
+            if (f.type.unsupported) {
+                size_t digits = 2;
+                while (digits < d.size() && std::isdigit((unsigned char)d[digits])) ++digits;
+                int64_t width = 0;
+                if (d.size() < 3 || std::from_chars(d.data() + 2, d.data() + digits, width).ec != std::errc())
+                    return false;
+                if (width < 0 || (uint64_t)width > kMaxItem / 4) return false;
+                f.type.item_size = (size_t)width * (d[1] == 'U' ? 4 : 1);
+            }
+            size = f.type.item_size;
+        }
+        if (in.take(',') && in.peek() != ')') {                   // a sub-array's shape
+            const bool tuple = in.take('(');
+            do {
+                int64_t n = 0;
+                if (tuple && in.peek() == ')') break;
+                if (!in.integer(&n) || n < 0 || n > (int64_t)kMaxItem) return false;
+                f.dims.push_back(n);
+                f.count *= n;
+                if (f.count > (int64_t)kMaxItem) return false;
+            } while (tuple && in.take(','));
+            if (tuple && !in.take(')')) return false;
+            in.take(',');
+        }
+        if (!in.take(')')) return false;
+        if (size > 0 && (uint64_t)f.count > (kMaxItem - std::min(*offset, kMaxItem)) / size) return false;
+        if (nested) {
+            for (int64_t i = 0; i < f.count && !inner.empty(); ++i)
+                for (NpyField g : inner) {
+                    if (out->size() >= kMaxFields) return false;
+                    g.name = f.name + (f.dims.empty() ? "." : "[" + std::to_string(i) + "].") + g.name;
+                    g.offset += *offset + (size_t)i * size;
+                    out->push_back(std::move(g));
+                }
+        } else if (!(name.empty() && f.type.dtype_str.find('V') != std::string::npos)) {   // not padding
+            if (out->size() >= kMaxFields) return false;
+            f.offset = *offset;
+            out->push_back(std::move(f));
+        }
+        *offset += size * (size_t)f.count;
+        if (!in.take(',') && in.peek() != ']') return false;
+    }
+    return true;
 }
 
 // `total`: the bytes the whole .npy holds, when `buf` is only its start (an
@@ -144,63 +350,13 @@ static std::string parse_npy_header(const uint8_t* buf, size_t n, NpyHeader* out
         descr.back() == descr.front()) {
         descr = descr.substr(1, descr.size() - 2);
     }
-    out->dtype_str = descr;
-    if (descr.size() >= 2) {
-        // Two-char prefix (endian + kind) + size, or kind + N for |O / |Sn / |UN
-        char endian = descr[0];
-        char kind   = descr[1];
-        int sz = 0;
-        if (descr.size() >= 3) {
-            try { sz = std::stoi(descr.substr(2)); } catch (...) { sz = 0; }
-        }
-        if (kind == 'S' || kind == 'U') {
-            // Fixed-width bytes (|S8) / UTF-32 code points (<U11).
-            const bool wide = kind == 'U';
-            if (sz <= 0 || sz > (1 << 24) || (wide && endian != '<' && endian != '>' &&
-                                              endian != '=' && endian != '|')) {
-                out->unsupported = true;
-            } else {
-                out->special    = kind;
-                out->big_endian = endian == '>';
-                out->item_size  = (size_t)sz * (wide ? 4 : 1);
-                out->dtype_id   = arrow::Type::STRING;
-            }
-        } else if ((kind == 'M' || kind == 'm') && sz == 8 && endian != '>') {
-            // datetime64 / timedelta64: "<M8[ns]", "<m8[10s]". NaT is INT64_MIN.
-            const size_t lb = descr.find('['), rb = descr.find(']');
-            std::string u = (lb != std::string::npos && rb != std::string::npos && rb > lb)
-                                ? descr.substr(lb + 1, rb - lb - 1) : "";
-            size_t d = 0;
-            while (d < u.size() && std::isdigit((unsigned char)u[d])) ++d;
-            int64_t mult = 1;
-            if (d > 0) { try { mult = std::stoll(u.substr(0, d)); } catch (...) { mult = 0; } }
-            u = u.substr(d);
-            static const char* kDateUnits[] = {"Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns"};
-            bool known = false;
-            for (const char* k : kDateUnits) known |= u == k;
-            // A calendar unit has no fixed length, so no timedelta of it.
-            if (kind == 'm' && (u == "Y" || u == "M")) known = false;
-            if (!known || mult <= 0 || mult > 1000000) {
-                out->unsupported = true;
-            } else {
-                out->special   = kind;
-                out->unit      = u;
-                out->mult      = mult;
-                out->item_size = 8;
-                out->dtype_id  = kind == 'm' ? arrow::Type::DURATION
-                               : (u == "Y" || u == "M" || u == "W" || u == "D") ? arrow::Type::DATE32
-                               : arrow::Type::TIMESTAMP;
-            }
-        } else if (kind == 'O' || kind == 'S' || kind == 'U' || kind == 'V'
-            || kind == 'M' || kind == 'm') {
-            out->unsupported = true;
-        } else {
-            out->dtype_id = npy_letter_to_arrow(endian, kind, sz);
-            if (out->dtype_id == arrow::Type::NA) out->unsupported = true;
-            out->item_size = (size_t)sz;
-        }
+    if (!descr.empty() && descr.front() == '[') {
+        out->dtype_str = descr;
+        Literal in(descr);
+        out->unsupported = !parse_fields(in, "", 0, &out->item_size, &out->fields) || out->fields.empty() ||
+                           out->item_size == 0;
     } else {
-        out->unsupported = true;
+        parse_dtype(descr, out);
     }
 
     std::string fo = find_dict_value(hdr, "fortran_order");
@@ -222,17 +378,6 @@ static std::string parse_npy_header(const uint8_t* buf, size_t n, NpyHeader* out
         catch (...) { return "npy: bad shape '" + sh + "'"; }
     }
     out->data_offset = hdr_start + hdr_len;
-
-    // The readers read a fixed number of bytes per element from the Arrow type,
-    // not the header's declared item size — so a crafted dtype whose declared
-    // size differs (e.g. "|b0" → item_size 0 for a 1-byte bool) would slip past
-    // the shape-fits check below (item_size 0 skips it) and read out of bounds.
-    // Pin item_size to what is actually read for a supported dtype.
-    if (!out->unsupported && out->dtype_id != arrow::Type::NA && !out->special) {
-        size_t real = npy_element_bytes(out->dtype_id);
-        if (real == 0) out->unsupported = true;   // supported id with no known size
-        else           out->item_size = real;
-    }
 
     // Validate the declared shape against the data actually present. .npy/.npz
     // input is untrusted (zip members), and the downstream readers derive
@@ -429,6 +574,21 @@ static std::shared_ptr<arrow::Array> decode_special(const NpyHeader& h, const ui
 static std::shared_ptr<arrow::Array>
 slab_to_arrow(const NpyHeader& h, const uint8_t* data, int64_t n, bool force_binary = false) {
     using T = arrow::Type;
+    if (h.unsupported) {                             // a field shown as its bytes
+        arrow::BinaryBuilder b;
+        for (int64_t i = 0; i < n; ++i) (void)b.Append(data + (size_t)i * h.item_size, (int32_t)h.item_size);
+        std::shared_ptr<arrow::Array> a;
+        (void)b.Finish(&a);
+        return a;
+    }
+    if (h.big_endian && h.special != 'S' && h.special != 'U' && h.item_size > 1) {
+        std::vector<uint8_t> swapped((size_t)n * h.item_size);
+        for (size_t at = 0; at < swapped.size(); at += h.item_size)
+            std::reverse_copy(data + at, data + at + h.item_size, swapped.data() + at);
+        NpyHeader native = h;
+        native.big_endian = false;
+        return slab_to_arrow(native, swapped.empty() ? data : swapped.data(), n, force_binary);
+    }
     if (h.special) return decode_special(h, data, n, force_binary);
     switch (h.dtype_id) {
         case T::BOOL: {
@@ -457,6 +617,7 @@ slab_to_arrow(const NpyHeader& h, const uint8_t* data, int64_t n, bool force_bin
 // are binary.
 static std::shared_ptr<arrow::DataType> column_type(const NpyHeader& h, bool binary) {
     using T = arrow::Type;
+    if (h.unsupported) return arrow::binary();
     if (h.special == 'S') return binary ? arrow::binary() : arrow::utf8();
     if (h.special) return special_type(h);
     switch (h.dtype_id) {
@@ -474,6 +635,27 @@ static std::shared_ptr<arrow::DataType> column_type(const NpyHeader& h, bool bin
         case T::DOUBLE: return arrow::float64();
         default:        return nullptr;
     }
+}
+
+static std::shared_ptr<arrow::DataType> field_type(const NpyField& f, bool binary) {
+    auto t = column_type(f.type, binary);
+    for (size_t k = f.dims.size(); k-- > 0;) t = arrow::list(t);
+    return t;
+}
+
+// The column of field `f` from n values of it, sub-arrays as lists.
+static arrow::Result<std::shared_ptr<arrow::Array>> field_array(const NpyField& f, const uint8_t* data, int64_t n,
+                                                                bool binary) {
+    auto a = slab_to_arrow(f.type, data, n * f.count, binary);
+    for (size_t k = f.dims.size(); k-- > 0;) {
+        int64_t lists = n;
+        for (size_t j = 0; j < k; ++j) lists *= f.dims[j];
+        ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> offsets, arrow::AllocateBuffer((lists + 1) * 4));
+        auto* o = reinterpret_cast<int32_t*>(offsets->mutable_data());
+        for (int64_t i = 0; i <= lists; ++i) o[i] = (int32_t)(i * f.dims[k]);
+        a = std::make_shared<arrow::ListArray>(arrow::list(a->type()), lists, std::move(offsets), a);
+    }
+    return a;
 }
 
 // The bytes of one array's data (what follows its .npy header).
@@ -522,15 +704,18 @@ static constexpr int64_t kNpyMaxCols = 65536;
 // One array as a table read on demand: a block of rows, only the columns
 // asked for. 0-D: one cell. 1-D: one column named after the array. 2-D:
 // rows × columns c0…. 3-D+: slice i of the leading axis, axis 1 as rows and
-// the rest flattened (C order) as columns; change_slice moves the slice.
+// the rest flattened (C order) as columns; change_slice moves the slice. The
+// grid columns so counted are the table's, or with a structured dtype of F
+// fields each is F of them: field c % F of grid column c / F.
 class NpyArraySource final : public TabularSource {
     std::string               path_, name_;
     bool                      bare_;
     NpyHeader                 h_;
+    std::vector<NpyField>     fields_;    // the dtype's, or one that is the whole element
     std::shared_ptr<NpyBytes> bytes_;
     int64_t                   slice_ = 0;
-    // Layout of the current view: element (r, c) is
-    // base_ + r * row_stride_ + col_offset(c), in elements of the data.
+    // Layout of the current view: element (r, g) of the grid is
+    // base_ + r * row_stride_ + col_offset(g), in elements of the data.
     int64_t                   rows_ = 0, cols_ = 0, full_cols_ = 0, block_ = 1;
     int64_t                   base_ = 0, row_stride_ = 0;
     size_t                    row_axis_ = 0;
@@ -639,13 +824,37 @@ class NpyArraySource final : public TabularSource {
                       "  |  slice " + desc + " (" + std::to_string(slice_ + 1) + "/" + std::to_string(sh[0]) +
                       ")  |  [ / ] step slice  •  :slice N jumps";
         }
-        full_cols_ = cols_;
-        cols_ = std::min(cols_, kNpyMaxCols);
+        if (__builtin_mul_overflow(cols_, (int64_t)fields_.size(), &full_cols_)) full_cols_ = INT64_MAX;
+        const int64_t grid = cols_;
+        cols_ = std::min(full_cols_, kNpyMaxCols);
         if (cols_ < full_cols_)
             footer_ += "  |  showing first " + std::to_string(cols_) + " of " + std::to_string(full_cols_) +
                        " columns";
         block_ = std::clamp<int64_t>((int64_t{1} << 20) / std::max<int64_t>(cols_, 1), 1, 65536);
+        // A row of long strings or records: at most 64 MiB of them a block.
+        const int64_t row_bytes = std::min<int64_t>(grid, kNpyMaxCols) * (int64_t)h_.item_size;
+        block_ = std::min(block_, std::max<int64_t>((int64_t{64} << 20) / std::max<int64_t>(row_bytes, 1), 1));
         schema_.reset();
+    }
+
+    // Field f's values in `slab`, n whole elements: in place, or copied to *buf.
+    const uint8_t* field_values(const NpyField& f, const uint8_t* slab, int64_t n, std::vector<uint8_t>* buf) const {
+        static const uint8_t kNone = 0;
+        const size_t len = f.type.item_size * (size_t)f.count;
+        if (!slab || n <= 0 || len == 0) return &kNone;
+        if (len == h_.item_size) return slab;
+        buf->resize((size_t)n * len);
+        for (int64_t r = 0; r < n; ++r)
+            std::memcpy(buf->data() + (size_t)r * len, slab + (size_t)r * h_.item_size + f.offset, len);
+        return buf->data();
+    }
+    const NpyField& field_of(int64_t c) const { return fields_[(size_t)c % fields_.size()]; }
+    // The grid columns of the sorted columns `cols`, each once.
+    std::vector<int64_t> grid_of(const std::vector<int64_t>& cols) const {
+        std::vector<int64_t> g;
+        for (int64_t c : cols)
+            if (g.empty() || g.back() != c / (int64_t)fields_.size()) g.push_back(c / (int64_t)fields_.size());
+        return g;
     }
 
     void types() const {
@@ -654,30 +863,37 @@ class NpyArraySource final : public TabularSource {
         // |S: a column is binary when any of its values is not UTF-8, as the
         // whole-column build decided.
         binary_.assign((size_t)cols_, false);
-        if (h_.special == 'S' && rows_ > 0) {
-            std::vector<int64_t> all((size_t)cols_);
-            for (int64_t c = 0; c < cols_; ++c) all[(size_t)c] = c;
+        const int64_t nf = (int64_t)fields_.size();
+        std::vector<int64_t> bytes;                  // the |S columns
+        for (int64_t c = 0; c < cols_; ++c)
+            if (field_of(c).type.special == 'S') bytes.push_back(c);
+        if (!bytes.empty() && rows_ > 0) {
+            std::vector<uint8_t> buf;
             for (int64_t r0 = 0; r0 < rows_ && status_.ok(); r0 += block_) {
                 const int64_t n = std::min(block_, rows_ - r0);
-                status_ = self->gather(r0, n, all, [&](int64_t c, const uint8_t* slab) {
-                    if (binary_[(size_t)c]) return;
-                    for (int64_t r = 0; r < n && !binary_[(size_t)c]; ++r) {
-                        const uint8_t* p = slab + (size_t)r * h_.item_size;
-                        size_t len = h_.item_size;
-                        while (len > 0 && p[len - 1] == 0) --len;
-                        std::string v((const char*)p, len);
-                        if (valid_utf8(v) != v) binary_[(size_t)c] = true;
+                status_ = self->gather(r0, n, grid_of(bytes), [&](int64_t g, const uint8_t* slab) {
+                    for (int64_t c = g * nf; c < std::min(cols_, (g + 1) * nf); ++c) {
+                        const NpyField& f = field_of(c);
+                        if (f.type.special != 'S' || binary_[(size_t)c]) continue;
+                        const uint8_t* vals = field_values(f, slab, n, &buf);
+                        for (int64_t r = 0; r < n * f.count && !binary_[(size_t)c]; ++r) {
+                            const uint8_t* p = vals + (size_t)r * f.type.item_size;
+                            size_t len = f.type.item_size;
+                            while (len > 0 && p[len - 1] == 0) --len;
+                            std::string v((const char*)p, len);
+                            if (valid_utf8(v) != v) binary_[(size_t)c] = true;
+                        }
                     }
                 });
             }
         }
         arrow::FieldVector fields;
         fields.reserve((size_t)cols_);
-        if (h_.shape.size() <= 1) {
-            fields.push_back(arrow::field(name_, column_type(h_, cols_ > 0 && binary_[0])));
-        } else {
-            for (int64_t c = 0; c < cols_; ++c)
-                fields.push_back(arrow::field("c" + std::to_string(c), column_type(h_, binary_[(size_t)c])));
+        for (int64_t c = 0; c < cols_; ++c) {
+            const NpyField& f = field_of(c);
+            std::string name = h_.shape.size() <= 1 ? f.name : "c" + std::to_string(c / nf);
+            if (h_.shape.size() > 1 && !h_.fields.empty()) name += "." + f.name;
+            fields.push_back(arrow::field(std::move(name), field_type(f, binary_[(size_t)c])));
         }
         schema_ = arrow::schema(std::move(fields));
     }
@@ -687,6 +903,13 @@ public:
                    int64_t slice = 0)
         : path_(std::move(path)), name_(std::move(name)), bare_(bare), h_(std::move(h)), bytes_(std::move(bytes)),
           slice_(std::max<int64_t>(slice, 0)) {
+        fields_ = h_.fields;
+        if (fields_.empty()) {
+            NpyField whole;
+            whole.name = name_;
+            whole.type = h_;
+            fields_.push_back(std::move(whole));
+        }
         layout();
         // layout() keeps the slice in range. Another one than --slice named
         // is an error; stepping to a slice clears it.
@@ -723,10 +946,18 @@ public:
         std::sort(want.begin(), want.end());
         want.erase(std::unique(want.begin(), want.end()), want.end());
         std::unordered_map<int64_t, std::shared_ptr<arrow::Array>> by_col;
-        auto st = gather(m.first_row, m.num_rows, want, [&](int64_t c, const uint8_t* slab) {
-            static const uint8_t kNone = 0;
-            by_col[c] = slab_to_arrow(h_, slab ? slab : &kNone, m.num_rows, binary_[(size_t)c]);
+        const int64_t nf = (int64_t)fields_.size();
+        arrow::Status made;
+        std::vector<uint8_t> buf;
+        auto st = gather(m.first_row, m.num_rows, grid_of(want), [&](int64_t g, const uint8_t* slab) {
+            for (auto c = std::lower_bound(want.begin(), want.end(), g * nf); c != want.end() && *c / nf == g; ++c) {
+                const NpyField& f = field_of(*c);
+                auto a = field_array(f, field_values(f, slab, m.num_rows, &buf), m.num_rows, binary_[(size_t)*c]);
+                if (a.ok()) by_col[*c] = *a;
+                else made = a.status();
+            }
         });
+        if (st.ok()) st = made;
         if (!st.ok()) {
             status_ = st;
             return st;
@@ -1207,8 +1438,8 @@ static std::shared_ptr<arrow::Table> summary_table(const std::vector<Entry>& a) 
             // descr is endian + kind + size ("<U11", "|O", "<M8[ns]").
             const char k = e.header.dtype_str.size() >= 2 ? e.header.dtype_str[1] : '?';
             kind = k == 'O' ? "(pickled / object — skipped)"
-                 : (k == 'S' || k == 'U') ? "(strings — unsupported width / byte order)"
-                 : (k == 'M' || k == 'm') ? "(datetime — unsupported unit / byte order)"
+                 : (k == 'S' || k == 'U') ? "(strings — unsupported width)"
+                 : (k == 'M' || k == 'm') ? "(datetime — unsupported unit)"
                  : "(unsupported dtype — skipped)";
         }
         else if (e.header.shape.empty()) kind = "scalar";
@@ -1345,7 +1576,7 @@ public:
         if (!err.empty()) return "'" + path + "': " + err;
         if (h.unsupported)
             return "'" + path + "': unsupported dtype '" + h.dtype_str +
-                   "' (object / structured arrays are not displayed)";
+                   "' (arrays of Python objects, complex numbers and raw bytes are not displayed)";
         const uint8_t* data = map->data() + h.data_offset;
         const int64_t size = (int64_t)(map->size() - h.data_offset);
         const MappedFile* m = map.get();

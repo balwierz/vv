@@ -3391,4 +3391,30 @@ def _views():
         w.write_table(big)
 _views()
 
+# NumPy: big-endian numbers, and structured (record) arrays with sub-arrays,
+# nested records, padding, a title, field names that are also the header's keys
+# and a field of a type without a column of its own (complex: its bytes).
+def _records():
+    import numpy as np
+    np.save(HERE / "tiny.bigendian.npy", np.array([[1.5, -2.25], [np.nan, 1e300]], dtype=">f8"))
+    inner = np.dtype([("a", "<i2"), ("b", ">f4")])
+    dt = np.dtype([("id", "<i4"), ("shape", ">f8"), ("tag", "S3"), ("name", "<U2"), ("ok", "?"), ("v", "<i2", (2, 2)),
+                   ("p", inner), ("q", inner, (2,)), ("when", ">M8[s]"), ("", "V3"), (("a title", "it's"), ">u2"),
+                   ("z", "<c8")])
+    r = np.zeros(2, dt)
+    r["id"], r["shape"], r["tag"], r["name"], r["ok"] = [1, -2], [2.5, np.nan], [b"ab", b""], ["\u017cx", "y"], [True, False]
+    r["v"] = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]
+    r["p"]["a"], r["p"]["b"] = [10, 20], [0.5, 1.5]
+    r["q"]["a"], r["q"]["b"] = [[1, 2], [3, 4]], [[0.25, 0.5], [0.75, 1]]
+    r["when"] = ["2024-02-29T12:00:00", "NaT"]
+    r["it's"], r["z"] = [7, 65535], [1 + 2j, 0]
+    np.save(HERE / "tiny.records.npy", r)
+    grid = np.zeros((2, 2), [("x", ">i4"), ("y", "<f4")])
+    grid["x"], grid["y"] = [[1, 2], [3, 4]], [[0.5, 1.5], [2.5, 3.5]]
+    np.savez(HERE / "tiny.records.npz", grid=grid, fgrid=np.asfortranarray(grid), be=np.array([1, 256], dtype=">i8"))
+try:
+    _records()
+except ImportError:
+    print("warn: numpy not available; skipping tiny.records.npy", file=sys.stderr)
+
 print("done; files in", HERE)

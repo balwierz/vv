@@ -7715,7 +7715,7 @@ if python3 -c 'import numpy' 2>/dev/null; then
     python3 -c 'import numpy as np, sys; np.savez(sys.argv[1], o=np.array([1, "a"], dtype=object), d=np.array(["2024-01-01"], dtype="M8[D]"), u=np.array(["ab"]), p=np.array([1], dtype="M8[ps]"))' "$TMP/kinds.npz"
     assert_eq_file_inline "npz_unsupported_kind_labels" \
         "$("$VV" --tsv --tab summary "$TMP/kinds.npz" 2>/dev/null | cut -f1,4 | tail -n +2 | tr '\n' ';')" \
-        "o	(pickled / object — skipped);d	1-D;u	1-D;p	(datetime — unsupported unit / byte order);"
+        "o	(pickled / object — skipped);d	1-D;u	1-D;p	(datetime — unsupported unit);"
 fi
 # Fixed-width strings and datetimes (tiny.strings.npz): values as numpy prints them.
 STR="$DATA/tiny.strings.npz"
@@ -8348,6 +8348,21 @@ assert_eq_file_inline "cr_only_bed" "$(tsv_line "$TMP/cr.bed")" "chr1 1 5 x|chr1
 # CR LF, and a CR inside the lines of an LF file, stay as they were.
 printf 'a\tb\r\n1\t2\r\n' > "$TMP/crlf.tsv"
 assert_eq_file_inline "crlf_tsv_unchanged" "$(tsv_line "$TMP/crlf.tsv")" "1 2|"
+
+# NumPy: big-endian numbers, and structured arrays with a column per field
+# (sub-arrays as lists, nested records flattened, padding left out, a complex
+# field as its bytes); a field may be named like a key of the .npy header.
+if [ -f "$DATA/tiny.records.npy" ]; then
+    assert_eq_file_inline "npy_big_endian" "$("$VV" --tsv "$DATA/tiny.bigendian.npy" | tr '\t\n' ' |')" \
+        "c0 c1|1.5 -2.25|nan 1e+300|"
+    assert_eq_file_inline "npy_records" "$("$VV" --tsv "$DATA/tiny.records.npy" | tr '\t\n' ' |' | sed "s/f[0-9]* it's/it's/; s/ 0x000000 / /g")" \
+        "id shape tag name ok v p.a p.b q[0].a q[0].b q[1].a q[1].b when it's z|1 2.5 ab żx true [[1, 2], [3, 4]] 10 0.5 1 0.25 2 0.5 2024-02-29 12:00:00 7 0x0000803f00000040|-2 nan  y false [[5, 6], [7, 8]] 20 1.5 3 0.75 4 1  65535 0x0000000000000000|"
+    for t in grid fgrid; do
+        assert_eq_file_inline "npz_records_$t" "$("$VV" --tsv --tab $t "$DATA/tiny.records.npz" | tr '\t\n' ' |')" \
+            "c0.x c0.y c1.x c1.y|1 0.5 2 1.5|3 2.5 4 3.5|"
+    done
+    assert_eq_file_inline "npz_big_endian" "$(tsv_line --tab be "$DATA/tiny.records.npz")" "1|256|"
+fi
 
 bg_collect
 summarize
