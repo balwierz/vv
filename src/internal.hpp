@@ -1394,7 +1394,9 @@ std::string open_ipc_stream(const std::string& label, std::shared_ptr<arrow::io:
 bool looks_like_ipc_stream(const uint8_t* m, size_t n);
 #if VV_HAVE_ORC
 
-std::string open_orc_source(const std::string& path, std::unique_ptr<TabularSource>* out);
+std::string open_orc_source(const std::string& path, const Config& cfg, std::unique_ptr<TabularSource>* out);
+// Whether an ORC file's statistics show timestamps beyond 64-bit nanoseconds.
+bool orc_needs_microseconds(const std::string& path);
 #endif
 
 void remove_spooled_files();

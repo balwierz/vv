@@ -607,7 +607,16 @@ public:
         self->child_cfg_.bam_tags.clear();
 
         // The first file fixes the data schema; the unified schema appends one
-        // column per partition key.
+        // column per partition key. The unit of an INT96 or ORC timestamp comes
+        // from a file's values, so the files are made to share one: always
+        // microseconds for INT96, and for ORC when any file needs them.
+        self->child_cfg_.timestamps_us = self->group_ == "parquet";
+#if VV_HAVE_ORC
+        if (self->group_ == "orc")
+            self->child_cfg_.timestamps_us =
+                std::any_of(self->files_.begin(), self->files_.end(),
+                            [](const dataset::DsFile& f) { return orc_needs_microseconds(f.path); });
+#endif
         {
             std::unique_ptr<TabularSource> first;
             std::string e = open_source_dispatch(self->files_[0].path,
@@ -1762,7 +1771,7 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
     } else if (fends_ci(name, ".orc")) {
 #if VV_HAVE_ORC
         std::unique_ptr<TabularSource> src;
-        std::string err = open_orc_source(path, &src);
+        std::string err = open_orc_source(path, cfg, &src);
         if (!err.empty()) return err;
         *out = std::move(src);
 #else

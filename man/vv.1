@@ -166,7 +166,8 @@ for lazy loading. Read via Arrow's ORC adapter \(em Arrow must be
 built with \fB-DARROW_ORC=ON\fR, as in the Apache Arrow apt repo,
 Arch and conda-forge; Homebrew's \fBapache-arrow\fR is built without it. The AlmaLinux 8 static binary currently does
 \fBnot\fR include ORC; \fBvv\fR reports "compiled without ORC support"
-when invoked on an .orc file there.
+when invoked on an .orc file there. A timestamp column with times
+outside 1677 to 2262 is read in microseconds, others in nanoseconds.
 .IP \(bu 2
 \fB.txt\fR, \fB.text\fR, \fB.log\fR (plus \fB.gz\fR) \(en plain text.
 Also the fallback for any file no other format claims: an unknown

@@ -568,35 +568,71 @@ static std::string decode(int kind, uint64_t block, const uint8_t* p, size_t n, 
     return "";
 }
 
-// The section [off, off + len) of `file` as message `m`; "" when it passes or
-// cannot be checked here (LZO), else what is wrong with it.
-static std::string section(arrow::io::RandomAccessFile& file, int64_t size, uint64_t off,
-                           uint64_t len, int kind, uint64_t block, Msg m) {
+// The decoded bytes [off, off + len) of `file` into *out: "" on success,
+// "skip" when they cannot be decoded here (LZO), else what is wrong.
+static std::string section_bytes(arrow::io::RandomAccessFile& file, int64_t size, uint64_t off,
+                                 uint64_t len, int kind, uint64_t block, std::string* out) {
     if (off > (uint64_t)size || len > (uint64_t)size - off) return "lies outside the file";
     if (len > kMaxSection) return "is over 1 GiB";
     auto buf = file.ReadAt((int64_t)off, (int64_t)len);
     if (!buf.ok()) return "cannot be read: " + buf.status().ToString();
     if ((uint64_t)(*buf)->size() != len) return "is cut short";
-    const uint8_t* p = (*buf)->data();
-    std::string decoded;
-    if (kind != 0) {
-        if (kind == 3) return "";
-        std::string e = decode(kind, block, p, (size_t)len, &decoded);
-        if (e == "skip") return "";
-        if (!e.empty()) return e;
-        p = (const uint8_t*)decoded.data();
-        len = decoded.size();
-    }
-    return message(p, p + len, m) ? "" : "is not a well-formed protobuf message";
+    if (kind == 0) { *out = (*buf)->ToString(); return ""; }
+    if (kind == 3) return "skip";
+    return decode(kind, block, (*buf)->data(), (size_t)len, out);
+}
+
+// The section [off, off + len) of `file` as message `m`; "" when it passes or
+// cannot be checked here (LZO), else what is wrong with it.
+static std::string section(arrow::io::RandomAccessFile& file, int64_t size, uint64_t off,
+                           uint64_t len, int kind, uint64_t block, Msg m) {
+    std::string b;
+    if (std::string e = section_bytes(file, size, off, len, kind, block, &b); !e.empty())
+        return e == "skip" ? "" : e;
+    const uint8_t* p = (const uint8_t*)b.data();
+    return message(p, p + b.size(), m) ? "" : "is not a well-formed protobuf message";
 }
 
 // Where a stripe's footer lies and how the file is compressed, from the tail.
 struct Tail {
     int      kind = 0;
     uint64_t block = 256 * 1024;
-    struct Stripe { uint64_t start = 0, length = 0; bool ok = true; };
-    std::vector<Stripe> stripes;
+    struct Stripe { uint64_t start = 0, length = 0; bool ok = true; uint64_t first = 0; };
+    std::vector<Stripe> stripes;                      // footer's place; `first`: the stripe's
+    // The type tree in pre-order (a column id is an index into it), and what
+    // the statistics say of each timestamp column.
+    enum class Range : uint8_t { Unknown, Nanoseconds, Beyond };
+    struct Type { uint64_t kind = 0; std::vector<uint32_t> subtypes; Range range = Range::Unknown; };
+    std::vector<Type> types;
+    bool all_us = false;                              // every timestamp in microseconds
 };
+static constexpr uint64_t kTimestamp = 9, kTimestampInstant = 18;
+
+static int64_t unzigzag(uint64_t v) { return (int64_t)(v >> 1) ^ -(int64_t)(v & 1); }
+
+// Whether a timestamp column's values fit 64-bit nanoseconds (1677 to 2262),
+// from its ColumnStatistics: the bounds in milliseconds, with two days to
+// spare for time zones.
+static Tail::Range timestamp_range(const uint8_t* p, size_t n) {
+    bool empty = false, have_min = false, have_max = false;
+    int64_t lo = INT64_MAX, hi = INT64_MIN;
+    fields(p, p + n, [&](uint32_t f, int wt, uint64_t v, const uint8_t* d, size_t dn) {
+        if (f == 1 && wt == 0) empty = v == 0;                    // numberOfValues
+        if (f != 9 || wt != 2) return true;                       // timestampStatistics
+        fields(d, d + dn, [&](uint32_t sf, int swt, uint64_t sv, const uint8_t*, size_t) {
+            if (swt != 0) return true;
+            const int64_t ms = unzigzag(sv);
+            if (sf == 1 || sf == 3) { have_min = true; lo = std::min(lo, ms); }
+            if (sf == 2 || sf == 4) { have_max = true; hi = std::max(hi, ms); }
+            return true;
+        });
+        return true;
+    });
+    if (empty) return Tail::Range::Nanoseconds;
+    if (!have_min || !have_max) return Tail::Range::Unknown;
+    constexpr int64_t kLimit = INT64_MAX / 1000000 - 2 * 86400000LL;
+    return lo > -kLimit && hi < kLimit ? Tail::Range::Nanoseconds : Tail::Range::Beyond;
+}
 
 // The postscript and footer of `file` checked as liborc will parse them, and
 // the stripe footers located. "" when they pass.
@@ -648,12 +684,18 @@ static std::string tail(arrow::io::RandomAccessFile& file, Tail* t) {
     // 0 stands for 38 (Hive 0.11). Type: kind 1, precision 5 (uint32).
     std::string bad_type;
     int type_index = 0;
+    std::vector<Tail::Range> ranges;                  // by column id
     fields(p, p + n, [&](uint32_t f, int wt, uint64_t, const uint8_t* d, size_t dn) {
         if (f == 4 && wt == 2) {
             uint64_t kind = 0;
             uint32_t precision = 0;
-            fields(d, d + dn, [&](uint32_t tf, int twt, uint64_t tv, const uint8_t*, size_t) {
+            Tail::Type type;
+            fields(d, d + dn, [&](uint32_t tf, int twt, uint64_t tv, const uint8_t* td, size_t tn) {
+                if (tf == 2 && twt == 2)                 // subtypes, packed or one by one
+                    for (const uint8_t* q = td; q < td + tn && varint(q, td + tn, &tv);)
+                        type.subtypes.push_back((uint32_t)tv);
                 if (twt != 0) return true;
+                if (tf == 2) type.subtypes.push_back((uint32_t)tv);
                 if (tf == 1) kind = tv <= 20 ? tv : 0;   // outside Type.Kind: unset
                 if (tf == 5) precision = (uint32_t)tv;
                 return true;
@@ -662,8 +704,11 @@ static std::string tail(arrow::io::RandomAccessFile& file, Tail* t) {
                 bad_type = "type " + std::to_string(type_index) + " is a decimal of precision " +
                            std::to_string(precision) + " (at most 38)";
             ++type_index;
+            type.kind = kind;
+            t->types.push_back(std::move(type));
             return true;
         }
+        if (f == 7 && wt == 2) { ranges.push_back(timestamp_range(d, dn)); return true; }
         if (f != 3 || wt != 2) return true;
         uint64_t v[5] = {0, 0, 0, 0, 0};
         fields(d, d + dn, [&](uint32_t sf, int swt, uint64_t sv, const uint8_t*, size_t) {
@@ -674,10 +719,267 @@ static std::string tail(arrow::io::RandomAccessFile& file, Tail* t) {
         s.ok = !(v[1] > UINT64_MAX - v[2] || v[1] + v[2] > UINT64_MAX - v[3]);
         s.start = s.ok ? v[1] + v[2] + v[3] : 0;
         s.length = v[4];
+        s.first = v[1];
         t->stripes.push_back(s);
         return true;
     });
+    for (size_t i = 0; i < t->types.size() && i < ranges.size(); ++i) t->types[i].range = ranges[i];
     return bad_type.empty() ? "" : "footer " + bad_type;
+}
+
+// ── Timestamps beyond 1677-2262 ─────────────────────────────────────────────
+//
+// Arrow's adapter makes every ORC timestamp a 64-bit count of nanoseconds,
+// which wraps outside those years: 9999-12-31 came back as 1816. ORC stores
+// the seconds as a stream of their own; read here, they say how many times
+// 2^64 ns a value wrapped.
+
+// Reads integers of an ORC run-length stream, signed, version 1 or 2.
+class RleReader {
+    const uint8_t* p_;
+    const uint8_t* end_;
+
+    bool be(int bytes, uint64_t* v) {
+        if (end_ - p_ < bytes) return false;
+        *v = 0;
+        while (bytes-- > 0) *v = *v << 8 | *p_++;
+        return true;
+    }
+    static int width_of(int code) {
+        static const uint8_t wide[] = {26, 28, 30, 32, 40, 48, 56, 64};
+        return code < 24 ? code + 1 : wide[code - 24];
+    }
+    // The narrowest encodable width of at least n bits.
+    static int fixed_width(int n) {
+        for (int c = 0; c < 32; ++c) if (width_of(c) >= n) return width_of(c);
+        return 0;
+    }
+    // n big-endian integers of `width` bits, padded to a whole byte.
+    bool bits(int width, size_t n, std::vector<uint64_t>* out) {
+        const uint64_t bytes = ((uint64_t)n * (uint64_t)width + 7) / 8;
+        if ((uint64_t)(end_ - p_) < bytes) return false;
+        out->assign(n, 0);
+        size_t bit = 0;
+        for (auto& v : *out)
+            for (int left = width; left > 0;) {
+                const int have = 8 - (int)(bit & 7), take = std::min(have, left);
+                v = v << take | ((p_[bit >> 3] >> (have - take)) & ((1u << take) - 1));
+                bit += (size_t)take;
+                left -= take;
+            }
+        p_ += bytes;
+        return true;
+    }
+    bool run_v1(std::vector<int64_t>* out) {
+        const uint8_t h = *p_++;
+        uint64_t v = 0;
+        if (h < 128) {
+            if (p_ == end_) return false;
+            const int8_t delta = (int8_t)*p_++;
+            if (!varint(p_, end_, &v)) return false;
+            for (uint64_t x = (uint64_t)unzigzag(v), i = 0; i < (uint64_t)h + 3; ++i, x += (uint64_t)(int64_t)delta)
+                out->push_back((int64_t)x);
+            return true;
+        }
+        for (int i = 256 - h; i > 0; --i) {
+            if (!varint(p_, end_, &v)) return false;
+            out->push_back(unzigzag(v));
+        }
+        return true;
+    }
+    bool run_v2(std::vector<int64_t>* out) {
+        const uint8_t h = *p_++;
+        const int enc = h >> 6, code = (h >> 1) & 31;
+        uint64_t v = 0;
+        if (enc == 0) {                                           // short repeat
+            if (!be(((h >> 3) & 7) + 1, &v)) return false;
+            out->insert(out->end(), (size_t)(h & 7) + 3, unzigzag(v));
+            return true;
+        }
+        if (p_ == end_) return false;
+        const size_t n = ((size_t)(h & 1) << 8 | *p_++) + 1;
+        std::vector<uint64_t> vals;
+        if (enc == 1) {                                           // direct
+            if (!bits(width_of(code), n, &vals)) return false;
+            for (uint64_t x : vals) out->push_back(unzigzag(x));
+            return true;
+        }
+        if (enc == 2) {                                           // patched base
+            if (end_ - p_ < 2) return false;
+            const int base_bytes = (p_[0] >> 5) + 1, patch_width = width_of(p_[0] & 31);
+            const int gap_width = (p_[1] >> 5) + 1, width = width_of(code);
+            const size_t patches = p_[1] & 31;
+            p_ += 2;
+            if (!be(base_bytes, &v)) return false;
+            const uint64_t sign = uint64_t(1) << (base_bytes * 8 - 1);
+            const uint64_t base = v & sign ? 0 - (v & (sign - 1)) : v;
+            std::vector<uint64_t> patch;
+            if (width + patch_width > 64 || gap_width + patch_width > 64 || !bits(width, n, &vals) ||
+                !bits(fixed_width(gap_width + patch_width), patches, &patch))
+                return false;
+            const uint64_t mask = patch_width == 64 ? ~uint64_t(0) : (uint64_t(1) << patch_width) - 1;
+            size_t at = 0;
+            for (uint64_t x : patch) {
+                at += (size_t)(patch_width == 64 ? 0 : x >> patch_width);
+                if (!(x & mask)) continue;                        // a gap over 255
+                if (at >= n || width == 64) return false;
+                vals[at] |= (x & mask) << width;
+            }
+            for (uint64_t x : vals) out->push_back((int64_t)(base + x));
+            return true;
+        }
+        uint64_t first = 0;                                       // delta
+        if (!varint(p_, end_, &first) || !varint(p_, end_, &v)) return false;
+        const int64_t step = unzigzag(v);
+        uint64_t x = (uint64_t)unzigzag(first);
+        out->push_back((int64_t)x);
+        if (n < 2) return true;
+        out->push_back((int64_t)(x += (uint64_t)step));
+        if (code != 0 && !bits(width_of(code), n - 2, &vals)) return false;
+        for (size_t i = 2; i < n; ++i) {
+            if (code == 0) x += (uint64_t)step;
+            else x = step < 0 ? x - vals[i - 2] : x + vals[i - 2];
+            out->push_back((int64_t)x);
+        }
+        return true;
+    }
+public:
+    explicit RleReader(const std::string& b) : p_((const uint8_t*)b.data()), end_(p_ + b.size()) {}
+    // The stream's first n integers; false when it holds fewer.
+    bool read(bool v2, size_t n, std::vector<int64_t>* out) {
+        while (out->size() < n)
+            if (p_ == end_ || !(v2 ? run_v2(out) : run_v1(out))) return false;
+        out->resize(n);
+        return true;
+    }
+};
+
+// The n stored seconds of timestamp column `column` in stripe `s`, counted
+// from 2015 in the writer's time zone. "" on success.
+static std::string timestamp_seconds(arrow::io::RandomAccessFile& file, int64_t size, const Tail& t,
+                                     const Tail::Stripe& s, uint32_t column, size_t n,
+                                     std::vector<int64_t>* out) {
+    std::string footer, data;
+    if (auto e = section_bytes(file, size, s.start, s.length, t.kind, t.block, &footer); !e.empty()) return e;
+    uint64_t at = s.first, off = 0, len = 0;
+    bool found = false, v2 = true;
+    uint32_t encoded = 0;
+    const uint8_t* p = (const uint8_t*)footer.data();
+    fields(p, p + footer.size(), [&](uint32_t f, int wt, uint64_t, const uint8_t* d, size_t dn) {
+        if (wt != 2 || (f != 1 && f != 2)) return true;
+        uint64_t v[4] = {0, 0, 0, 0};
+        fields(d, d + dn, [&](uint32_t sf, int swt, uint64_t sv, const uint8_t*, size_t) {
+            if (swt == 0 && sf < 4) v[sf] = sv;
+            return true;
+        });
+        if (f == 2) {                                             // ColumnEncoding, by column
+            if (encoded++ == column) v2 = v[1] == 2;              // DIRECT_V2
+            return true;
+        }
+        if (v[1] == 1 && v[2] == column) { found = true; off = at; len = v[3]; }   // DATA
+        at += v[3];
+        return true;
+    });
+    if (!found) return n == 0 ? "" : "has no data stream";
+    if (auto e = section_bytes(file, size, off, len, t.kind, t.block, &data); !e.empty()) return e;
+    return RleReader(data).read(v2, n, out) ? "" : "is cut short";
+}
+
+// `type` with the timestamps of the columns under `id` that reach beyond the
+// nanosecond range in microseconds.
+static std::shared_ptr<arrow::DataType> wide_type(const Tail& t, uint32_t id, const std::shared_ptr<arrow::DataType>& type) {
+    if (id >= t.types.size()) return type;
+    const auto& o = t.types[id];
+    if (o.kind == kTimestamp || o.kind == kTimestampInstant) {
+        if (type->id() != arrow::Type::TIMESTAMP || (o.range != Tail::Range::Beyond && !t.all_us)) return type;
+        return arrow::timestamp(arrow::TimeUnit::MICRO, static_cast<const arrow::TimestampType&>(*type).timezone());
+    }
+    auto child = [&](size_t k, const std::shared_ptr<arrow::Field>& f) {
+        return k < o.subtypes.size() && o.subtypes[k] > id ? f->WithType(wide_type(t, o.subtypes[k], f->type())) : f;
+    };
+    switch (type->id()) {
+        case arrow::Type::LIST: return arrow::list(child(0, type->field(0)));
+        case arrow::Type::MAP: {
+            const auto& m = static_cast<const arrow::MapType&>(*type);
+            return std::make_shared<arrow::MapType>(child(0, m.key_field()), child(1, m.item_field()), m.keys_sorted());
+        }
+        case arrow::Type::STRUCT: {
+            arrow::FieldVector fs;
+            for (int k = 0; k < type->num_fields(); ++k) fs.push_back(child((size_t)k, type->field(k)));
+            return arrow::struct_(std::move(fs));
+        }
+        default: return type;
+    }
+}
+
+// `array`, column `id` of stripe `s` as the adapter read it, as wide_type()
+// types it. A timestamp whose statistics are missing keeps its type and is
+// checked: a value beyond the range is an error, not another year.
+static arrow::Result<std::shared_ptr<arrow::ArrayData>> wide_data(arrow::io::RandomAccessFile& file, const Tail& t,
+                                                                  const Tail::Stripe& s, uint32_t id,
+                                                                  std::shared_ptr<arrow::ArrayData> data) {
+    if (id >= t.types.size()) return data;
+    const auto& o = t.types[id];
+    if (data->type->id() == arrow::Type::TIMESTAMP) {
+        if (!t.all_us && (o.range == Tail::Range::Nanoseconds || (o.range == Tail::Range::Unknown && t.kind == 3)))
+            return data;
+        const auto fail = [&](const std::string& why) {
+            return arrow::Status::Invalid("ORC timestamp column ", id, " ", why);
+        };
+        auto a = std::static_pointer_cast<arrow::TimestampArray>(arrow::MakeArray(data));
+        ARROW_ASSIGN_OR_RAISE(const int64_t size, file.GetSize());
+        std::vector<int64_t> seconds;
+        if (auto e = timestamp_seconds(file, size, t, s, id, (size_t)(a->length() - a->null_count()), &seconds);
+            !e.empty())
+            return fail(e);
+        const bool beyond = o.range == Tail::Range::Beyond || t.all_us;
+        const auto type = wide_type(t, id, data->type);
+        arrow::TimestampBuilder b(type, arrow::default_memory_pool());
+        ARROW_RETURN_NOT_OK(b.Reserve(a->length()));
+        __extension__ typedef __int128 wide;
+        const wide turn = (wide)1 << 64;
+        size_t k = 0;
+        for (int64_t r = 0; r < a->length(); ++r) {
+            if (a->IsNull(r)) { b.UnsafeAppendNull(); continue; }
+            // 2015-01-01, within a day for the time zone.
+            const wide near = ((wide)seconds[k++] + 1420070400) * 1000000000;
+            const wide got = a->Value(r);
+            const wide d = near - got + turn / 2;
+            const wide turns = d >= 0 ? d / turn : -((turn - 1 - d) / turn);
+            const wide ns = got + turns * turn;
+            const wide off = ns > near ? ns - near : near - ns;
+            if (off > (wide)3 * 86400 * 1000000000) return fail("does not match its seconds");
+            if (!beyond) {
+                if (turns != 0) return fail("holds a time outside the years 1677 to 2262, and the file has no "
+                                            "statistics that say so");
+                b.UnsafeAppend(a->Value(r));
+                continue;
+            }
+            const wide us = ns >= 0 ? ns / 1000 : -((999 - ns) / 1000);
+            if (us > INT64_MAX || us < INT64_MIN) return fail("holds a time out of range");
+            b.UnsafeAppend((int64_t)us);
+        }
+        std::shared_ptr<arrow::Array> out;
+        ARROW_RETURN_NOT_OK(b.Finish(&out));
+        return out->data();
+    }
+    // The children of a list, map or struct, whose types follow in order.
+    const auto tid = data->type->id();
+    if (tid != arrow::Type::LIST && tid != arrow::Type::STRUCT && tid != arrow::Type::MAP) return data;
+    auto out = data->Copy();
+    out->type = wide_type(t, id, data->type);
+    arrow::ArrayData* parent = out.get();
+    if (tid == arrow::Type::MAP) {                                // entries: struct<key, value>
+        if (out->child_data.size() != 1) return data;
+        out->child_data[0] = out->child_data[0]->Copy();
+        parent = out->child_data[0].get();
+        parent->type = out->type->field(0)->type();
+    }
+    for (size_t k = 0; k < parent->child_data.size() && k < o.subtypes.size(); ++k)
+        if (o.subtypes[k] > id) {
+            ARROW_ASSIGN_OR_RAISE(parent->child_data[k], wide_data(file, t, s, o.subtypes[k], parent->child_data[k]));
+        }
+    return out;
 }
 
 }  // namespace orc_check
@@ -701,6 +1003,7 @@ class OrcSource : public TabularSource {
     std::shared_ptr<arrow::io::RandomAccessFile>             file_;
     orc_check::Tail                                          tail_;
     std::vector<char>                                        stripe_checked_;
+    std::vector<uint32_t>                                    columns_;   // ORC column id of each field
 
     static std::string fmt_size(int64_t sz) {
         char buf[32];
@@ -742,7 +1045,7 @@ class OrcSource : public TabularSource {
     }
 
 public:
-    static std::string open(const std::string& path,
+    static std::string open(const std::string& path, const Config& cfg,
                              std::unique_ptr<OrcSource>* out) {
         auto self = std::make_unique<OrcSource>();
         self->path_ = path;
@@ -751,6 +1054,7 @@ public:
         if (!maybe_file.ok())
             return "Cannot open '" + path + "': " + maybe_file.status().ToString();
         auto file = maybe_file.ValueOrDie();
+        self->tail_.all_us = cfg.timestamps_us;
         if (std::string e = orc_check::tail(*file, &self->tail_); !e.empty())
             return "Not a valid ORC file: " + e;
         self->file_ = file;
@@ -765,6 +1069,17 @@ public:
         if (!sch_or.ok())
             return "ORC schema read failed: " + sch_or.status().ToString();
         self->schema_         = *sch_or;
+        // Timestamps beyond what 64-bit nanoseconds hold: in microseconds.
+        if (const auto& ty = self->tail_.types;
+            !ty.empty() && ty[0].subtypes.size() == (size_t)self->schema_->num_fields()) {
+            self->columns_ = ty[0].subtypes;
+            arrow::FieldVector fs;
+            for (int i = 0; i < self->schema_->num_fields(); ++i) {
+                const auto& f = self->schema_->field(i);
+                fs.push_back(f->WithType(orc_check::wide_type(self->tail_, self->columns_[(size_t)i], f->type())));
+            }
+            self->schema_ = arrow::schema(std::move(fs), self->schema_->metadata());
+        }
         self->num_stripes_    = self->reader_->NumberOfStripes();
         self->num_rows_total_ = self->reader_->NumberOfRows();
         self->file_size_      = self->reader_->GetFileLength();
@@ -829,7 +1144,16 @@ public:
             if (pos >= batch->num_columns())
                 return arrow::Status::Invalid("ORC stripe ", i, " lacks column ", c);
             fields.push_back(schema_->field(c));
-            cols.push_back(batch->column(pos));
+            auto data = batch->column_data(pos);
+            if ((size_t)c < columns_.size() && (size_t)i < tail_.stripes.size()) {
+                auto wide = orc_check::wide_data(*file_, tail_, tail_.stripes[(size_t)i], columns_[(size_t)c], data);
+                if (!wide.ok()) {
+                    if (read_status_.ok()) read_status_ = wide.status();
+                    return wide.status();
+                }
+                data = *wide;
+            }
+            cols.push_back(arrow::MakeArray(data));
         }
         *out = arrow::Table::Make(arrow::schema(fields), cols, batch->num_rows());
         return arrow::Status::OK();
@@ -869,10 +1193,18 @@ public:
     }
 };
 
-std::string open_orc_source(const std::string& path, std::unique_ptr<TabularSource>* out) {
+std::string open_orc_source(const std::string& path, const Config& cfg, std::unique_ptr<TabularSource>* out) {
     std::unique_ptr<OrcSource> s;
-    std::string e = OrcSource::open(path, &s);
+    std::string e = OrcSource::open(path, cfg, &s);
     if (e.empty()) *out = std::move(s);
     return e;
+}
+
+bool orc_needs_microseconds(const std::string& path) {
+    auto file = open_input_file(path);
+    orc_check::Tail tail;
+    if (!file.ok() || !orc_check::tail(**file, &tail).empty()) return false;
+    return std::any_of(tail.types.begin(), tail.types.end(),
+                       [](const auto& t) { return t.range == orc_check::Tail::Range::Beyond; });
 }
 #endif  // VV_HAVE_ORC

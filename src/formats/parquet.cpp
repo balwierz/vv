@@ -157,6 +157,125 @@ static std::shared_ptr<parquet::Statistics> merge_stats(
     }
 }
 
+// How a file's INT96 timestamps are read. A value is a day and the nanoseconds
+// in it; as one 64-bit count of nanoseconds it wraps outside 1677-2262, where
+// Spark's 9999-12-31 became 1816. So microseconds, unless the values do have
+// nanosecond digits (the first 64 Ki of a column are looked at) and all of
+// them, at most kInt96Scan, fit.
+//
+// Arrow's writer (files by "parquet-cpp") stores a time before 1970 as a day
+// and a negative count of nanoseconds. Read in nanoseconds it wraps back to
+// the right value; in microseconds it comes out 584 years late, so its files
+// are read through and those values noted with what they mean.
+struct Int96Plan {
+    arrow::TimeUnit::type                unit = arrow::TimeUnit::NANO;
+    std::unordered_map<int64_t, int64_t> fix;       // microseconds as Arrow reads them -> right
+    std::string                          error;
+};
+constexpr int64_t kInt96Sample = 65536, kInt96Scan = 20000000;
+constexpr size_t  kInt96Fixes  = 4000000;
+
+static Int96Plan plan_int96(parquet::ParquetFileReader& file, bool microseconds) {
+    Int96Plan plan;
+    const auto meta = file.metadata();
+    std::vector<int> leaves;
+    for (int c = 0; c < meta->num_columns(); ++c)
+        if (meta->schema()->Column(c)->physical_type() == parquet::Type::INT96) leaves.push_back(c);
+    if (leaves.empty()) return plan;
+    plan.unit = arrow::TimeUnit::MICRO;
+    std::vector<int16_t> def(8192), rep(8192);
+    std::vector<parquet::Int96> vals(8192);
+    // fn(day, nanoseconds) for up to `limit` values of each column, until it
+    // returns false.
+    const auto scan = [&](int64_t limit, auto&& fn) {
+        for (int leaf : leaves) {
+            int64_t left = limit;
+            for (int g = 0; g < meta->num_row_groups() && left > 0; ++g) {
+                auto col = std::static_pointer_cast<parquet::Int96Reader>(file.RowGroup(g)->Column(leaf));
+                while (left > 0 && col->HasNext()) {
+                    int64_t got = 0;
+                    const int64_t levels =
+                        col->ReadBatch((int64_t)vals.size(), def.data(), rep.data(), vals.data(), &got);
+                    if (levels <= 0 && got <= 0) break;
+                    left -= std::max(levels, got);
+                    for (int64_t i = 0; i < got; ++i) {
+                        int64_t ns = 0;
+                        std::memcpy(&ns, &vals[(size_t)i].value[0], 8);
+                        if (!fn((int64_t)vals[(size_t)i].value[2] - 2440588, ns)) return;
+                    }
+                }
+            }
+        }
+    };
+    constexpr int64_t kDay = 86400000000000;
+    try {
+        const bool arrow_writer = meta->created_by().rfind("parquet-cpp", 0) == 0;
+        bool digits = false, negative = false, fits = true;
+        if (!arrow_writer) {
+            if (microseconds) return plan;
+            scan(kInt96Sample, [&](int64_t, int64_t ns) { return !(digits = ns % 1000 != 0); });
+            int64_t total = 0;
+            for (int g = 0; g < meta->num_row_groups(); ++g)
+                for (int leaf : leaves) {
+                    const int64_t n = meta->RowGroup(g)->ColumnChunk(leaf)->num_values();
+                    if (n < 0 || n > kInt96Scan || (total += n) > kInt96Scan) return plan;
+                }
+            if (!digits) return plan;
+        }
+        scan(INT64_MAX, [&](int64_t day, int64_t ns) {
+            digits = digits || ns % 1000 != 0;
+            negative = negative || (ns < 0 && ns > -kDay);
+            fits = fits && day > -106751 && day < 106751 && ns < kDay && ns > -kDay;
+            return fits || arrow_writer;
+        });
+        if (!microseconds && fits && (digits || negative)) plan.unit = arrow::TimeUnit::NANO;
+        else if (arrow_writer && negative)
+            scan(INT64_MAX, [&](int64_t day, int64_t ns) {
+                // A day outside what 64-bit microseconds hold is a damaged value.
+                if (ns >= 0 || ns <= -kDay || day < -106751990 || day > 106751990) return true;
+                const int64_t us = -((999 - ns) / 1000);
+                plan.fix[day * (kDay / 1000) + (int64_t)((uint64_t)ns / 1000)] = day * (kDay / 1000) + us;
+                if (plan.fix.size() <= kInt96Fixes) return true;
+                plan.error = "over 4 million different INT96 times before 1970, in a file that also has times "
+                             "outside 1677-2262";
+                return false;
+            });
+    } catch (const std::exception&) {}       // reading the column reports what is wrong
+    return plan;
+}
+
+// `d` with the INT96 times of `fix` put right.
+static arrow::Result<std::shared_ptr<arrow::ArrayData>> fix_int96(std::shared_ptr<arrow::ArrayData> d,
+                                                                  const std::unordered_map<int64_t, int64_t>& fix) {
+    if (d->type->id() == arrow::Type::TIMESTAMP) {
+        if (static_cast<const arrow::TimestampType&>(*d->type).unit() != arrow::TimeUnit::MICRO || !d->buffers[1])
+            return d;
+        const int64_t* v = d->GetValues<int64_t>(1);
+        std::shared_ptr<arrow::Buffer> copy;
+        for (int64_t i = 0; i < d->length; ++i) {
+            const auto it = fix.find(v[i]);
+            if (it == fix.end()) continue;
+            if (!copy) {
+                ARROW_ASSIGN_OR_RAISE(copy, d->buffers[1]->CopySlice(0, d->buffers[1]->size()));
+                v = reinterpret_cast<const int64_t*>(copy->data()) + d->offset;
+            }
+            const_cast<int64_t*>(v)[i] = it->second;
+        }
+        if (!copy) return d;
+        d = d->Copy();
+        d->buffers[1] = std::move(copy);
+        return d;
+    }
+    std::shared_ptr<arrow::ArrayData> out;
+    for (size_t k = 0; k < d->child_data.size(); ++k) {
+        ARROW_ASSIGN_OR_RAISE(auto c, fix_int96(d->child_data[k], fix));
+        if (c == d->child_data[k]) continue;
+        if (!out) out = d->Copy();
+        out->child_data[k] = std::move(c);
+    }
+    return out ? out : d;
+}
+
 static std::string join_names(const std::set<std::string>& s) {
     std::string out;
     for (const auto& x : s) out += (out.empty() ? "" : ", ") + x;
@@ -716,6 +835,22 @@ class ParquetSource : public TabularSource {
     std::unique_ptr<parquet::arrow::FileReader> reader_;
     int64_t batch_size_ = 0;   // the reader's batch size as opened (-n's)
     bool fixed_lists_ = false; // fixed-size lists read as lists (restore_fixed_lists)
+    std::unordered_map<int64_t, int64_t> int96_fix_;   // Int96Plan::fix
+
+    arrow::Status repair_int96(std::shared_ptr<arrow::Table>* t) const {
+        if (int96_fix_.empty()) return arrow::Status::OK();
+        std::vector<std::shared_ptr<arrow::ChunkedArray>> cols;
+        for (const auto& c : (*t)->columns()) {
+            arrow::ArrayVector chunks;
+            for (const auto& a : c->chunks()) {
+                ARROW_ASSIGN_OR_RAISE(auto d, fix_int96(a->data(), int96_fix_));
+                chunks.push_back(d == a->data() ? a : arrow::MakeArray(d));
+            }
+            cols.push_back(std::make_shared<arrow::ChunkedArray>(std::move(chunks), c->type()));
+        }
+        *t = arrow::Table::Make((*t)->schema(), std::move(cols), (*t)->num_rows());
+        return arrow::Status::OK();
+    }
     std::shared_ptr<parquet::FileMetaData>      meta_;
     std::shared_ptr<arrow::Schema>              schema_;
     std::string                                  path_;
@@ -824,13 +959,17 @@ public:
         auto st = builder.Open(self->file_, rdr_props);
         if (!st.ok()) return "Not a valid Parquet file: " + st.ToString();
         builder.memory_pool(arrow::default_memory_pool());
+        if (auto e = parquet_row_count_error(*builder.raw_reader()->metadata()); !e.empty())
+            return "Not a valid Parquet file: " + e;
+        Int96Plan int96 = plan_int96(*builder.raw_reader(), cfg.timestamps_us);
+        if (!int96.error.empty()) return "Error reading '" + path + "': " + int96.error;
+        props.set_coerce_int96_timestamp_unit(int96.unit);
+        self->int96_fix_ = std::move(int96.fix);
         builder.properties(props);
         st = builder.Build(&self->reader_);
         if (!st.ok()) return "Error opening Parquet: " + st.ToString();
 
         self->meta_ = self->reader_->parquet_reader()->metadata();
-        if (auto e = parquet_row_count_error(*self->meta_); !e.empty())
-            return "Not a valid Parquet file: " + e;
         st = self->reader_->GetSchema(&self->schema_);
         if (!st.ok()) return "Error reading schema: " + st.ToString();
         self->fixed_lists_ = read_fixed_lists_as_lists(*self->reader_);
@@ -1579,6 +1718,7 @@ public:
             ARROW_RETURN_NOT_OK(reader_->ReadRowGroups({i}, arrow_to_leaf_indices(cols), out));
 #endif
             if (fixed_lists_) { ARROW_ASSIGN_OR_RAISE(*out, restore_fixed_lists(*out, *schema_)); }
+            ARROW_RETURN_NOT_OK(repair_int96(out));
             return check_dictionaries(**out);
         }
 
@@ -1678,6 +1818,7 @@ public:
             }
             if (by_page) {
                 auto pst = read_paged(s.row_group, need, ranges, &paged);
+                if (pst.ok()) pst = repair_int96(&paged);
                 if (pst.ok()) pst = check_dictionaries(*paged);
                 if (region_pages_mode() == 2) {
                     if (!pst.ok()) return pst;
@@ -1696,6 +1837,7 @@ public:
                 {s.row_group}, arrow_to_leaf_indices(need), &raw));
 #endif
             if (fixed_lists_) { ARROW_ASSIGN_OR_RAISE(raw, restore_fixed_lists(raw, *schema_)); }
+            ARROW_RETURN_NOT_OK(repair_int96(&raw));
             ARROW_RETURN_NOT_OK(check_dictionaries(*raw));
             rg_cache_.insert(rg_cache_.begin(),
                              RgCacheEntry{s.row_group, need, raw});
@@ -1901,6 +2043,7 @@ public:
         ARROW_RETURN_NOT_OK(r.status());
         std::shared_ptr<arrow::Table> t = r.ValueOrDie();
         if (fixed_lists_) { ARROW_ASSIGN_OR_RAISE(t, restore_fixed_lists(t, *schema_)); }
+        ARROW_RETURN_NOT_OK(repair_int96(&t));
         ARROW_RETURN_NOT_OK(check_dictionaries(*t));
         *out = std::move(t);
         return arrow::Status::OK();

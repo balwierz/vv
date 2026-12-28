@@ -3337,4 +3337,27 @@ with open(HERE / "tiny.geno.bed", "wb") as f:
         for k in range(0, 6, 4):
             f.write(bytes([sum(v << (2 * j) for j, v in enumerate(g[k:k + 4]))]))
 
+# Times beyond what 64-bit nanoseconds hold (1677 to 2262), as Spark writes
+# 9999-12-31: Parquet INT96, where Arrow's writer stores a time before 1970
+# with a negative count of nanoseconds, and ORC, with a struct and a list of
+# them. tiny.int96ns.parquet has nanosecond digits, all in range.
+def _times():
+    import datetime as _dt
+    D = _dt.datetime
+    ts = [D(9999, 12, 31, 1, 2, 3, 456789), D(1500, 1, 1, 6, 0, 0, 1), D(1969, 12, 31, 23, 59, 59, 999999), None,
+          D(2020, 5, 17, 12, 0, 0, 5)]
+    us = pa.timestamp("us")
+    t = pa.table({"i": pa.array(range(1, 6)), "t": pa.array(ts, us), "l": pa.array([ts[:2], [], None, ts[2:4], ts[4:]], pa.list_(us)),
+                  "s": pa.array([{"t": x, "k": k} for k, x in enumerate(ts)], pa.struct([("t", us), ("k", pa.int32())]))})
+    pq.write_table(t, HERE / "tiny.int96.parquet", use_deprecated_int96_timestamps=True, row_group_size=3)
+    ns = pa.table({"t": pa.array([1, 1589716800000000005, None, -1], pa.timestamp("ns"))})
+    pq.write_table(ns, HERE / "tiny.int96ns.parquet", use_deprecated_int96_timestamps=True)
+    try:
+        import pyarrow.orc as paorc
+        paorc.write_table(t, HERE / "tiny.times.orc")
+        paorc.write_table(ns, HERE / "tiny.timesns.orc")
+    except ImportError:
+        print("warn: pyarrow.orc not available; skipping tiny.times.orc", file=sys.stderr)
+_times()
+
 print("done; files in", HERE)

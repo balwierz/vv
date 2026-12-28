@@ -8256,5 +8256,30 @@ if [ "$HAVE_HTTP" = 1 ] && require "remote URLs" python3; then
     trap 'rm -rf "$TMP"' EXIT
 fi
 
+# ── Values that were read as something else ──────────────────────────────────
+# Times outside 1677-2262, which 64-bit nanoseconds do not hold (9999-12-31 was
+# shown as 1816): Parquet INT96, where Arrow's writer stores a time before 1970
+# as a day and a negative count of nanoseconds, and ORC. Alone, in a list and in
+# a struct; nanosecond digits stay where every value fits.
+FAR='1 9999-12-31 01:02:03.456789 [9999-12-31 01:02:03.456789, 1500-01-01 06:00:00.000001] {t: 9999-12-31 01:02:03.456789, k: 0}|2 1500-01-01 06:00:00.000001 [] {t: 1500-01-01 06:00:00.000001, k: 1}|3 1969-12-31 23:59:59.999999  {t: 1969-12-31 23:59:59.999999, k: 2}|4  [1969-12-31 23:59:59.999999, ∅] {k: 3}|5 2020-05-17 12:00:00.000005 [2020-05-17 12:00:00.000005] {t: 2020-05-17 12:00:00.000005, k: 4}|'
+NANOS='1970-01-01 00:00:00.000000001|2020-05-17 12:00:00.000000005||1969-12-31 23:59:59.999999999|'
+tsv_line() { "$VV" --tsv --no-header "$@" 2>&1 | tr '\t\n' ' |'; }
+assert_eq_file_inline "int96_far_times" "$(tsv_line "$DATA/tiny.int96.parquet")" "$FAR"
+assert_eq_file_inline "int96_far_times_head" "$(tsv_line -n 1 "$DATA/tiny.int96.parquet")" "${FAR%%|2 *}|"
+assert_eq_file_inline "int96_nanoseconds_kept" "$(tsv_line "$DATA/tiny.int96ns.parquet")" "$NANOS"
+assert_eq_file_inline "int96_far_times_filter" \
+    "$("$VV" --count --filter 't > "9000-01-01"' "$DATA/tiny.int96.parquet" 2>&1)" "1"
+# One unit for the files of a directory, whatever each of them holds.
+mkdir -p "$TMP/ds96"
+cp "$DATA/tiny.int96ns.parquet" "$TMP/ds96/a.parquet"
+assert_eq_file_inline "int96_dataset" "$(tsv_line "$TMP/ds96")" \
+    "1970-01-01 00:00:00.000000|2020-05-17 12:00:00.000000||1969-12-31 23:59:59.999999|"
+if "$VV" --schema "$DATA/tiny.orc" >/dev/null 2>&1 && [ -f "$DATA/tiny.times.orc" ]; then
+    assert_eq_file_inline "orc_far_times" "$(tsv_line "$DATA/tiny.times.orc")" "$FAR"
+    assert_eq_file_inline "orc_nanoseconds_kept" "$(tsv_line "$DATA/tiny.timesns.orc")" "$NANOS"
+    assert_eq_file_inline "orc_far_times_select" "$(tsv_line --select t -n 2 "$DATA/tiny.times.orc")" \
+        "9999-12-31 01:02:03.456789|1500-01-01 06:00:00.000001|"
+fi
+
 bg_collect
 summarize

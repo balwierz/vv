@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `--select CHROM,POS` 0.10 s instead of 0.74 s.
 - vvg offered a Region for 2bit files, whose reader has none and showed the
   whole file.
+- Timestamps outside 1677 to 2262 were shown as other dates (`9999-12-31` as
+  1816) in Parquet INT96 and ORC columns. Such a column is now read in
+  microseconds. INT96 columns are, unless their values have nanosecond digits
+  or Arrow wrote them and all fit; in a directory of Parquet files, always.
 
 ## [1.41.0] - 2026-12-26
 

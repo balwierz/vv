@@ -95,6 +95,8 @@ struct Config {
     bool        distinct       = false;  // --distinct: drop duplicate rows (SQL
                                          // SELECT DISTINCT), over the shown columns
     bool        stream_distinct = false; // internal: the export drops them as it reads
+    bool        timestamps_us   = false; // internal: ORC and Parquet INT96 times in
+                                         // microseconds (one unit for a dataset's files)
     int         sample_n       = 0;      // --sample N (reservoir sample of N rows)
     std::string box_style;               // --box unicode|ascii; "" = auto (ASCII
                                          // when the locale is not UTF-8)
