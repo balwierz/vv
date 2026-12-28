@@ -1361,6 +1361,8 @@ std::string open_text_stream(const std::string& label, std::shared_ptr<arrow::io
 bool text_final_newline(const TabularSource& src);
 
 std::string open_json_source(const std::string& path, const Config& cfg, std::unique_ptr<TabularSource>* out);
+// Whether the options read every row of the file (an export or a report without -n).
+bool full_scan_run(const Config& cfg);
 
 std::string open_json_stream(const std::string& label, std::shared_ptr<arrow::io::InputStream> input,
                              StreamCodec comp, std::unique_ptr<TabularSource>* out);

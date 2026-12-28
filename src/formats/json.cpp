@@ -4,6 +4,9 @@
 // JSON: records as a table, the document lexer / writers, the tree index.
 
 #include "internal.hpp"
+#include <arrow/json/chunker.h>
+#include <arrow/util/thread_pool.h>
+#include <deque>
 
 class JsonArrayUnwrapStream : public arrow::io::InputStream {
     std::shared_ptr<arrow::io::InputStream> inner_;
@@ -28,7 +31,7 @@ class JsonArrayUnwrapStream : public arrow::io::InputStream {
                 if (c=='[') { mode_ = ARRAY; depth_ = 0; continue; }  // drop outer [
                 mode_ = PASSTHROUGH; out_buf_.push_back(c); continue;
             }
-            if (mode_ == PASSTHROUGH) { out_buf_.push_back(c); continue; }
+            if (mode_ == PASSTHROUGH) { out_buf_.append((const char*)p + i, (size_t)(n - i)); return; }
             // ARRAY mode.
             if (array_done_) continue;              // trailing bytes after outer ]
             if (in_string_) {
@@ -97,6 +100,104 @@ public:
         return std::shared_ptr<arrow::Buffer>(std::move(buf));
     }
 };
+// ── The columns of every record ─────────────────────────────────────────────
+//
+// Arrow's streaming reader fixes the columns and their types on its first
+// block (16 MiB): a key first seen after it was an error, as was a 1.5 in a
+// column of whole numbers so far. scan_json_schema() reads the records once
+// for their types alone, a block a thread, and joins what the blocks hold the
+// way Arrow joins the records of one block.
+
+// The type of a column whose values are of type `a` in some records and `b`
+// in others; null when no column holds both.
+static std::shared_ptr<arrow::DataType> join_json_types(const std::shared_ptr<arrow::DataType>& a,
+                                                        const std::shared_ptr<arrow::DataType>& b) {
+    using T = arrow::Type;
+    if (a->Equals(*b) || b->id() == T::NA) return a;
+    if (a->id() == T::NA) return b;
+    const auto either = [&](T::type x, T::type y) {
+        return (a->id() == x && b->id() == y) || (a->id() == y && b->id() == x);
+    };
+    if (either(T::INT64, T::DOUBLE)) return arrow::float64();
+    if (either(T::TIMESTAMP, T::STRING)) return arrow::utf8();
+    if (a->id() != b->id()) return nullptr;
+    if (a->id() == T::LIST) {
+        auto item = join_json_types(a->field(0)->type(), b->field(0)->type());
+        return item ? arrow::list(a->field(0)->WithType(item)) : nullptr;
+    }
+    if (a->id() != T::STRUCT) return nullptr;
+    arrow::FieldVector fields = a->fields();
+    std::unordered_map<std::string, size_t> at;
+    for (size_t i = 0; i < fields.size(); ++i) at.emplace(fields[i]->name(), i);
+    for (const auto& f : b->fields()) {
+        const auto it = at.find(f->name());
+        if (it == at.end()) { fields.push_back(f); continue; }
+        auto t = join_json_types(fields[it->second]->type(), f->type());
+        if (!t) return nullptr;
+        fields[it->second] = fields[it->second]->WithType(t);
+    }
+    return arrow::struct_(std::move(fields));
+}
+
+// The schema of all the records in `in`; null when one block holds them, or
+// when they do not make a table (reading them says why). `lines`: cut the
+// blocks at line ends, which a record written over several lines makes fail;
+// Arrow's own cutting parses every byte once more, on one core.
+static std::shared_ptr<arrow::Schema> scan_json_schema(arrow::io::InputStream& in,
+                                                       const arrow::json::ParseOptions& options, int64_t block,
+                                                       bool lines) {
+    const auto chunker = arrow::json::MakeChunker(options);
+    std::deque<arrow::Future<std::shared_ptr<arrow::DataType>>> running;
+    std::shared_ptr<arrow::DataType> all;
+    bool ok = true;
+    int blocks = 0;
+    const auto take = [&] {
+        auto t = running.front().MoveResult();
+        running.pop_front();
+        if (!t.ok()) { ok = false; return; }
+        if (ok) all = all ? join_json_types(all, *t) : *t;
+        ok = ok && all;
+    };
+    const auto parse = [&](std::shared_ptr<arrow::Buffer> b) {
+        if (b->size() == 0) return;
+        auto f = arrow::internal::GetCpuThreadPool()->Submit(
+            [options, b]() -> arrow::Result<std::shared_ptr<arrow::DataType>> {
+                ARROW_ASSIGN_OR_RAISE(auto batch, arrow::json::ParseOne(options, b));
+                return arrow::struct_(batch->schema()->fields());
+            });
+        if (!f.ok()) { ok = false; return; }
+        running.push_back(std::move(*f));
+        if ((int)running.size() > arrow::GetCpuThreadPoolCapacity()) take();
+    };
+    std::shared_ptr<arrow::Buffer> partial = arrow::Buffer::FromString("");
+    while (ok) {
+        // The cut-off record at the end of the last block starts this one.
+        auto next = in.Read(block);
+        if (!next.ok()) { ok = false; break; }
+        const bool last = (*next)->size() == 0;
+        if (last && blocks == 0) break;                    // one block
+        auto joined = arrow::ConcatenateBuffers({partial, *next});
+        if (!joined.ok()) { ok = false; break; }
+        if (last) { parse(*joined); break; }
+        std::shared_ptr<arrow::Buffer> whole;
+        if (lines) {
+            const int64_t size = (*joined)->size();
+            const std::string_view text((const char*)(*joined)->data(), (size_t)size);
+            const size_t nl = text.rfind('\n');
+            const int64_t cut = nl == text.npos ? 0 : (int64_t)nl + 1;
+            whole = arrow::SliceBuffer(*joined, 0, cut);
+            partial = arrow::SliceBuffer(*joined, cut, size - cut);
+        } else if (!chunker->Process(*joined, &whole, &partial).ok()) {
+            ok = false;
+        }
+        if (!ok || partial->size() > 8 * block) { ok = false; break; }
+        ++blocks;
+        parse(whole);
+    }
+    while (!running.empty()) take();
+    return ok && all ? arrow::schema(all->fields()) : nullptr;
+}
+
 // ── JSON / NDJSON source ──────────────────────────────────────────────────────
 //
 // Reads newline-delimited JSON (`.ndjson` / `.jsonl`, one object per line) and
@@ -115,6 +216,7 @@ class JsonSource : public TabularSource {
     std::string                            path_;
     std::shared_ptr<arrow::Schema>         schema_;
     StreamCodec                            comp_ = StreamCodec::None;
+    bool                                   scanned_ = false;   // the types come from every record
 
     mutable std::shared_ptr<arrow::json::StreamingReader> reader_;
     std::shared_ptr<ReadGate>             gate_ = std::make_shared<ReadGate>();
@@ -130,6 +232,15 @@ class JsonSource : public TabularSource {
             // A record with a type conflict (a field that is a number in one
             // row and an object in another) surfaces here past the first block.
             // Record it stickily and stop so ensure()'s loop can't spin.
+            // The columns of a file not scanned first (stdin, a URL, over 1 GiB
+            // in a viewer) are those of its first block.
+            const std::string& m = st.message();
+            const bool types = m.find("unexpected field") != m.npos || m.find("changed from") != m.npos ||
+                               m.find("Failed to convert JSON") != m.npos;
+            if (types && !scanned_)
+                st = st.WithMessage(m, "; the columns and their types come from the first ",
+                                    csv_block_bytes() >> 20, " MiB, and a later record does not fit them (an export "
+                                    "or a report of a local file reads them from every record)");
             read_status_ = st;
             all_read_ = true;
             return st;
@@ -142,12 +253,52 @@ class JsonSource : public TabularSource {
 public:
     ~JsonSource() override { close_stream_reader(reader_, gate_); }
 
-    static std::string open(const std::string& path, const Config& /*cfg*/,
+    static arrow::json::ParseOptions parse_options() {
+        auto popts = arrow::json::ParseOptions::Defaults();
+        popts.newlines_in_values         = true;   // tolerate pretty-printed records
+        popts.unexpected_field_behavior  =
+            arrow::json::UnexpectedFieldBehavior::InferType;
+        return popts;
+    }
+
+    // Whether to read the types of all the records first: the run reads every
+    // row, or is a viewer or --schema and the file is not over 1 GiB (which
+    // takes about half a second); not a file the reader's first block holds,
+    // and not one that would be downloaded twice.
+    static bool scan_wanted(const std::string& path, const Config& cfg) {
+        std::error_code ec;
+        if (is_remote_url(path) || !std::filesystem::is_regular_file(path, ec)) return false;
+        const auto size = std::filesystem::file_size(path, ec);
+        if (ec || (size <= (uint64_t)csv_block_bytes() && !has_compression_suffix(path))) return false;
+        if (full_scan_run(cfg) || cfg.diff || cfg.check || cfg.fingerprint || cfg.validate || cfg.heatmap ||
+            !cfg.filter_expr.empty() || !cfg.sort_col.empty())
+            return true;
+        return (cfg.json_types || cfg.interactive || cfg.schema_only || cfg.list_columns) && size <= (1u << 30);
+    }
+
+    // scan_json_schema() of the records `reopen` gives from their start.
+    template <class Reopen>
+    static std::shared_ptr<arrow::Schema> scan_records(Reopen&& reopen) {
+        for (const bool lines : {true, false}) {
+            auto in = reopen();
+            if (!in) return nullptr;
+            JsonArrayUnwrapStream records(std::move(in));
+            if (auto s = scan_json_schema(records, parse_options(), 1 << 20, lines)) return s;
+        }
+        return nullptr;
+    }
+
+    static std::string open(const std::string& path, const Config& cfg,
                             std::unique_ptr<JsonSource>* out) {
         std::shared_ptr<arrow::io::InputStream> input;
         StreamCodec comp = StreamCodec::None;
+        std::shared_ptr<arrow::Schema> schema;
+        if (scan_wanted(path, cfg))
+            schema = scan_records([&]() -> std::shared_ptr<arrow::io::InputStream> {
+                return open_decoded_file(path, &input, &comp).empty() ? std::move(input) : nullptr;
+            });
         if (auto e = open_decoded_file(path, &input, &comp); !e.empty()) return e;
-        return open_stream(path, std::move(input), comp, out);
+        return open_stream(path, std::move(input), comp, out, std::move(schema));
     }
 
     // Records from an already-decoded stream (JSON on stdin); `label` names it
@@ -155,10 +306,18 @@ public:
     static std::string open_stream(const std::string& label,
                                    std::shared_ptr<arrow::io::InputStream> input,
                                    StreamCodec comp,
-                                   std::unique_ptr<JsonSource>* out) {
+                                   std::unique_ptr<JsonSource>* out,
+                                   std::shared_ptr<arrow::Schema> schema = nullptr) {
+        // Records in memory (a table opened from the JSON tree) are read twice too.
+        if (auto* mem = dynamic_cast<arrow::io::BufferReader*>(input.get());
+            mem && !schema && mem->GetSize().ValueOr(0) > csv_block_bytes())
+            schema = scan_records([&]() -> std::shared_ptr<arrow::io::InputStream> {
+                return std::make_shared<arrow::io::BufferReader>(mem->buffer());
+            });
         auto self = std::make_unique<JsonSource>();
         self->path_ = label;
         self->comp_ = comp;
+        self->scanned_ = schema != nullptr;
         const std::string& path = label;
         std::shared_ptr<arrow::io::InputStream> unwrapped =
             std::make_shared<GatedInputStream>(
@@ -167,10 +326,8 @@ public:
         auto ropts = arrow::json::ReadOptions::Defaults();
         ropts.block_size  = (int32_t)std::min<int64_t>(csv_block_bytes(), INT32_MAX);
         ropts.use_threads = true;
-        auto popts = arrow::json::ParseOptions::Defaults();
-        popts.newlines_in_values         = true;   // tolerate pretty-printed records
-        popts.unexpected_field_behavior  =
-            arrow::json::UnexpectedFieldBehavior::InferType;
+        auto popts = parse_options();
+        popts.explicit_schema = std::move(schema);
 
         auto r = arrow::json::StreamingReader::Make(
             std::move(unwrapped), ropts, popts);

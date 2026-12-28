@@ -331,7 +331,9 @@ pipe it is printed re-indented (see \fB\-\-pretty\fR). With a table flag
 \fB\-\-no\-tree\fR) it is read as records: a top-level array of objects or
 newline-delimited objects (JSON Lines); records need not share a schema
 \(en Arrow infers the union of fields and fills gaps with nulls; nested
-objects and arrays become struct and list columns.
+objects and arrays become struct and list columns. An export or a report of a
+local file takes the fields and types from every record; \fB\-n\fR, standard
+input and URLs take them from the first 16 MiB.
 .IP \(bu 2
 \fB.npy\fR \(en a single NumPy array; \fB.npz\fR \(en a NumPy archive,
 one array per TUI tab. 1-D and 2-D arrays become rows and columns; 3-D+

@@ -95,6 +95,9 @@ struct Config {
     bool        distinct       = false;  // --distinct: drop duplicate rows (SQL
                                          // SELECT DISTINCT), over the shown columns
     bool        stream_distinct = false; // internal: the export drops them as it reads
+    bool        json_types      = false; // internal: read a JSON file's keys and types from
+                                         // all its records at open (up to 1 GiB), as a run
+                                         // that reads every row always does
     bool        timestamps_us   = false; // internal: ORC and Parquet INT96 times in
                                          // microseconds (one unit for a dataset's files)
     int         sample_n       = 0;      // --sample N (reservoir sample of N rows)

@@ -8308,5 +8308,31 @@ assert_contains "plain_columns_schema" "$("$VV" --schema "$DATA/tiny.views.arrow
 assert_exit_code "long_run_exits_1" 1 "$VV" --tsv "$DATA/tiny.longrun.arrow"
 assert_contains "long_run_message" "$("$VV" --tsv "$DATA/tiny.longrun.arrow" 2>&1 >/dev/null)" "over 2^28 values in one record batch"
 
+# NDJSON: keys and types first seen after the reader's first block (here 1 MiB),
+# in the records, a gzipped file, an array and a pretty-printed one.
+late_json() {   # before-each, between, after-each record
+    awk -v a="$1" -v s="$2" -v z="$3" 'BEGIN {
+        p = sprintf("%200s", ""); gsub(/ /, "x", p)
+        for (i = 0; i < 8000; ++i) printf "%s{\"id\": %d, \"v\": 1, \"o\": {\"a\": 1}, \"d\": \"2024-01-01\", \"e\": null,%s\"pad\": \"%s\"}", i ? s : a, i, z, p
+        printf "%s{\"id\": 8000, \"v\": 1.5, \"o\": {\"b\": [2]}, \"d\": \"soon\", \"e\": 7, \"late\": {\"k\": true}}%s\n", s, a == "[" ? "]" : "" }'
+}
+late_json "" $'\n' " " > "$TMP/late.ndjson"
+late_json "[" "," " " > "$TMP/late_array.json"
+late_json "" $'\n' $'\n' > "$TMP/late_pretty.ndjson"
+gzip -c "$TMP/late.ndjson" > "$TMP/late_gz.ndjson.gz"
+LATE='{"id": 8000, "v": 1.5, "o": {"a": null, "b": [2]}, "d": "soon", "e": 7, "pad": null, "late": {"k": true}}'
+for f in late.ndjson late_array.json late_pretty.ndjson late_gz.ndjson.gz; do
+    assert_eq_file_inline "json_late_keys_$f" \
+        "$(VV_CSV_BLOCK_MB=1 "$VV" --ndjson "$TMP/$f" 2>&1 | tail -n 1)" "$LATE"
+done
+assert_eq_file_inline "json_late_keys_count" "$(VV_CSV_BLOCK_MB=1 "$VV" --count --filter 'v > 1' "$TMP/late.ndjson" 2>&1)" "1"
+assert_contains "json_late_keys_schema" "$(VV_CSV_BLOCK_MB=1 "$VV" --schema "$TMP/late.ndjson" | tr -s ' ')" "late struct<k: bool> yes"
+# Standard input is read once: the error says where the columns come from.
+assert_contains "json_late_keys_stdin" "$(VV_CSV_BLOCK_MB=1 "$VV" --count - < "$TMP/late.ndjson" 2>&1)" \
+    "the columns and their types come from the first 1 MiB"
+# A key that is a number in one record and text in another makes no table.
+{ cat "$TMP/late.ndjson"; echo '{"id": "x"}'; } > "$TMP/late_mixed.ndjson"
+assert_exit_code "json_late_conflict_exits_1" 1 env VV_CSV_BLOCK_MB=1 "$VV" --count "$TMP/late_mixed.ndjson"
+
 bg_collect
 summarize

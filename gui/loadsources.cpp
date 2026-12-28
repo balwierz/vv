@@ -4,6 +4,7 @@ LoadResult loadSources(const Config& base, const QStringList& paths, bool expand
     LoadResult r;
     for (const QString& p : paths) {
         Config cfg = base;
+        cfg.json_types = true;
         cfg.path = p.toStdString();
         // The annotation asked for (FileOptions::config) after the packed column.
         const std::string packed = expand ? packed_column_for(cfg.path) : std::string();

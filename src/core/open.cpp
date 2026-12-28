@@ -1215,7 +1215,7 @@ static bool vcf_sites_only_run(const Config& cfg) {
 // A run that reads every row of a delimited file (an export, --count,
 // --describe, a sort or filter, …) rather than its first rows: parsed on
 // the run's threads. A preview (-n) and the TUI keep the serial reader.
-static bool delimited_full_scan_run(const Config& cfg) {
+bool full_scan_run(const Config& cfg) {
     if (cfg.interactive || cfg.head_rows_set || cfg.schema_only || cfg.list_columns) return false;
     return cfg.delimiter || cfg.json_array || cfg.json_lines || cfg.md ||
            !cfg.parquet_out.empty() || !cfg.arrow_out.empty() || cfg.count || cfg.describe ||
@@ -1295,7 +1295,7 @@ static ColumnNeed csv_column_need(const Config& cfg) {
 // first chunk, which must stay the size it is without a preview.
 static int64_t delimited_preview_rows(const Config& cfg, DelimKind dk) {
     const bool names_only = cfg.schema_only || cfg.list_columns;   // no row at all
-    if (cfg.interactive || (cfg.head_rows <= 0 && !names_only) || delimited_full_scan_run(cfg)) return 0;
+    if (cfg.interactive || (cfg.head_rows <= 0 && !names_only) || full_scan_run(cfg)) return 0;
     if (!cfg.head_rows_set && !stream_is_forward_only()) return 0;
     if (cfg.list_tabs || cfg.stats_only || cfg.info || cfg.count ||
         cfg.describe || !cfg.unique_cols.empty() || cfg.distinct || cfg.sample_n > 0 || cfg.tail_rows_set ||
@@ -1314,7 +1314,7 @@ static DelimitedHints delimited_hints(const Config& cfg, DelimKind dk) {
     if (dk == DelimKind::CSV || dk == DelimKind::TSV) h.col_types = cfg.col_types;
     h.vcf_sites_only = dk == DelimKind::VCF && vcf_sites_only_run(cfg);
     const char* ser = std::getenv("VV_CSV_SERIAL");
-    if (delimited_full_scan_run(cfg) && !(ser && *ser && *ser != '0'))
+    if (full_scan_run(cfg) && !(ser && *ser && *ser != '0'))
         h.parse_threads = effective_threads(cfg);
     return h;
 }

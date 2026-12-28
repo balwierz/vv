@@ -1869,6 +1869,7 @@ void MainWindow::openRecordsTable(JsonTab* jt, const QModelIndex& at) {
         e = open_json_records(std::make_shared<arrow::io::BufferReader>(buf), label.toStdString(), &src);
     } else {
         Config cfg;
+        cfg.json_types = true;
         e = open_source(jt->path.toStdString(), cfg, &src);
     }
     if (!e.empty()) {

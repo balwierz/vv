@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and `--filter` and `--parquet` failed on them. They are now plain
   values and lists. A record batch that would expand to more than 2^28 values
   or 1 GiB is refused.
+- NDJSON and JSON arrays: a key first seen after the first 16 MiB, or a value of
+  another type there (`1`, then `1.5`; a date, then text), stopped an export or a
+  report with an error. Both, and the viewers for files up to 1 GiB, now take
+  the columns from every record.
 
 ## [1.41.0] - 2026-12-26
 
