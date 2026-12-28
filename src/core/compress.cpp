@@ -236,9 +236,31 @@ private:
     size_t pos_out_ = 0;
 };
 
+// Text whose lines end in a lone CR (classic Mac OS, some instruments and
+// Excel's "CSV (Macintosh)") with LF instead, inside quotes too; a CR LF is
+// one line end.
+class CrStream : public DecodeStream {
+public:
+    explicit CrStream(std::shared_ptr<arrow::io::InputStream> src) : DecodeStream(std::move(src)) {}
+protected:
+    arrow::Status step(uint8_t* dst, size_t room, size_t* produced) override {
+        size_t n = 0;
+        while (n < room && in_pos_ < in_len_) {
+            const uint8_t b = in_[in_pos_++];
+            if (b != '\n' || !after_cr_) dst[n++] = b == '\r' ? '\n' : b;
+            after_cr_ = b == '\r';
+        }
+        if (in_pos_ == in_len_ && src_eof_) eof_ = true;
+        *produced = n;
+        return arrow::Status::OK();
+    }
+private:
+    bool after_cr_ = false;
+};
+
 }  // namespace
 
-std::string decode_utf16(std::shared_ptr<arrow::io::InputStream>* in) {
+std::string decode_text(std::shared_ptr<arrow::io::InputStream>* in) {
     std::string mark;
     while (mark.size() < 4) {              // UTF-32 starts with UTF-16's mark
         auto b = (*in)->Read(4 - (int64_t)mark.size());
@@ -254,6 +276,19 @@ std::string decode_utf16(std::shared_ptr<arrow::io::InputStream>* in) {
     } else {
         *in = std::make_shared<PrependInputStream>(std::move(mark), *in);
     }
+    // CR line ends: a CR and no LF as far as the first LF, the end of the
+    // text or 1 MiB, whichever comes first.
+    std::string head;
+    while (head.size() < (1u << 20)) {
+        auto b = (*in)->Read(8192);
+        if (!b.ok()) return b.status().ToString();
+        if ((*b)->size() == 0) break;
+        head += (*b)->ToString();
+        if (std::memchr((*b)->data(), '\n', (size_t)(*b)->size())) break;
+    }
+    const bool cr = head.find('\n') == head.npos && head.find('\r') != head.npos;
+    *in = std::make_shared<PrependInputStream>(std::move(head), *in);
+    if (cr) *in = std::make_shared<CrStream>(*in);
     return "";
 }
 

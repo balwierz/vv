@@ -378,7 +378,8 @@ $ echo $?
 
 stdout stays empty — a partial dump of control bytes can leave a terminal
 unusable. The same rule applies to `cat foo.bin | vv -`. A UTF-16 CSV / TSV
-with a byte-order mark is read as a table; other UTF-16/32 text gets its own
+with a byte-order mark is read as a table, and so is one whose lines end in a
+lone CR (old Mac exports); other UTF-16/32 text gets its own
 message naming `iconv` rather than the generic one, because a NUL-heavy
 Windows export is not what "binary file" means to the person who exported it.
 

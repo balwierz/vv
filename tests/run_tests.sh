@@ -8334,5 +8334,20 @@ assert_contains "json_late_keys_stdin" "$(VV_CSV_BLOCK_MB=1 "$VV" --count - < "$
 { cat "$TMP/late.ndjson"; echo '{"id": "x"}'; } > "$TMP/late_mixed.ndjson"
 assert_exit_code "json_late_conflict_exits_1" 1 env VV_CSV_BLOCK_MB=1 "$VV" --count "$TMP/late_mixed.ndjson"
 
+# Text whose lines end in a lone CR (old Mac exports) was one line.
+printf 'a,b,c\r1,2,"x\ry"\r3,4,z\r' > "$TMP/cr.csv"
+assert_eq_file_inline "cr_only_csv" "$("$VV" --ndjson "$TMP/cr.csv" | tr '\n' '|')" \
+    '{"a": 1, "b": 2, "c": "x\ny"}|{"a": 3, "b": 4, "c": "z"}|'
+printf 'a\tb\r1\t2\r3\t4' > "$TMP/cr.tsv"
+assert_eq_file_inline "cr_only_tsv" "$(tsv_line "$TMP/cr.tsv")" "1 2|3 4|"
+assert_eq_file_inline "cr_only_stdin" "$("$VV" --tsv --no-header - < "$TMP/cr.tsv" | tr '\t\n' ' |')" "1 2|3 4|"
+gzip -c "$TMP/cr.csv" > "$TMP/cr_gz.csv.gz"
+assert_eq_file_inline "cr_only_gz" "$("$VV" --count "$TMP/cr_gz.csv.gz")" "2"
+printf 'chr1\t1\t5\tx\rchr1\t7\t9\ty\r' > "$TMP/cr.bed"
+assert_eq_file_inline "cr_only_bed" "$(tsv_line "$TMP/cr.bed")" "chr1 1 5 x|chr1 7 9 y|"
+# CR LF, and a CR inside the lines of an LF file, stay as they were.
+printf 'a\tb\r\n1\t2\r\n' > "$TMP/crlf.tsv"
+assert_eq_file_inline "crlf_tsv_unchanged" "$(tsv_line "$TMP/crlf.tsv")" "1 2|"
+
 bg_collect
 summarize

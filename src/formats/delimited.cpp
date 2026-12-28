@@ -1609,7 +1609,7 @@ class DelimitedSource : public TabularSource {
             if (auto e = decode_stream(codec, raw, &input); !e.empty())
                 return "'" + path + "': " + e;
         }
-        if (auto e = decode_utf16(&input); !e.empty()) return "'" + path + "': " + e;
+        if (auto e = decode_text(&input); !e.empty()) return "'" + path + "': " + e;
         *raw_out   = raw;
         *input_out = std::make_shared<Utf8InputStream>(std::move(input), std::move(utf8));
         return "";

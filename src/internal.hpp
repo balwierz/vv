@@ -1347,8 +1347,9 @@ const char* codec_label(StreamCodec c);           // "gzip", "zstd", "bzip2", "x
 bool has_compression_suffix(const std::string& path);    // .gz .bgz .zst .zstd .xz .bz2
 std::string strip_compression_suffix(const std::string& path);
 // `in` decoded with codec `c` (None: `in` itself). "" or an error.
-// Text that starts with a UTF-16 byte-order mark is replaced by its UTF-8 form.
-std::string decode_utf16(std::shared_ptr<arrow::io::InputStream>* in);
+// Text that starts with a UTF-16 byte-order mark is replaced by its UTF-8 form,
+// and lone-CR line ends by LF.
+std::string decode_text(std::shared_ptr<arrow::io::InputStream>* in);
 std::string decode_stream(StreamCodec c, std::shared_ptr<arrow::io::InputStream> in,
                           std::shared_ptr<arrow::io::InputStream>* out);
 // Open `path` and decode it by its magic bytes; *codec gets the codec found.

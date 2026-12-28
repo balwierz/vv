@@ -1393,7 +1393,7 @@ bool looks_like_tab_table(const std::string& path) {
     auto rf = open_input_file(path);
     if (!rf.ok()) return false;
     std::shared_ptr<arrow::io::InputStream> in = *rf;
-    if (!decode_stream(sniff_file_codec(*rf), in, &in).empty() || !decode_utf16(&in).empty()) return false;
+    if (!decode_stream(sniff_file_codec(*rf), in, &in).empty() || !decode_text(&in).empty()) return false;
     std::string text(256 << 10, '\0');
     size_t n = 0;
     bool   end = false;
@@ -1612,7 +1612,7 @@ static std::string dispatch_by_kind(const std::string& path, const Config& cfg,
         if (auto e = decode_stream(comp, input, &input); !e.empty()) return e;
 
         if (!cfg.force_text)
-            if (auto e = decode_utf16(&input); !e.empty()) return e;
+            if (auto e = decode_text(&input); !e.empty()) return e;
 
         // Binary refusal, at the second entry point. Piped binary used to
         // reach Arrow's CSV reader, which echoed the raw bytes back inside a
