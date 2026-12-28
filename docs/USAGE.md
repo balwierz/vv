@@ -1072,7 +1072,10 @@ MaxEndSoFar  int32   zstd        284 B         230 B  0.809x      0
 
 Reads no data — just the Parquet footer. Use it on inherited
 multi-GB files to find out how they were written. The file's key-value
-metadata, if any, follows `Created by:` as in `--schema`.
+metadata, if any, follows `Created by:` as in `--schema`. A nested column (a
+struct, list or map) is stored as several Parquet columns: its sizes are their
+sum and its codecs all of theirs; its nulls are `?`, since the footer counts
+them per stored column.
 
 The text form ends with one row per row group — rows, first row,
 compressed and uncompressed size (the first 50 row groups). `--select`
@@ -1091,7 +1094,7 @@ Group  Rows  First row  Compressed  Uncompressed  Start min  Start max
 `row_groups`, `compressed_bytes`, `uncompressed_bytes`, `created_by`,
 `metadata`, and per column `name`, `type`, `codecs`, `compressed_bytes`,
 `uncompressed_bytes` and `nulls` (null where the writer stored no null
-count), and `row_group_stats`: per row group `index`, `rows`, `first_row`,
+count, and for a nested column), and `row_group_stats`: per row group `index`, `rows`, `first_row`,
 sizes and each column's `nulls` / `min` / `max`. On a file that is not Parquet it is an error; `--schema --json`
 gives that file's columns.
 

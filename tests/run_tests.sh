@@ -8281,5 +8281,16 @@ if "$VV" --schema "$DATA/tiny.orc" >/dev/null 2>&1 && [ -f "$DATA/tiny.times.orc
         "9999-12-31 01:02:03.456789|1500-01-01 06:00:00.000001|"
 fi
 
+# --stats: a nested Parquet column is all its leaves (the first one was
+# counted), so the columns add up to the file; its nulls are not a leaf's.
+if command -v python3 >/dev/null 2>&1; then
+    assert_eq_file_inline "stats_all_leaves" "$("$VV" --stats --json "$DATA/tiny.leaves.parquet" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+c = d["columns"]
+print(all(sum(x[k] for x in c) == d[k] for k in ("compressed_bytes", "uncompressed_bytes")), [x["nulls"] for x in c])' | tr -d '\r')" \
+        "True [0, None, None, None]"
+fi
+
 bg_collect
 summarize

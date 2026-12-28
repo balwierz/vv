@@ -3360,4 +3360,12 @@ def _times():
         print("warn: pyarrow.orc not available; skipping tiny.times.orc", file=sys.stderr)
 _times()
 
+# A Parquet file whose columns are stored in one, two and three leaves.
+pq.write_table(pa.table({
+    "i": pa.array([1, 2, 3]),
+    "s": pa.array([{"a": 1, "b": "x" * 40}, {"a": 2, "b": "y" * 30}, None]),
+    "l": pa.array([[1, 2], [], None]),
+    "m": pa.array([[{"p": 1.5, "q": "aa", "r": 1}], [], [{"p": 2.5, "q": "bbb", "r": 2}]])}),
+    HERE / "tiny.leaves.parquet")
+
 print("done; files in", HERE)

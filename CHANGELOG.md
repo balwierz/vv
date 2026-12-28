@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   1816) in Parquet INT96 and ORC columns. Such a column is now read in
   microseconds. INT96 columns are, unless their values have nanosecond digits
   or Arrow wrote them and all fit; in a directory of Parquet files, always.
+- `--stats` counted only the first stored column of a nested Parquet column, so
+  the sizes did not add up to the file's. They are now the sum; the nulls of a
+  nested column are shown as unknown rather than as those of one part.
 
 ## [1.41.0] - 2026-12-26
 

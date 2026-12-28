@@ -2373,13 +2373,15 @@ std::string print_stats_only(TabularSource& src, const Config& cfg) {
         std::set<parquet::Compression::type> codecs;
         bool has_nulls = false;
     };
-    // Map Arrow field index → first matching leaf column in Parquet
-    // (skip lookup for nested types: stats reflect the leaf, not the parent).
+    // The leaf columns that store each field: one, or all those of a struct,
+    // list or map. Statistics belong to a leaf, whose nulls are not those of
+    // the nested field above it: that has no null count or min / max here.
+    std::vector<std::vector<int>> leaves_of(n_cols);
     std::vector<int> leaf_for_field(n_cols, -1);
     for (int i = 0; i < n_cols; ++i) {
-        // Use manifest from ParquetSource.
-        auto leaves = pq->parquet_arrow_leaves_for(i);
-        if (!leaves.empty()) leaf_for_field[i] = leaves[0];
+        leaves_of[i] = pq->parquet_arrow_leaves_for(i);
+        if (leaves_of[i].size() == 1 && schema->field(i)->type()->num_fields() == 0)
+            leaf_for_field[i] = leaves_of[i][0];
     }
     // Decodes every column chunk's metadata the min / max / null lookups
     // below read again; a corrupt one throws ParquetException here.
@@ -2388,17 +2390,18 @@ std::string print_stats_only(TabularSource& src, const Config& cfg) {
         for (int g = 0; g < n_rg; ++g) {
             auto rg = meta->RowGroup(g);
             for (int i = 0; i < n_cols; ++i) {
-                int leaf = leaf_for_field[i];
-                if (leaf < 0 || leaf >= rg->num_columns()) continue;
-                auto cc = rg->ColumnChunk(leaf);
-                agg[i].comp += cc->total_compressed_size();
-                agg[i].raw  += cc->total_uncompressed_size();
-                agg[i].codecs.insert(cc->compression());
-                if (cc->is_stats_set()) {
-                    auto st = cc->statistics();
-                    if (st && st->HasNullCount()) {
-                        agg[i].nulls += st->null_count();
-                        agg[i].has_nulls = true;
+                for (int leaf : leaves_of[i]) {
+                    if (leaf < 0 || leaf >= rg->num_columns()) continue;
+                    auto cc = rg->ColumnChunk(leaf);
+                    agg[i].comp += cc->total_compressed_size();
+                    agg[i].raw  += cc->total_uncompressed_size();
+                    agg[i].codecs.insert(cc->compression());
+                    if (leaf == leaf_for_field[i] && cc->is_stats_set()) {
+                        auto st = cc->statistics();
+                        if (st && st->HasNullCount()) {
+                            agg[i].nulls += st->null_count();
+                            agg[i].has_nulls = true;
+                        }
                     }
                 }
             }
