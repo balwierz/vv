@@ -8352,15 +8352,17 @@ assert_contains "long_run_message" "$("$VV" --tsv "$DATA/tiny.longrun.arrow" 2>&
 
 # NDJSON: keys and types first seen after the reader's first block (here 1 MiB),
 # in the records, a gzipped file, an array and a pretty-printed one.
+# awk reads the \n of an argument itself: macOS's takes no line break in -v, and
+# no comparison in the arguments of printf without parentheses.
 late_json() {   # before-each, between, after-each record
     awk -v a="$1" -v s="$2" -v z="$3" 'BEGIN {
         p = sprintf("%200s", ""); gsub(/ /, "x", p)
-        for (i = 0; i < 8000; ++i) printf "%s{\"id\": %d, \"v\": 1, \"o\": {\"a\": 1}, \"d\": \"2024-01-01\", \"e\": null,%s\"pad\": \"%s\"}", i ? s : a, i, z, p
-        printf "%s{\"id\": 8000, \"v\": 1.5, \"o\": {\"b\": [2]}, \"d\": \"soon\", \"e\": 7, \"late\": {\"k\": true}}%s\n", s, a == "[" ? "]" : "" }'
+        for (i = 0; i < 8000; ++i) printf "%s{\"id\": %d, \"v\": 1, \"o\": {\"a\": 1}, \"d\": \"2024-01-01\", \"e\": null,%s\"pad\": \"%s\"}", (i ? s : a), i, z, p
+        printf "%s{\"id\": 8000, \"v\": 1.5, \"o\": {\"b\": [2]}, \"d\": \"soon\", \"e\": 7, \"late\": {\"k\": true}}%s\n", s, (a == "[" ? "]" : "") }'
 }
-late_json "" $'\n' " " > "$TMP/late.ndjson"
+late_json "" '\n' " " > "$TMP/late.ndjson"
 late_json "[" "," " " > "$TMP/late_array.json"
-late_json "" $'\n' $'\n' > "$TMP/late_pretty.ndjson"
+late_json "" '\n' '\n' > "$TMP/late_pretty.ndjson"
 gzip -c "$TMP/late.ndjson" > "$TMP/late_gz.ndjson.gz"
 LATE='{"id": 8000, "v": 1.5, "o": {"a": null, "b": [2]}, "d": "soon", "e": 7, "pad": null, "late": {"k": true}}'
 for f in late.ndjson late_array.json late_pretty.ndjson late_gz.ndjson.gz; do
