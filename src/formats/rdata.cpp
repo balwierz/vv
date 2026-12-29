@@ -41,7 +41,12 @@ std::string fmt_double(double v) {
     if (is_na_real(v)) return "NA";
     if (std::isnan(v)) return "NaN";
     if (std::isinf(v)) return v > 0 ? "Inf" : "-Inf";
-    char b[32];
+    char b[40];
+#if defined(__cpp_lib_to_chars) || (defined(_GLIBCXX_RELEASE) && _GLIBCXX_RELEASE >= 11)
+    // the text of printf's %.15g
+    if (auto r = std::to_chars(b, b + sizeof b, v, std::chars_format::general, 15); r.ec == std::errc())
+        return std::string(b, r.ptr);
+#endif
     std::snprintf(b, sizeof b, "%.15g", v);
     return b;
 }
@@ -198,28 +203,77 @@ std::string cell_text(const Value* v, int64_t k) {
     }
 }
 
+arrow::Result<std::shared_ptr<arrow::Array>> to_array(const Value* v, int64_t first, int64_t n);
+
+// The elements of an atomic vector, comma-separated; past max_chars the rest
+// is an ellipsis.
+constexpr size_t kAllChars = SIZE_MAX;
+std::string elements_text(const Value* v, size_t max_chars) {
+    const Value* lv = v->attr("levels");
+    const int64_t n = v->length();
+    // Numbers that stand for something else read as they do in a column.
+    std::shared_ptr<arrow::Array> as_column;
+    if ((v->type == rser::REALSXP || v->type == rser::INTSXP) &&
+        (v->inherits("Date") || v->inherits("POSIXct") || v->inherits("integer64")))
+        if (auto r = to_array(v, 0, max_chars == kAllChars ? n : std::min<int64_t>(n, (int64_t)max_chars)); r.ok())
+            as_column = *r;
+    std::string s;
+    for (int64_t k = 0; k < n; ++k) {
+        std::string t;
+        if (as_column && k < as_column->length()) {
+            t = as_column->IsNull(k) ? "NA" : cell_to_string(*as_column, k);
+        } else if (lv && v->type == rser::INTSXP && lv->type == rser::STRSXP) {
+            const int32_t c = v->ints[(size_t)k];
+            t = c >= 1 && c <= (int32_t)lv->strs.size() && lv->strs[(size_t)c - 1] ? *lv->strs[(size_t)c - 1] : "NA";
+        } else {
+            t = cell_text(v, k);
+        }
+        if (k > 0) s += ", ";
+        if (max_chars != kAllChars && s.size() + t.size() > max_chars) {
+            if (k == 0) {                                  // the start of a long first element
+                size_t cut = max_chars;
+                while (cut > 0 && ((unsigned char)t[cut] & 0xC0) == 0x80) --cut;
+                s.assign(t, 0, cut);
+            }
+            s += "\xe2\x80\xa6";
+            break;
+        }
+        s += t;
+    }
+    return s;
+}
+
 // A short display of a value's first elements.
 std::string preview(const Value* v, size_t max_chars = 80) {
     if (is_version(v)) return version_text(v);
     if (v->type == rser::SYMSXP) return v->text;
     if (v->type == rser::ENVSXP && !v->text.empty()) return "<" + v->text + ">";
     if (!v->is_atomic()) return "";
-    const Value* lv = v->attr("levels");
-    std::string s;
-    const int64_t n = v->length();
-    for (int64_t k = 0; k < n; ++k) {
-        std::string t;
-        if (lv && v->type == rser::INTSXP && lv->type == rser::STRSXP) {
-            const int32_t c = v->ints[(size_t)k];
-            t = c >= 1 && c <= (int32_t)lv->strs.size() && lv->strs[(size_t)c - 1] ? *lv->strs[(size_t)c - 1] : "NA";
-        } else {
-            t = cell_text(v, k);
-        }
-        if (!s.empty()) s += ", ";
-        if (s.size() + t.size() > max_chars) { s += "\xe2\x80\xa6"; break; }
-        s += t;
+    return elements_text(v, max_chars);
+}
+
+// A cell of a list column, whole: the elements of a vector (`1, 2, 3`), a list
+// inside it as vv writes nested values elsewhere (`[1, x]`, `{a: 1, b: [2, 3]}`;
+// a data frame is a list of its columns), the class of anything else.
+std::string list_cell(const Value* v, int depth = 0) {
+    if (is_version(v)) return version_text(v);
+    if (v->type == rser::NILSXP) return "NULL";
+    if (v->type == rser::SYMSXP) return v->text;
+    if (v->is_atomic()) {
+        std::string s = elements_text(v, kAllChars);
+        return depth == 0 || v->length() == 1 ? s : "[" + s + "]";
     }
-    return s;
+    if (v->type != rser::VECSXP || depth > kMaxWalkDepth)
+        return "<" + (v->type == rser::ENVSXP && !v->text.empty() ? v->text : class_label(v)) + ">";
+    const std::vector<std::string> names = str_vec(v->attr("names"));
+    const bool named = !names.empty() && names.size() == v->items.size();
+    std::string s = named ? "{" : "[";
+    for (size_t k = 0; k < v->items.size(); ++k) {
+        if (k) s += ", ";
+        if (named && !names[k].empty()) s += names[k] + ": ";
+        s += list_cell(v->items[k], depth + 1);
+    }
+    return s + (named ? "}" : "]");
 }
 
 arrow::Result<std::shared_ptr<arrow::Array>> strings_array(const std::vector<std::string>& v, size_t n) {
@@ -330,13 +384,17 @@ arrow::Result<std::shared_ptr<arrow::Array>> to_array(const Value* v, int64_t fi
             ARROW_RETURN_NOT_OK(b.Finish(&out));
             return out;
         }
-        case rser::VECSXP: {                               // a list column: each element shown as text
-            arrow::StringBuilder b;
-            for (int64_t k = first; k < first + n; ++k) {
-                const Value* e = v->items[(size_t)k];
-                ARROW_RETURN_NOT_OK(e->type == rser::NILSXP ? b.AppendNull() : b.Append(preview(e, 200)));
-            }
-            ARROW_RETURN_NOT_OK(b.Finish(&out));
+        case rser::VECSXP: {                               // a list column: each element as text
+            auto fill = [&](auto&& b) {
+                for (int64_t k = first; k < first + n; ++k) {
+                    const Value* e = v->items[(size_t)k];
+                    ARROW_RETURN_NOT_OK(e->type == rser::NILSXP ? b.AppendNull() : b.Append(list_cell(e)));
+                }
+                return b.Finish(&out);
+            };
+            arrow::Status st = fill(arrow::StringBuilder());
+            if (st.IsCapacityError()) st = fill(arrow::LargeStringBuilder());   // more than 2 GB of text
+            ARROW_RETURN_NOT_OK(st);
             return out;
         }
         default: return arrow::Status::NotImplemented("R ", type_name(v), " column");

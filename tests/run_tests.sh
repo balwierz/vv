@@ -1836,6 +1836,13 @@ assert_eq_file_inline "rds_matrix_columns" "$("$VV" --tab '$frame' --tsv "$CL" |
     "g,z.p,z.q,s,m.1,m.2,n.b,n.c;a,1,4,-1,1.5,4,7,x;b,2,5,0,2,5,8,y;c,3,6,1,3,6,9,z;"
 assert_eq_file_inline "rds_table_labels" "$("$VV" --tab '$counts' --tsv "$CL" | tr '\t\n' ',;')" "index,value;x,2;y,1;"
 assert_eq_file_inline "rds_tapply_labels" "$("$VV" --tab '$means' --tsv "$CL" | tr '\t\n' ',;')" "index,value;u,2;v,2;"
+# A list column shows every cell whole, whatever its length and kind.
+LC="$DATA/tiny.listcol.rds"
+assert_eq_file_inline "rds_list_cell_long" "$("$VV" --select cell --tsv --no-header "$LC" | head -1)" \
+    "$(seq 300 | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
+assert_eq_file_inline "rds_list_cell_long_string" "$("$VV" --select cell --tsv --no-header "$LC" | sed -n 2p | wc -c | tr -d ' ')" "501"
+assert_eq_file_inline "rds_list_cells" "$("$VV" --select cell --tsv --no-header "$LC" | tail -n +3)" \
+    "$(printf '2024-02-29, NA\n5\n\nx, y, NA\n[1, x, {a: 1, b: [2, 3], c: NULL}]\n{k: [1, 2], f: [u, v]}\n<function>')"
 NE="$DATA/tiny.nested.rds"
 assert_eq_file_inline "rds_nested_tabs" "$("$VV" --list-tabs "$NE" | tr '\n' ' ')" \
     'structure $df $inner$m $inner$when $env$counts $ranges $big $z $bytes $seq $chars '

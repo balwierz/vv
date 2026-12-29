@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the columns from every record.
 - CSV, TSV and BED files whose lines end in a lone CR (old Mac exports) were
   read as a single line.
+- A cell of an R list column was cut at 200 characters, in exports too, and a
+  longer string in one was dropped whole. It is now complete. Dates, times and
+  64-bit integers in such a cell were shown as raw numbers, and a list or data
+  frame as nothing: they now read `2024-02-29` and `{a: 1, b: [2, 3]}`.
 - NumPy arrays in big-endian byte order were refused, and so were structured
   (record) arrays, which now have a column per field.
 

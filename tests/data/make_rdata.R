@@ -86,6 +86,15 @@ dsp <- pack(forceSymmetric(as(full, "unpackedMatrix"), "U"))
 dtp <- pack(triu(as(full, "unpackedMatrix")))
 save(dsC_U, dsC_L, dsR, dsT, dtC, dtT, dsy, dsp, dtp, file = "tiny.triangles.RData")
 
+# List columns: vectors longer than any preview, one long string, dates, 64-bit
+# integers, nested lists, a data frame, a function.
+lc <- data.frame(id = 1:9)
+lc$cell <- list(1:300, strrep("\u03b3", 250), as.Date(c("2024-02-29", NA)),
+                structure(c(4.9406564584124654e-324 * 5), class = "integer64"), NULL, c(a = "x, y", b = NA),
+                list(1, "x", list(a = 1, b = 2:3, c = NULL)), data.frame(k = 1:2, f = factor(c("u", "v"))), function(x) x)
+attr(lc$cell[[9]], "srcref") <- NULL
+saveRDS(lc, "tiny.listcol.rds", version = 2)
+
 # Matrix and data-frame columns, and one-dimensional tables.
 fr <- data.frame(g = c("a", "b", "c"))
 fr$z <- cbind(p = 1:3, q = 4:6)

@@ -276,7 +276,8 @@ cell, with a leading \fBcell\fR column.
 .IP \(bu 2
 \fB.rds\fR, \fB.RData\fR, \fB.rda\fR \(en R data: data frames, vectors and
 matrices as tables (factors as categorical columns, Date / POSIXct as date /
-timestamp, character row names as an \fBindex\fR column). A list, an S4
+timestamp, character row names as an \fBindex\fR column; a list column as text,
+\fB1, 2, 3\fR). A list, an S4
 object (Seurat, SingleCellExperiment) or an environment opens as a structure
 tab plus a tab per table-like part, named by its R path
 (\fB@meta.data\fR, \fB@assays$RNA@layers$counts\fR); Matrix-package sparse
