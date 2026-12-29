@@ -61,6 +61,9 @@ Valid input that is read in part, or shown in a form that is not useful:
   (`src/formats/rdata.cpp`).
 - Zarr v2 arrays with filters (Delta, …) are refused, and the message does
   not name the filter.
+- ORC files with timestamp columns are an error on a system without an IANA
+  time zone database (Windows): the ORC library opens
+  `/usr/share/zoneinfo/GMT` or `$TZDIR/GMT`.
 - DuckDB tables are paged with LIMIT / OFFSET and no ORDER BY: the order is
   the insertion order by DuckDB's default setting, not by the query.
 

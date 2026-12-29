@@ -3354,10 +3354,13 @@ def _times():
     pq.write_table(ns, HERE / "tiny.int96ns.parquet", use_deprecated_int96_timestamps=True)
     try:
         import pyarrow.orc as paorc
-        paorc.write_table(t, HERE / "tiny.times.orc")
-        paorc.write_table(ns, HERE / "tiny.timesns.orc")
-    except ImportError:
-        print("warn: pyarrow.orc not available; skipping tiny.times.orc", file=sys.stderr)
+        for table, name in ((t, "tiny.times.orc"), (ns, "tiny.timesns.orc")):
+            buf = pa.BufferOutputStream()        # a failed write leaves the committed file
+            paorc.write_table(table, buf)
+            (HERE / name).write_bytes(buf.getvalue().to_pybytes())
+    except (ImportError, pa.ArrowException) as e:
+        # Windows: the ORC library finds no time zone database.
+        print("warn: skipping tiny.times.orc:", e, file=sys.stderr)
 _times()
 
 # A Parquet file whose columns are stored in one, two and three leaves.
