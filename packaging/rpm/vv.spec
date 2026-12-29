@@ -14,7 +14,7 @@
 %global debug_package %{nil}
 
 Name:           vv
-Version:        1.41.0
+Version:        1.41.1
 Release:        1%{?dist}
 Summary:        Universal data/genomic file viewer (Parquet, Arrow, HDF5, BAM, VCF, BED, …)
 License:        MIT
@@ -105,6 +105,11 @@ metadata for the supported formats.
 %{_datadir}/thumbnailers/vv.thumbnailer
 
 %changelog
+* Tue Dec 29 2026 Piotr Balwierz <piotr.balwierz@genomika.ai> - 1.41.1-1
+- Update to 1.41.1: fixes for timestamps outside 1677 to 2262, --stats of
+  nested columns, late NDJSON keys, CR-only text, R list columns, Zarr v2
+  filters and NumPy structured arrays; faster first rows of wide VCF files.
+
 * Sat Dec 26 2026 Piotr Balwierz <piotr.balwierz@genomika.ai> - 1.41.0-1
 - Update to 1.41.0: parentheses, not and column comparisons in --filter,
   numeric INFO lists, PLINK, FCS, chain, PSL, interval list and Picard metrics

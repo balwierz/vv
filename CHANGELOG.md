@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.41.1] - 2026-12-29
+
 ### Fixed
 - The viewers took 6 s to show the first rows of a VCF with thousands of
   samples (1000 Genomes chr22: now 0.2 s). To number the file's lines for
