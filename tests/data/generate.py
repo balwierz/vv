@@ -3358,6 +3358,14 @@ def _times():
             buf = pa.BufferOutputStream()        # a failed write leaves the committed file
             paorc.write_table(table, buf)
             (HERE / name).write_bytes(buf.getvalue().to_pybytes())
+        # The same kind of file from a writer in another time zone (Arrow's
+        # writes GMT): winter and summer, before 2038 and long after.
+        buf = pa.BufferOutputStream()
+        zoned = [D(2020, 1, 15, 12), D(2020, 7, 15, 12), D(9999, 1, 15, 12), D(9999, 7, 15, 12), None]
+        paorc.write_table(pa.table({"t": pa.array(zoned, us)}), buf)
+        raw = buf.getvalue().to_pybytes()
+        assert raw.count(b"\x1a\x03GMT") == 1
+        (HERE / "tiny.timeszone.orc").write_bytes(raw.replace(b"\x1a\x03GMT", b"\x1a\x03CET"))
     except (ImportError, pa.ArrowException) as e:
         # Windows: the ORC library finds no time zone database.
         print("warn: skipping tiny.times.orc:", e, file=sys.stderr)

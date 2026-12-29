@@ -8274,13 +8274,24 @@ mkdir -p "$TMP/ds96"
 cp "$DATA/tiny.int96ns.parquet" "$TMP/ds96/a.parquet"
 assert_eq_file_inline "int96_dataset" "$(tsv_line "$TMP/ds96")" \
     "1970-01-01 00:00:00.000000|2020-05-17 12:00:00.000000||1969-12-31 23:59:59.999999|"
-if "$VV" --count "$DATA/tiny.times.orc" --filter 't > "9000-01-01"' 2>&1 | grep -q "Time zone file"; then
-    echo "  skip  orc_far_times (the ORC library finds no time zone database)"
-elif "$VV" --schema "$DATA/tiny.orc" >/dev/null 2>&1; then
+if "$VV" --schema "$DATA/tiny.orc" >/dev/null 2>&1; then
     assert_eq_file_inline "orc_far_times" "$(tsv_line "$DATA/tiny.times.orc")" "$FAR"
     assert_eq_file_inline "orc_nanoseconds_kept" "$(tsv_line "$DATA/tiny.timesns.orc")" "$NANOS"
     assert_eq_file_inline "orc_far_times_select" "$(tsv_line --select t -n 2 "$DATA/tiny.times.orc")" \
         "9999-12-31 01:02:03.456789|1500-01-01 06:00:00.000001|"
+    # Written in UTC: no time zone database is needed (Windows has none).
+    assert_eq_file_inline "orc_times_without_zones" \
+        "$(export TZDIR=/nonexistent; tsv_line "$DATA/tiny.times.orc")" "$FAR"
+    # Written elsewhere (CET): the wall clock there, summer time included. The
+    # seconds count from 2015-01-01 there, so 12:00 as written is 13:00 in July.
+    ZONED=$(tsv_line "$DATA/tiny.timeszone.orc")
+    case "$ZONED" in
+        *"TZDIR names the time zone database"*) echo "  skip  orc_times_in_a_zone (no time zone database)" ;;
+        *) assert_eq_file_inline "orc_times_in_a_zone" "$ZONED" \
+               "2020-01-15 12:00:00.000000|2020-07-15 13:00:00.000000|9999-01-15 12:00:00.000000|9999-07-15 13:00:00.000000||" ;;
+    esac
+    assert_contains "orc_missing_zone_message" "$(TZDIR=/nonexistent "$VV" --tsv "$DATA/tiny.timeszone.orc" 2>&1)" \
+        "was written in the time zone CET"
 fi
 
 # --stats: a nested Parquet column is all its leaves (the first one was
