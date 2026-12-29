@@ -42,6 +42,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   longer string in one was dropped whole. It is now complete. Dates, times and
   64-bit integers in such a cell were shown as raw numbers, and a list or data
   frame as nothing: they now read `2024-02-29` and `{a: 1, b: [2, 3]}`.
+- Zarr v2 arrays with filters were refused. delta, fixedscaleoffset, quantize,
+  astype, bitround, packbits, shuffle, categorize, the checksums (crc32, crc32c,
+  adler32, fletcher32) and a compressor used as a filter are now undone; an
+  array with another one keeps its type in the hierarchy, and the error names it.
 - NumPy arrays in big-endian byte order were refused, and so were structured
   (record) arrays, which now have a column per field.
 

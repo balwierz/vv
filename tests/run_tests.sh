@@ -1553,6 +1553,28 @@ if [ -f "$DATA/codecs.zarr.zip" ]; then
     sed -i.bak 's/"id": *"zstd"/"id": "fancy"/' "$ZD/i4_zstd_F/.zarray"
     assert_contains "zarr_unknown_codec" "$("$VV" --tab /i4_zstd_F --tsv "$ZD" 2>&1)" "unsupported compressor 'fancy'"
 fi
+if [ -f "$DATA/filters.zarr.zip" ]; then
+    # One array per v2 filter (values checked against numcodecs when the golden
+    # was made); the last one's is not known, and its name is in the error.
+    {
+        "$VV" --tsv "$DATA/filters.zarr.zip"
+        "$VV" --list-tabs "$DATA/filters.zarr.zip" | tail -n +2 | while IFS= read -r t; do
+            echo "## $t"; "$VV" --tab "$t" --tsv "$DATA/filters.zarr.zip" 2>/dev/null
+        done
+    } > "$TMP/zarr_filters.out"
+    if [ -f "$GOLDEN/zarr_filters.expected" ]; then
+        assert_eq_file "zarr_filters" "$TMP/zarr_filters.out" "$GOLDEN/zarr_filters.expected"
+    else
+        missing_golden "zarr_filters" "$TMP/zarr_filters.out"
+    fi
+    assert_exit_code "zarr_unknown_filter_exit" 1 "$VV" --tab /unknown_base64 --tsv "$DATA/filters.zarr.zip"
+    assert_contains "zarr_unknown_filter" "$("$VV" --tab /unknown_base64 --tsv "$DATA/filters.zarr.zip" 2>&1)" \
+        "'/unknown_base64': chunk unknown_base64/0: unsupported filter 'base64'"
+    # The crc32 filter guards each chunk.
+    ZF="$TMP/filters.zarr"; rm -rf "$ZF"; mkdir -p "$ZF"; python3 -m zipfile -e "$DATA/filters.zarr.zip" "$ZF"
+    printf '\001' | dd of="$ZF/crc32/0" bs=1 seek=9 conv=notrunc 2>/dev/null
+    assert_contains "zarr_filter_checksum" "$("$VV" --tab /crc32 --tsv "$ZF" 2>&1)" "crc32: checksum mismatch"
+fi
 if [ -f "$DATA/codecs.v3.zarr.zip" ]; then
     {
         "$VV" --tsv "$DATA/codecs.v3.zarr.zip"

@@ -57,8 +57,6 @@ Deferred until a file needs them (owner's decision, 2026-10-07).
 
 Valid input that is read in part, or shown in a form that is not useful:
 
-- Zarr v2 arrays with filters (Delta, …) are refused, and the message does
-  not name the filter.
 - DuckDB tables are paged with LIMIT / OFFSET and no ORDER BY: the order is
   the insertion order by DuckDB's default setting, not by the query.
 

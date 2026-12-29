@@ -10,7 +10,8 @@
 //
 // Zarr v2: `.zgroup` / `.zarray` / `.zattrs` per node; chunk keys "i.j" (or
 // "i/j" with dimension_separator "/"); a compressor (blosc, zstd, gzip, zlib,
-// lz4, bz2) and filters (vlen-utf8 for text). A group may carry only
+// lz4, bz2) and filters: the numcodecs ones that change numbers or bytes
+// (Filter below), vlen-utf8 and categorize for text. A group may carry only
 // `.zattrs` (anndata writes its sparse-matrix groups that way).
 //
 // Zarr v3: one `zarr.json` per node (node_type, attributes, data_type,
@@ -25,6 +26,7 @@
 #include "store.hpp"
 
 #include <array>
+#include <bit>
 #include <functional>
 #include <list>
 #include <mutex>
@@ -464,6 +466,23 @@ struct Codec {
     JVal conf;
 };
 
+// The element type a v2 filter names ("<i4").
+struct ElemType {
+    char kind = 0;               // i u f (0: none)
+    int  size = 0;
+    bool big = false;
+    bool operator==(const ElemType& o) const { return kind == o.kind && size == o.size && (big == o.big || size == 1); }
+};
+
+// A v2 filter (numcodecs), undone on a chunk's bytes after decompression.
+struct Filter {
+    enum Op { Bytes, Cast, Delta, Scale, Packbits, Shuffle } op = Bytes;
+    Codec codec;                 // Bytes: a compressor or a checksum used as a filter
+    ElemType stored, value;      // Cast, Delta, Scale: the element type on disk, and before the filter
+    double scale = 1, offset = 0;
+    size_t width = 4;            // Shuffle: bytes per element
+};
+
 struct ArrayMeta {
     std::vector<int64_t> shape, chunks;
     char kind = 0;               // i u f b U S O M m  (0: unsupported dtype)
@@ -477,6 +496,10 @@ struct ArrayMeta {
     // checksums), then the array-to-bytes step: vlen strings, or fixed-size
     // elements in `big_endian` order; `fortran` is the element order.
     std::vector<Codec> bytes_codecs;
+    std::vector<Filter> filters;       // v2: undone last to first, between the two steps
+    bool categorized = false;          // v2 categorize: the elements are 1-based places in `labels`
+    std::vector<std::string> labels;
+    ElemType label_type;
     bool vlen = false;
     std::string codecs_label;    // the storage summary's "filters"
     std::string unsupported;     // a codec the decoder lacks: why reads fail
@@ -667,13 +690,43 @@ uint32_t crc32c(const uint8_t* p, size_t n) {
     return c ^ 0xFFFFFFFFu;
 }
 
+// HDF5's Fletcher-32: big-endian 16-bit words, an odd last byte as a high one.
+uint32_t fletcher32(const uint8_t* p, size_t n) {
+    uint32_t a = 0, b = 0;
+    for (size_t i = 0; i < n;) {
+        for (size_t end = std::min(n, i + 720); i < end; i += 2) {
+            a += (uint32_t)p[i] << 8 | (i + 1 < n ? p[i + 1] : 0);
+            b += a;
+        }
+        a = (a & 0xFFFF) + (a >> 16);
+        b = (b & 0xFFFF) + (b >> 16);
+    }
+    a = (a & 0xFFFF) + (a >> 16);
+    b = (b & 0xFFFF) + (b >> 16);
+    return b << 16 | a;
+}
+
+bool is_checksum(const std::string& id) {
+    return id == "crc32c" || id == "crc32" || id == "adler32" || id == "fletcher32";
+}
+bool is_compressor(const std::string& id) {
+    return id == "blosc" || id == "zstd" || id == "gzip" || id == "zlib" || id == "lz4" || id == "bz2";
+}
+
 std::string decompress(const Codec& c, const std::string& in, size_t expect, std::string* out) {
-    if (c.id == "crc32c") {                      // v3: a little-endian CRC32C appended
-        if (in.size() < 4) return "crc32c: truncated data";
+    if (is_checksum(c.id)) {                     // a little-endian uint32 before or after the data
+        if (in.size() < 4) return c.id + ": truncated data";
+        const bool front = c.conf.str("location", c.id == "crc32" || c.id == "adler32" ? "start" : "end") == "start";
+        const size_t n = in.size() - 4, at = front ? 4 : 0;
+        const uint8_t* p = (const uint8_t*)in.data() + at;
         uint32_t want = 0;
-        std::memcpy(&want, in.data() + in.size() - 4, 4);
-        if (crc32c((const uint8_t*)in.data(), in.size() - 4) != want) return "crc32c: checksum mismatch";
-        out->assign(in, 0, in.size() - 4);
+        std::memcpy(&want, in.data() + (front ? 0 : n), 4);
+        const uint32_t have = c.id == "crc32c"  ? crc32c(p, n)
+                            : c.id == "crc32"   ? (uint32_t)crc32_z(crc32_z(0, nullptr, 0), p, n)
+                            : c.id == "adler32" ? (uint32_t)adler32_z(adler32_z(0, nullptr, 0), p, n)
+                                                : fletcher32(p, n);
+        if (have != want) return c.id + ": checksum mismatch";
+        out->assign(in, at, n);
         return "";
     }
     if (c.id == "gzip" || c.id == "zlib") return inflate_zlib(in, expect, out);
@@ -726,6 +779,182 @@ std::string decompress(const Codec& c, const std::string& in, size_t expect, std
 #endif
     }
     return "unsupported compressor '" + c.id + "'";
+}
+
+// ── Filters (v2) ────────────────────────────────────────────────────────────
+
+template <typename T>
+T load_as(const char* p, bool swap) {
+    T v;
+    char b[sizeof(T)];
+    std::memcpy(b, p, sizeof(T));
+    if (swap) std::reverse(b, b + sizeof(T));
+    std::memcpy(&v, b, sizeof(T));
+    return v;
+}
+template <typename T>
+void store_as(char* p, T v, bool swap) {
+    std::memcpy(p, &v, sizeof(T));
+    if (swap) std::reverse(p, p + sizeof(T));
+}
+// A number as another type; one that does not fit an integer type is 0 (what
+// NumPy makes of it depends on the machine).
+template <typename To, typename From>
+To convert(From v) {
+    if constexpr (std::is_floating_point_v<From> && std::is_integral_v<To>) {
+        const double d = std::trunc((double)v);
+        const double lo = std::is_signed_v<To> ? -std::ldexp(1.0, (int)sizeof(To) * 8 - 1) : 0;
+        const double hi = std::ldexp(1.0, (int)sizeof(To) * 8 - (std::is_signed_v<To> ? 1 : 0));
+        return d >= lo && d < hi ? (To)d : To(0);
+    } else {
+        return (To)v;
+    }
+}
+// f(T{}) for the C++ type of `t`; false for one that has none (float16).
+template <typename F>
+bool with_type(const ElemType& t, F&& f) {
+    switch (t.kind) {
+        case 'i':
+            switch (t.size) { case 1: f(int8_t{}); return true; case 2: f(int16_t{}); return true;
+                              case 4: f(int32_t{}); return true; case 8: f(int64_t{}); return true; }
+            return false;
+        case 'u':
+            switch (t.size) { case 1: f(uint8_t{}); return true; case 2: f(uint16_t{}); return true;
+                              case 4: f(uint32_t{}); return true; case 8: f(uint64_t{}); return true; }
+            return false;
+        case 'f':
+            if (t.size == 4) { f(float{}); return true; }
+            if (t.size == 8) { f(double{}); return true; }
+            return false;
+    }
+    return false;
+}
+
+std::string undo_filter(const Filter& f, std::string& data) {
+    std::string out;
+    switch (f.op) {
+        case Filter::Bytes:
+            if (auto e = decompress(f.codec, data, 0, &out); !e.empty()) return e;
+            break;
+        case Filter::Packbits: {                 // the count of unused bits, then the bits, highest first
+            if (data.empty()) return "packbits: truncated data";
+            const size_t pad = (uint8_t)data[0], bits = (data.size() - 1) * 8;
+            if (pad > 7 || pad > bits) return "packbits: corrupt data";
+            if (bits > kMaxDecoded) return "decoded chunk too large";
+            out.resize(bits - pad);
+            for (size_t i = 0; i < out.size(); ++i) out[i] = ((uint8_t)data[1 + i / 8] >> (7 - i % 8)) & 1;
+            break;
+        }
+        case Filter::Shuffle: {                  // every element's first byte, then every second one, ...
+            if (f.width <= 1) return "";
+            if (data.size() % f.width) return "shuffle: not a whole number of elements";
+            const size_t n = data.size() / f.width;
+            out.resize(data.size());
+            for (size_t b = 0; b < f.width; ++b)
+                for (size_t i = 0; i < n; ++i) out[i * f.width + b] = data[b * n + i];
+            break;
+        }
+        case Filter::Cast: case Filter::Delta: case Filter::Scale: {
+            const size_t from = (size_t)f.stored.size, to = (size_t)f.value.size;
+            if (data.size() % from) return "a filter's data is not a whole number of elements";
+            const size_t n = data.size() / from;
+            if (n > kMaxDecoded / to) return "decoded chunk too large";
+            out.resize(n * to);
+            const bool little = std::endian::native == std::endian::little;
+            const bool sin = f.stored.big == little, sout = f.value.big == little;
+            with_type(f.stored, [&](auto s) {
+                with_type(f.value, [&](auto v) {
+                    using S = decltype(s);
+                    using V = decltype(v);
+                    // Sums wrap around, as NumPy's do; those of floats are in the element type.
+                    using Sum = std::conditional_t<std::is_integral_v<V>, uint64_t, V>;
+                    // A quotient is a float32 only for float32 values.
+                    using Q = std::conditional_t<std::is_same_v<S, float>, float, double>;
+                    Sum sum = 0;
+                    for (size_t i = 0; i < n; ++i) {
+                        const S x = load_as<S>(data.data() + i * from, sin);
+                        V y;
+                        if (f.op == Filter::Delta) y = (V)(sum += (Sum)convert<V>(x));
+                        else if (f.op == Filter::Scale) y = convert<V>((Q)((Q)((Q)x / (Q)f.scale) + (Q)f.offset));
+                        else y = convert<V>(x);
+                        store_as(out.data() + i * to, y, sout);
+                    }
+                });
+            });
+            break;
+        }
+    }
+    data = std::move(out);
+    return "";
+}
+
+// The filters of a .zarray: `m` gets how to undo them, or in `unsupported`
+// the one that is not read.
+void parse_filters(const JVal& list, ArrayMeta* m, std::vector<std::string>* labels) {
+    auto refuse = [&](const std::string& why) { if (m->unsupported.empty()) m->unsupported = why; };
+    auto type_of = [](const JVal& f, const char* key) {
+        ElemType t;
+        ArrayMeta tmp;
+        if (!parse_v2_dtype(f.str(key), &tmp)) return t;
+        t.kind = tmp.kind == 'M' || tmp.kind == 'm' ? 'i' : tmp.kind == 'b' ? 'u' : tmp.kind;
+        t.size = tmp.itemsize;
+        t.big = tmp.big_endian;
+        if (t.kind != 'i' && t.kind != 'u' && t.kind != 'f') t = ElemType{};
+        return t;
+    };
+    auto number = [](const JVal& f, const char* key, double dflt) {
+        const JVal* v = f.get(key);
+        return v && v->t == JVal::Num ? v->num : dflt;
+    };
+    for (size_t k = 0; k < list.a.size(); ++k) {
+        const JVal& f = list.a[k];
+        const std::string id = f.str("id");
+        Filter x;
+        labels->push_back(id);
+        if (id == "vlen-utf8" || id == "vlen-bytes") {
+            if (k == 0) m->vlen = true;
+            else refuse("filter '" + id + "' after another one");
+            continue;
+        }
+        if (id == "categorize") {
+            const JVal* l = f.get("labels");
+            m->label_type = type_of(f, f.get("astype") ? "astype" : "dtype");
+            if (k != 0 || !l || l->t != JVal::Arr || !strchr("OUS", m->kind) ||
+                !with_type(m->label_type, [](auto) {})) {
+                refuse("filter 'categorize' of a kind that is not read");
+                continue;
+            }
+            m->categorized = true;
+            for (const JVal& s : l->a) m->labels.push_back(s.t == JVal::Str ? s.s : std::string());
+            continue;
+        }
+        if (id == "bitround") continue;          // rounded when written; nothing to undo
+        if (id == "packbits") {
+            x.op = Filter::Packbits;
+        } else if (id == "shuffle") {
+            x.op = Filter::Shuffle;
+            x.width = (size_t)std::clamp(number(f, "elementsize", 4), 0.0, (double)(1 << 22));
+        } else if (id == "delta" || id == "fixedscaleoffset" || id == "quantize" || id == "astype") {
+            const bool cast = id == "astype";
+            x.op = id == "delta" ? Filter::Delta : id == "fixedscaleoffset" ? Filter::Scale : Filter::Cast;
+            x.value = type_of(f, cast ? "decode_dtype" : "dtype");
+            x.stored = cast ? type_of(f, "encode_dtype") : f.get("astype") ? type_of(f, "astype") : x.value;
+            x.scale = number(f, "scale", 1);
+            x.offset = number(f, "offset", 0);
+            if (x.op == Filter::Cast && x.value.kind && x.value == x.stored) continue;
+            if (!with_type(x.stored, [](auto) {}) || !with_type(x.value, [](auto) {})) {
+                refuse("filter '" + id + "' with a type that is not read (" + f.str(cast ? "encode_dtype" : "astype") +
+                       " to " + f.str(cast ? "decode_dtype" : "dtype") + ")");
+                continue;
+            }
+        } else if (is_checksum(id) || is_compressor(id)) {
+            x.codec = Codec{id, f};
+        } else {
+            refuse("unsupported filter '" + id + "'");
+            continue;
+        }
+        m->filters.push_back(std::move(x));
+    }
 }
 
 // numcodecs VLenUTF8: uint32 count, then per item uint32 length + bytes.
@@ -842,7 +1071,7 @@ double elem_f64(const ArrayMeta& m, const Chunk& c, int64_t i) {
 }
 std::string elem_str(const ArrayMeta& m, const Chunk& c, int64_t i) {
     if (c.missing) return fill_str(m);
-    if (m.kind == 'O') return (size_t)i < c.strs.size() ? valid_utf8(c.strs[(size_t)i]) : std::string();
+    if (m.kind == 'O' || m.categorized) return (size_t)i < c.strs.size() ? valid_utf8(c.strs[(size_t)i]) : std::string();
     const char* p = c.bytes.data() + (size_t)i * (size_t)m.itemsize;
     if (m.kind == 'S') return valid_utf8(std::string_view(p, strnlen(p, (size_t)m.itemsize)));
     // U: UTF-32 code points (native order after byteswap), NUL-padded
@@ -948,22 +1177,16 @@ class ZarrStore : public Store {
             m->sep = z->str("dimension_separator", ".");
             if (m->sep != "." && m->sep != "/") m->sep = ".";
             if (const JVal* f = z->get("fill_value")) m->fill = *f;
-            // filters (applied before the compressor when writing): only the
-            // vlen string encodings are read.
+            // filters (applied before the compressor when writing)
             std::vector<std::string> labels;
-            if (const JVal* fs = z->get("filters"); fs && fs->t == JVal::Arr)
-                for (const auto& f : fs->a) {
-                    const std::string id = f.str("id");
-                    if (id == "vlen-utf8" || id == "vlen-bytes") m->vlen = true;
-                    else err = "unsupported filter '" + id + "'";
-                    labels.push_back(id);
-                }
+            if (const JVal* fs = z->get("filters"); fs && fs->t == JVal::Arr) parse_filters(*fs, m.get(), &labels);
             if (const JVal* c = z->get("compressor"); c && c->t == JVal::Obj) {
                 m->bytes_codecs.push_back(Codec{c->str("id"), *c});
                 labels.push_back(codec_label(m->bytes_codecs.back()));
             }
             for (const auto& l : labels) m->codecs_label += (m->codecs_label.empty() ? "" : " + ") + l;
-            if (m->kind == 'O' && !m->vlen) err = "object array without a vlen-utf8 filter";
+            if (m->kind == 'O' && !m->vlen && !m->categorized && m->unsupported.empty())
+                err = "object array without a vlen-utf8 filter";
             if (err.empty()) err = finish_meta(m.get());
         }
         std::lock_guard<std::mutex> lk(mu_);
@@ -1133,11 +1356,27 @@ class ZarrStore : public Store {
         for (size_t k = m.bytes_codecs.size(); k-- > 0;) {
             std::string dec;
             // the decoded size is known only at the last (first applied) stage
-            const size_t want = (k == 0 && !m.vlen) ? expect : 0;
+            const size_t want = (k == 0 && !m.vlen && !m.categorized && m.filters.empty()) ? expect : 0;
             if (auto e = decompress(m.bytes_codecs[k], data, want, &dec); !e.empty()) return e;
             data = std::move(dec);
         }
+        for (size_t k = m.filters.size(); k-- > 0;)
+            if (auto e = undo_filter(m.filters[k], data); !e.empty()) return e;
         if (m.vlen) return decode_vlen(data, m.chunk_elems, &out->strs);
+        if (m.categorized) {
+            if (data.size() != (size_t)m.chunk_elems * (size_t)m.label_type.size) return "categorize: truncated data";
+            if ((size_t)m.chunk_elems > kMaxDecoded / sizeof(std::string)) return "decoded chunk too large";
+            out->strs.resize((size_t)m.chunk_elems);
+            with_type(m.label_type, [&](auto t) {
+                using T = decltype(t);
+                const bool swap = m.label_type.big == (std::endian::native == std::endian::little);
+                for (size_t i = 0; i < out->strs.size(); ++i) {
+                    const uint64_t k = convert<uint64_t>(load_as<T>(data.data() + i * sizeof(T), swap));
+                    if (k >= 1 && k <= m.labels.size()) out->strs[i] = m.labels[(size_t)k - 1];
+                }
+            });
+            return "";
+        }
         if (data.size() != expect)
             return "decoded " + std::to_string(data.size()) + " bytes, expected " + std::to_string(expect);
         if (m.big_endian && m.kind != 'S') byteswap(data, m.kind == 'U' ? 4 : m.itemsize);

@@ -261,7 +261,8 @@ written with `write_zarr` opens with the same tabs as its `.h5ad` / `.h5mu`
 modalities — and `--info` (*Details ▸ File*) shows the chunking and codecs.
 Any other store (OME-Zarr images, xarray datasets) opens as a hierarchy tab
 plus one tab per 1-D / 2-D array. Zarr v2 (compressors blosc, zstd, gzip,
-zlib, lz4, bz2; C and Fortran order) and v3 (`zarr.json`; codecs transpose,
+zlib, lz4, bz2; the numcodecs filters such as delta and fixedscaleoffset;
+C and Fortran order) and v3 (`zarr.json`; codecs transpose,
 bytes, vlen-utf8, blosc, gzip, zstd, crc32c; `c/` or v2-style chunk keys;
 sharded arrays, reading only the shard index and the inner chunks needed)
 are read, with vlen-utf8 and fixed-width strings; missing chunks read as the

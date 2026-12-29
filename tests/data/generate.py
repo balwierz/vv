@@ -2740,7 +2740,7 @@ else:
 # node by node; codecs.zarr.zip: one array per codec / layout (blosc lz4 /
 # zstd with shuffle / bitshuffle, zstd, gzip, zlib, lz4, bz2, none, Fortran
 # order, big-endian, float16, "/" chunk keys, missing chunks = fill,
-# <U / |S / vlen strings). *.v3.zarr.zip / codecs.v3.zarr.zip: the same as
+# <U / |S / vlen strings); filters.zarr.zip: one array per v2 filter. *.v3.zarr.zip / codecs.v3.zarr.zip: the same as
 # Zarr v3 (transpose, big-endian bytes, blosc, gzip, zstd, crc32c, "v2" chunk
 # keys, fixed and vlen strings, a NaN fill). sharded.zarr.zip: v3 sharded
 # arrays (2-D, 1-D, strings, unstored shards / inner chunks, an inner
@@ -2856,6 +2856,31 @@ else:
         m = root.create_array("i4_missing_chunks", shape=(20,), chunks=(6,), dtype="<i4", fill_value=7, compressors=None)
         m[0:6] = np.arange(6)                      # chunks 1-3 never written: fill value 7
         _zip_store(d, HERE / "codecs.zarr.zip")
+        # v2 filters: one array per numcodecs filter vv undoes, a chain of
+        # them, and one it does not know (base64).
+        d = Path(tmp) / "filters.zarr"
+        root = zarr.open_group(d, mode="w", zarr_format=2)
+        N = numcodecs
+        Z = N.Zstd(1)
+        walk = np.array([0, 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5]) * 7
+        _arr("delta_i4_i1", walk.astype("<i4"), (5,), Z, [N.Delta("<i4", "|i1")])
+        _arr("delta_f4", (walk / 7 * 0.5).astype("<f4"), (5,), Z, [N.Delta("<f4")])
+        _arr("delta_bigendian", walk.astype(">i2"), (5,), Z, [N.Delta(">i2")])
+        _arr("delta_2d_F", (r * 100 + c)[:6, :4].astype("<i4"), (4, 3), Z, [N.Delta("<i4")], order="F")
+        _arr("scale_f8_u1", 1000 + walk / 10, (5,), Z, [N.FixedScaleOffset(1000, 10, "<f8", "|u1")])
+        _arr("quantize_f8_f4", np.linspace(0, 1, 7), (5,), Z, [N.Quantize(1, "<f8", "<f4")])
+        _arr("astype_i8_i2", walk.astype("<i8"), (5,), Z, [N.AsType("<i2", "<i8")])
+        _arr("bitround_f4", np.linspace(0, 1, 7).astype("<f4"), (5,), Z, [N.BitRound(3)])
+        _arr("packbits", np.arange(20) % 3 == 0, (7,), Z, [N.PackBits()])
+        _arr("shuffle", walk.astype("<i4"), (5,), Z, [N.Shuffle(4)])
+        _arr("crc32", walk.astype("<i4"), (5,), None, [N.CRC32()])
+        _arr("zstd_as_filter", walk.astype("<i4"), (5,), None, [N.Delta("<i4"), N.Zstd(1)])
+        _arr("chain", 1000 + walk / 10, (5,), Z, [N.FixedScaleOffset(1000, 10, "<f8", "<u2"), N.Delta("<u2", "<i2"),
+                                                 N.Shuffle(2), N.CRC32()])
+        _arr("categorize", np.array(["ab", "\u00fcn\u00ef", "", "ab", "q", "ab"], dtype="<U4"), (4,), Z,
+             [N.Categorize(["ab", "\u00fcn\u00ef", "q"], "<U4", "u1")])
+        _arr("unknown_base64", walk.astype("<i4"), (5,), None, [N.Base64()])
+        _zip_store(d, HERE / "filters.zarr.zip")
         # The v3 codec matrix.
         from zarr.codecs import BloscCodec, GzipCodec, ZstdCodec, Crc32cCodec, BytesCodec, TransposeCodec  # type: ignore
         d = Path(tmp) / "codecs3.zarr"

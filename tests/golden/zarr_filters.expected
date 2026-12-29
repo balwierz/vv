@@ -1,0 +1,201 @@
+path	kind	shape	dtype	n_attrs
+/	Group			0
+/astype_i8_i2	Dataset	12	int64	0
+/bitround_f4	Dataset	7	float32	0
+/categorize	Dataset	6	string[4]	0
+/chain	Dataset	12	float64	0
+/crc32	Dataset	12	int32	0
+/delta_2d_F	Dataset	6 × 4	int32	0
+/delta_bigendian	Dataset	12	int16	0
+/delta_f4	Dataset	12	float32	0
+/delta_i4_i1	Dataset	12	int32	0
+/packbits	Dataset	20	bool	0
+/quantize_f8_f4	Dataset	7	float64	0
+/scale_f8_u1	Dataset	12	float64	0
+/shuffle	Dataset	12	int32	0
+/unknown_base64	Dataset	12	int32	0
+/zstd_as_filter	Dataset	12	int32	0
+## /astype_i8_i2
+value
+0
+21
+7
+28
+7
+35
+63
+14
+42
+35
+21
+35
+## /bitround_f4
+value
+0
+0.171875
+0.34375
+0.5
+0.6875
+0.8125
+1
+## /categorize
+value
+ab
+ünï
+
+ab
+q
+ab
+## /chain
+value
+1000
+1002.1
+1000.7
+1002.8
+1000.7
+1003.5
+1006.3
+1001.4
+1004.2
+1003.5
+1002.1
+1003.5
+## /crc32
+value
+0
+21
+7
+28
+7
+35
+63
+14
+42
+35
+21
+35
+## /delta_2d_F
+col0	col1	col2	col3
+0	1	2	3
+100	101	102	103
+200	201	202	203
+300	301	302	303
+400	401	402	403
+500	501	502	503
+## /delta_bigendian
+value
+0
+21
+7
+28
+7
+35
+63
+14
+42
+35
+21
+35
+## /delta_f4
+value
+0
+1.5
+0.5
+2
+0.5
+2.5
+4.5
+1
+3
+2.5
+1.5
+2.5
+## /delta_i4_i1
+value
+0
+21
+7
+28
+7
+35
+63
+14
+42
+35
+21
+35
+## /packbits
+value
+true
+false
+false
+true
+false
+false
+true
+false
+false
+true
+false
+false
+true
+false
+false
+true
+false
+false
+true
+false
+## /quantize_f8_f4
+value
+0
+0.1875
+0.3125
+0.5
+0.6875
+0.8125
+1
+## /scale_f8_u1
+value
+1000
+1002.1
+1000.7
+1002.8
+1000.7
+1003.5
+1006.3
+1001.4
+1004.2
+1003.5
+1002.1
+1003.5
+## /shuffle
+value
+0
+21
+7
+28
+7
+35
+63
+14
+42
+35
+21
+35
+## /unknown_base64
+value
+## /zstd_as_filter
+value
+0
+21
+7
+28
+7
+35
+63
+14
+42
+35
+21
+35
